@@ -15,6 +15,7 @@ fn new_drive(home: &Path) -> Drive {
         &InitOptions {
             passphrase: PASSPHRASE.into(),
             kdf: KdfCost::Testing,
+            replication_factor: 1,
         },
     )
     .unwrap()
@@ -111,7 +112,7 @@ fn putting_with_no_storage_accounts_fails_clearly() {
 
     let err = drive.put("/a", &b"data"[..]).unwrap_err();
 
-    assert!(matches!(err, Error::NoRoom), "{err:?}");
+    assert!(matches!(err, Error::NoRoom { .. }), "{err:?}");
     assert_eq!(drive.list("/").unwrap().len(), 0);
 }
 
@@ -175,7 +176,7 @@ fn chunks_go_elsewhere_once_a_capacity_cap_is_reached() {
 
     drive.put("/fits", &[1u8; 1000][..]).unwrap();
     let err = drive.put("/too-much", &[2u8; 1][..]).unwrap_err();
-    assert!(matches!(err, Error::NoRoom), "{err:?}");
+    assert!(matches!(err, Error::NoRoom { .. }), "{err:?}");
     assert_eq!(
         drive.storage_accounts().unwrap()[0].state,
         StorageAccountState::Full
@@ -349,7 +350,7 @@ fn a_second_instance_is_refused_unless_it_takes_the_account_over() {
     // The first Instance no longer writes to it, even without reopening...
     let blobs_before = files_under(&shared).len();
     let err = first.put("/more", &b"more"[..]).unwrap_err();
-    assert!(matches!(err, Error::NoRoom), "{err:?}");
+    assert!(matches!(err, Error::NoRoom { .. }), "{err:?}");
     first.rm("/doomed").unwrap();
     assert_eq!(
         files_under(&shared).len(),
@@ -414,7 +415,7 @@ fn an_account_without_room_for_a_whole_chunk_is_full() {
     assert_eq!(disk.state, StorageAccountState::Full);
     let err = drive.put("/b", &[1u8; 1][..]).unwrap_err();
     assert!(
-        matches!(err, Error::NoRoom),
+        matches!(err, Error::NoRoom { .. }),
         "a Full account takes no new Replicas: {err:?}"
     );
 }
@@ -492,7 +493,7 @@ fn a_takeover_during_a_put_stops_the_put_before_its_next_chunk() {
 
     let err = first.put("/big", content).unwrap_err();
 
-    assert!(matches!(err, Error::NoRoom), "{err:?}");
+    assert!(matches!(err, Error::NoRoom { .. }), "{err:?}");
     assert_eq!(first.list("/").unwrap().len(), 0);
     assert_eq!(first.storage_accounts().unwrap()[0].replicas, 0);
 }

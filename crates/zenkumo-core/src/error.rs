@@ -57,8 +57,12 @@ pub enum Error {
     StorageAccountHasGarbage { name: String, blobs: u64 },
     #[error("this Catalog has schema version {found}, but this Zenkumo reads version {expected}")]
     UnsupportedCatalog { found: i64, expected: i64 },
-    #[error("no Storage Account has Room for more data; add one first")]
-    NoRoom,
+    #[error(
+        "each Chunk needs {needed} Replica(s) on distinct Storage Accounts, but {found} Storage Account(s) have Room; add Storage Accounts or lower the Replication Factor"
+    )]
+    NoRoom { needed: u32, found: u32 },
+    #[error("the Replication Factor must be at least 1")]
+    InvalidReplicationFactor,
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error("catalog error: {0}")]
