@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::catalog::{Catalog, NewChunk, ReplicaRef};
+use crate::catalog::{Catalog, HeldReplica, NewChunk, ReplicaRef};
 use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
 use crate::provider::ProviderError;
@@ -306,21 +306,7 @@ impl Drive {
             let index = index as u64;
             let plain = self
                 .read_chunk(&chunk.id, &chunk.holders)
-                .map_err(|failure| match failure {
-                    ChunkFailure::Corrupt => Error::Integrity {
-                        path: path.clone(),
-                        index,
-                    },
-                    ChunkFailure::Unavailable(source) => Error::ChunkUnavailable {
-                        path: path.clone(),
-                        index,
-                        source,
-                    },
-                    ChunkFailure::NoReplicas => Error::ChunkHasNoReplicas {
-                        path: path.clone(),
-                        index,
-                    },
-                })?
+                .map_err(|failure| failure.for_chunk(path.clone(), index))?
                 .plain;
             out.write_all(&plain)?;
             written += plain.len() as u64;
@@ -595,6 +581,108 @@ impl Drive {
         Ok(report)
     }
 
+    /// Moves every Replica on `account_id` elsewhere, so each of its Chunks
+    /// meets the Replication Factor without it. Every move is planned
+    /// against live Room first, and nothing moves unless all of them fit.
+    /// Each Chunk is read from any good Replica, the draining account's
+    /// first. Stops at the first failure; Replicas already moved stay moved.
+    /// Returns how many new Replicas were made.
+    fn drain(&self, account_id: i64, name: &str) -> Result<u64> {
+        let factor = self.catalog.replication_factor()?;
+        let mut holders: HashMap<String, Vec<i64>> = self
+            .catalog
+            .chunk_replicas()?
+            .into_iter()
+            .map(|c| (c.id, c.holders))
+            .collect();
+        let moves: Vec<(HeldReplica, Vec<i64>)> = self
+            .catalog
+            .replicas_on(account_id)?
+            .into_iter()
+            .map(|held| {
+                let mut others = holders.remove(&held.chunk_id).unwrap_or_default();
+                others.retain(|&h| h != account_id);
+                (held, others)
+            })
+            .collect();
+        let homeless = self.plan_drain(account_id, factor, &moves)?;
+        if homeless > 0 {
+            return Err(Error::NoRoomToDrain {
+                name: name.to_owned(),
+                chunks: homeless,
+            });
+        }
+
+        let mut targets = self.drain_targets(account_id)?;
+        let mut replicas_made = 0;
+        for (held, others) in moves {
+            if others.len() < factor.get() as usize {
+                let sources: Vec<i64> = std::iter::once(account_id)
+                    .chain(others.iter().copied())
+                    .collect();
+                let FetchedChunk { blob, .. } = self
+                    .read_chunk(&held.chunk_id, &sources)
+                    .map_err(|failure| failure.for_chunk(held.path.clone(), held.index))?;
+                let placed = held_by(&targets, &others);
+                let added = self.place_replicas(
+                    &mut targets,
+                    factor,
+                    &held.chunk_id,
+                    &blob,
+                    placed,
+                    Shortfall::Fail,
+                )?;
+                for new_holder in added {
+                    let replica = ReplicaRef {
+                        chunk_id: &held.chunk_id,
+                        account_id: new_holder,
+                    };
+                    self.catalog.add_replica(replica, blob.len() as u64)?;
+                    replicas_made += 1;
+                }
+            }
+            self.catalog.discard_replica(ReplicaRef {
+                chunk_id: &held.chunk_id,
+                account_id,
+            })?;
+        }
+        Ok(replicas_made)
+    }
+
+    /// How many of a Drain's `moves` would find no home, placing each
+    /// Chunk's missing Replicas against live Room without uploading.
+    fn plan_drain(
+        &self,
+        account_id: i64,
+        factor: ReplicationFactor,
+        moves: &[(HeldReplica, Vec<i64>)],
+    ) -> Result<u64> {
+        let needed = factor.get() as usize;
+        let mut targets = self.drain_targets(account_id)?;
+        let mut homeless = 0;
+        for (held, others) in moves {
+            let placed = held_by(&targets, others);
+            let more = choose_replica_targets(&mut targets, needed, &placed, &self.instance_id);
+            if placed.len() + more.len() < needed {
+                homeless += 1;
+                continue;
+            }
+            for i in more {
+                targets[i].uploaded(held.size);
+            }
+        }
+        Ok(homeless)
+    }
+
+    /// Placement targets for Draining `account_id`, which takes nothing.
+    fn drain_targets(&self, account_id: i64) -> Result<Vec<PlacementTarget<'_>>> {
+        let mut targets = self.placement_targets()?;
+        for target in &mut targets {
+            target.excluded |= target.account.id == account_id;
+        }
+        Ok(targets)
+    }
+
     /// Which of a Chunk's Replicas to remove so `keep` remain. Those on
     /// accounts this Instance owns and can reach are kept first, then
     /// spread over as many distinct Providers as possible. `ownership`
@@ -679,6 +767,27 @@ pub struct ScrubReport {
     pub under_replicated_files: u64,
 }
 
+/// How to remove a Storage Account that still holds Replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Drain it first: move its Replicas onto other Storage Accounts.
+    /// Refused before anything moves if they lack the Room.
+    Drain,
+    /// Remove it at once, leaving its Chunks Under-replicated until Repair.
+    Force,
+}
+
+/// What removing a Storage Account did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovalReport {
+    /// New Replicas made on other accounts in place of the ones it held.
+    pub replicas_moved: u64,
+    /// Files Under-replicated afterwards.
+    pub under_replicated_files: u64,
+    /// Blobs left behind on the account's storage, not deleted.
+    pub blobs_left: u64,
+}
+
 /// What Repair did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepairReport {
@@ -703,6 +812,31 @@ struct FetchedChunk {
     /// The encrypted blob as stored, ready to copy to another account.
     blob: Vec<u8>,
     plain: Vec<u8>,
+}
+
+impl ChunkFailure {
+    /// The error for Chunk `index` of the file at `path`.
+    fn for_chunk(self, path: String, index: u64) -> Error {
+        match self {
+            ChunkFailure::Corrupt => Error::Integrity { path, index },
+            ChunkFailure::Unavailable(source) => Error::ChunkUnavailable {
+                path,
+                index,
+                source,
+            },
+            ChunkFailure::NoReplicas => Error::ChunkHasNoReplicas { path, index },
+        }
+    }
+}
+
+/// The indexes of the `targets` that are among `accounts`.
+fn held_by(targets: &[PlacementTarget<'_>], accounts: &[i64]) -> Vec<usize> {
+    targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| accounts.contains(&t.account.id))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Why no Replica of a Chunk could be read.

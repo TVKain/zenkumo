@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zenkumo_core::{
-    CHUNK_SIZE, Drive, Error, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor,
-    StorageAccountEdit, StorageAccountState, Takeover,
+    CHUNK_SIZE, Drive, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
+    ReplicationFactor, StorageAccountEdit, StorageAccountState, Takeover,
 };
 
 const PASSPHRASE: &str = "correct horse";
@@ -212,7 +212,9 @@ fn names_must_be_unique_and_known() {
         .edit_storage_account("other", StorageAccountEdit::default().rename("disk"))
         .unwrap_err();
     assert!(matches!(err, Error::StorageAccountExists(_)), "{err:?}");
-    let err = drive.remove_storage_account("nope").unwrap_err();
+    let err = drive
+        .remove_storage_account("nope", Removal::Drain)
+        .unwrap_err();
     assert!(matches!(err, Error::UnknownStorageAccount(_)), "{err:?}");
     let err = drive
         .edit_storage_account("nope", StorageAccountEdit::default())
@@ -295,7 +297,7 @@ fn a_moved_local_directory_can_be_followed_but_not_swapped_for_another_account()
 }
 
 #[test]
-fn removing_is_refused_while_the_account_holds_replicas() {
+fn removing_the_only_account_is_refused_while_it_holds_replicas() {
     let f = Fixture::new();
     let mut drive = new_drive(&f.path("home"));
     drive
@@ -303,15 +305,19 @@ fn removing_is_refused_while_the_account_holds_replicas() {
         .unwrap();
     drive.put("/file", &b"data"[..]).unwrap();
 
-    let err = drive.remove_storage_account("disk").unwrap_err();
+    let err = drive
+        .remove_storage_account("disk", Removal::Drain)
+        .unwrap_err();
     assert!(
-        matches!(&err, Error::StorageAccountHoldsReplicas { replicas: 1, .. }),
+        matches!(&err, Error::NoRoomToDrain { chunks: 1, .. }),
         "{err:?}"
     );
     assert!(err.to_string().contains("disk"), "{err}");
 
     drive.rm("/file").unwrap();
-    drive.remove_storage_account("disk").unwrap();
+    drive
+        .remove_storage_account("disk", Removal::Drain)
+        .unwrap();
     assert_eq!(drive.storage_accounts().unwrap().len(), 0);
     assert!(
         files_under(&f.path("a")).is_empty(),
@@ -380,7 +386,9 @@ fn a_taken_over_account_can_be_removed_once_empty_without_touching_its_new_owner
         .unwrap();
     second.put("/new", &b"new"[..]).unwrap();
 
-    first.remove_storage_account("disk").unwrap();
+    first
+        .remove_storage_account("disk", Removal::Drain)
+        .unwrap();
 
     let second = reopen(&f.path("home2"));
     assert_eq!(
@@ -434,14 +442,18 @@ fn removing_waits_until_leftover_blobs_have_been_deleted() {
     let mut drive = reopen(&home);
     drive.rm("/file").unwrap(); // the blob cannot be deleted right now
 
-    let err = drive.remove_storage_account("disk").unwrap_err();
+    let err = drive
+        .remove_storage_account("disk", Removal::Drain)
+        .unwrap_err();
     assert!(
         matches!(err, Error::StorageAccountHasGarbage { blobs: 1, .. }),
         "{err:?}"
     );
 
     std::fs::rename(f.path("away"), &disk).unwrap();
-    reopen(&home).remove_storage_account("disk").unwrap();
+    reopen(&home)
+        .remove_storage_account("disk", Removal::Drain)
+        .unwrap();
     assert_eq!(files_under(&disk), Vec::<PathBuf>::new());
 }
 

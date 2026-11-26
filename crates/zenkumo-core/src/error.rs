@@ -52,9 +52,9 @@ pub enum Error {
     #[error("the new location does not hold Storage Account {0}")]
     NotThisStorageAccount(String),
     #[error(
-        "Storage Account {name} still holds {replicas} Replica(s); it can only be removed once it holds none"
+        "Storage Account {name} cannot be Drained: the other Storage Accounts lack the Room for {chunks} of its Chunk(s); nothing was moved"
     )]
-    StorageAccountHoldsReplicas { name: String, replicas: u64 },
+    NoRoomToDrain { name: String, chunks: u64 },
     #[error(
         "Storage Account {name} still has {blobs} unused blob(s) that could not be deleted yet; try again once it is Available"
     )]
