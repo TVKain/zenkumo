@@ -18,6 +18,10 @@ _Avoid_: Virtual drive, remote, account (unqualified)
 One installation of Zenkumo; it owns exactly one Virtual Drive.
 _Avoid_: Server, node, install
 
+**Owner Marker**:
+A small record on a Storage Account naming the Zenkumo Instance that owns it; another Instance may only use the account by explicitly taking it over.
+_Avoid_: Lock, claim, lease
+
 **Virtual Drive**:
 The single unified namespace of files the user sees, independent of which Storage Accounts physically hold the data.
 _Avoid_: Pool, volume, storage account
@@ -79,6 +83,10 @@ _Avoid_: Read-only account, exhausted
 **Unavailable Storage Account**:
 A Storage Account that is currently not responding but is presumed to come back; its Replicas still count.
 _Avoid_: Offline, down, degraded account
+
+**Taken Over Storage Account**:
+A Storage Account whose Owner Marker now names a different Zenkumo Instance; this Instance never writes to it again, but its Replicas still count until the user declares it Lost or removes it.
+_Avoid_: Stolen, revoked, foreign account
 
 **Lost Storage Account**:
 A Storage Account the user has declared permanently gone (banned, deleted, revoked, wiped); its Replicas no longer count. Being Unavailable never makes an account Lost automatically.

@@ -3,9 +3,12 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use zenkumo_core::{Drive, Entry, InitOptions, KdfCost};
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use zenkumo_core::{
+    AccountState, Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount,
+    StorageAccountEdit, Takeover,
+};
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
@@ -21,12 +24,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a new Virtual Drive, protected by a Passphrase.
-    Init {
-        /// Folder the local-directory Provider stores blobs in.
-        #[arg(long)]
-        local_dir: PathBuf,
-    },
+    /// Create a new, empty Virtual Drive, protected by a Passphrase.
+    Init,
+    /// Manage the Storage Accounts the drive stores its data on.
+    #[command(subcommand)]
+    Account(AccountCommand),
     /// Upload a local file (or `-` for stdin) to a path on the drive.
     Put { source: PathBuf, path: String },
     /// Download a file from the drive to a local file (or `-` for stdout).
@@ -42,6 +44,70 @@ enum Command {
     Rm { path: String },
 }
 
+#[derive(Subcommand)]
+enum AccountCommand {
+    /// Add a Storage Account.
+    Add {
+        name: String,
+        provider: ProviderKind,
+        #[command(flatten)]
+        login: LoginArgs,
+        /// Most Zenkumo may store here, like 15GB or 512MiB.
+        #[arg(long, value_parser = parse_size)]
+        cap: Option<u64>,
+        /// Space to leave free for your own use of the account.
+        #[arg(long, value_parser = parse_size, default_value = "0")]
+        reserve: u64,
+        /// Take the account over from the Zenkumo Instance that owns it.
+        /// That Instance can no longer write to it.
+        #[arg(long)]
+        take_over: bool,
+    },
+    /// List Storage Accounts with their state and usage.
+    Ls,
+    /// Change a Storage Account's settings.
+    Edit {
+        name: String,
+        /// New name.
+        #[arg(long = "name")]
+        new_name: Option<String>,
+        #[command(flatten)]
+        login: LoginArgs,
+        #[arg(long, value_parser = parse_size, conflicts_with = "no_cap")]
+        cap: Option<u64>,
+        /// Remove the Capacity Cap.
+        #[arg(long)]
+        no_cap: bool,
+        #[arg(long, value_parser = parse_size)]
+        reserve: Option<u64>,
+    },
+    /// Remove a Storage Account that holds no Replicas.
+    Rm { name: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProviderKind {
+    /// A folder on this machine.
+    LocalDir,
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    /// Folder for the local-dir Provider.
+    #[arg(long)]
+    path: Option<PathBuf>,
+}
+
+impl LoginArgs {
+    fn login(self, provider: ProviderKind) -> Result<Login> {
+        match provider {
+            ProviderKind::LocalDir => Ok(Login::LocalDir {
+                path: self.path.context("local-dir needs --path")?,
+            }),
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -54,23 +120,24 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     let home = home(cli.home)?;
-    if let Command::Init { local_dir } = cli.command {
+    if let Command::Init = cli.command {
         let passphrase = new_passphrase()?;
         Drive::init(
             &home,
             &InitOptions {
                 passphrase,
-                local_dir,
                 kdf: KdfCost::Interactive,
             },
         )?;
         println!("Created a Virtual Drive in {}", home.display());
+        println!("Add a Storage Account with `zenkumo account add` to start storing files.");
         return Ok(());
     }
 
     let mut drive = Drive::open(&home, &passphrase("Passphrase: ")?)?;
     match cli.command {
-        Command::Init { .. } => unreachable!("handled above"),
+        Command::Init => unreachable!("handled above"),
+        Command::Account(command) => account(&mut drive, command)?,
         Command::Put { source, path } => {
             if source == Path::new("-") {
                 drive.put(&path, io::stdin().lock())?;
@@ -122,6 +189,156 @@ fn get(drive: &Drive, path: &str, destination: &Path) -> Result<()> {
         let _ = fs::remove_file(&partial);
     }
     result
+}
+
+fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
+    match command {
+        AccountCommand::Add {
+            name,
+            provider,
+            login,
+            cap,
+            reserve,
+            take_over,
+        } => {
+            let mut account = NewStorageAccount::new(name, login.login(provider)?).reserve(reserve);
+            if let Some(cap) = cap {
+                account = account.capacity_cap(cap);
+            }
+            let takeover = if take_over {
+                Takeover::Allow
+            } else {
+                Takeover::Refuse
+            };
+            drive
+                .add_storage_account(account, takeover)
+                .map_err(|e| match e {
+                    Error::OwnedByAnotherInstance(_) => {
+                        anyhow!("{e}; pass --take-over if it should use this one instead")
+                    }
+                    e => e.into(),
+                })?;
+        }
+        AccountCommand::Ls => {
+            let mut out = io::stdout().lock();
+            writeln!(out, "NAME\tPROVIDER\tSTATE\tUSED\tROOM\tRESERVE\tREPLICAS")?;
+            for a in drive.storage_accounts()? {
+                let state = match a.state {
+                    AccountState::Available => "available",
+                    AccountState::Full => "full",
+                    AccountState::Unavailable => "unavailable",
+                    AccountState::TakenOver => "taken over",
+                };
+                let room = a.room.map_or_else(|| "unlimited".into(), human_size);
+                writeln!(
+                    out,
+                    "{}\t{}\t{state}\t{}\t{room}\t{}\t{}",
+                    a.name,
+                    a.provider,
+                    human_size(a.used_bytes),
+                    human_size(a.reserve),
+                    a.replicas
+                )?;
+            }
+        }
+        AccountCommand::Edit {
+            name,
+            new_name,
+            login,
+            cap,
+            no_cap,
+            reserve,
+        } => {
+            let mut edit = StorageAccountEdit::default();
+            if let Some(new_name) = new_name {
+                edit = edit.rename(new_name);
+            }
+            if login.path.is_some() {
+                // Only one Provider so far, so a path is always a local-dir login.
+                edit = edit.login(login.login(ProviderKind::LocalDir)?);
+            }
+            if no_cap {
+                edit = edit.capacity_cap(None);
+            } else if let Some(cap) = cap {
+                edit = edit.capacity_cap(Some(cap));
+            }
+            if let Some(reserve) = reserve {
+                edit = edit.reserve(reserve);
+            }
+            drive.edit_storage_account(&name, edit)?;
+        }
+        AccountCommand::Rm { name } => drive.remove_storage_account(&name)?,
+    }
+    Ok(())
+}
+
+/// Parses sizes like `512`, `15GB` (powers of 1000) or `512MiB` (powers of
+/// 1024). Fractions are allowed: `1.5TB`.
+fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1000,
+        "mb" => 1000u64.pow(2),
+        "gb" => 1000u64.pow(3),
+        "tb" => 1000u64.pow(4),
+        "kib" => 1 << 10,
+        "mib" => 1 << 20,
+        "gib" => 1 << 30,
+        "tib" => 1 << 40,
+        _ => {
+            return Err(format!(
+                "unknown size unit {unit:?}; use B, KB, MB, GB, TB or KiB, MiB, GiB, TiB"
+            ));
+        }
+    };
+    let invalid = || format!("{text:?} is not a size, like 15GB or 512MiB");
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        || fraction.len() > 12
+    {
+        return Err(invalid());
+    }
+    let whole: u128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| invalid())?
+    };
+    let fraction_value: u128 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().map_err(|_| invalid())?
+    };
+    let fraction_scale = 10u128.pow(u32::try_from(fraction.len()).map_err(|_| invalid())?);
+    // Rounded down to whole bytes.
+    let bytes =
+        whole * u128::from(multiplier) + fraction_value * u128::from(multiplier) / fraction_scale;
+    u64::try_from(bytes).map_err(|_| invalid())
+}
+
+/// Formats bytes with decimal units: `46 B`, `2.0 kB`, `1.5 MB`.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["kB", "MB", "GB", "TB", "PB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut unit = 0;
+    let mut scaled = bytes;
+    while scaled >= 1_000_000 && unit + 1 < UNITS.len() {
+        scaled /= 1000;
+        unit += 1;
+    }
+    // scaled is now in [1000, 1_000_000) of the next unit down; show one
+    // decimal place.
+    format!("{}.{} {}", scaled / 1000, scaled % 1000 / 100, UNITS[unit])
 }
 
 fn home(flag: Option<PathBuf>) -> Result<PathBuf> {

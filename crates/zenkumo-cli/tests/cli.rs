@@ -1,4 +1,5 @@
 use assert_cmd::Command;
+use predicates::prelude::*;
 use predicates::str::contains;
 use tempfile::TempDir;
 
@@ -16,7 +17,8 @@ fn init_put_ls_get_mv_rm_end_to_end() {
     std::fs::write(tmp.path().join("hello.txt"), "hello from disk").unwrap();
     let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
 
-    ok(&["init", "--local-dir", "blobs"]);
+    ok(&["init"]);
+    ok(&["account", "add", "disk", "local-dir", "--path", "blobs"]);
     ok(&["put", "hello.txt", "/docs/hello.txt"]);
     ok(&["ls", "/"]).stdout(contains("docs/"));
     ok(&["ls", "/docs"]).stdout(contains("hello.txt"));
@@ -34,10 +36,7 @@ fn init_put_ls_get_mv_rm_end_to_end() {
 #[test]
 fn wrong_passphrase_fails_with_a_clear_message() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "right")
-        .args(["init", "--local-dir", "blobs"])
-        .assert()
-        .success();
+    zenkumo(&tmp, "right").args(["init"]).assert().success();
 
     zenkumo(&tmp, "wrong")
         .args(["ls", "/"])
@@ -49,10 +48,7 @@ fn wrong_passphrase_fails_with_a_clear_message() {
 #[test]
 fn getting_a_missing_file_fails_without_creating_the_output() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "pw")
-        .args(["init", "--local-dir", "blobs"])
-        .assert()
-        .success();
+    zenkumo(&tmp, "pw").args(["init"]).assert().success();
 
     zenkumo(&tmp, "pw")
         .args(["get", "/nope", "out.txt"])
@@ -60,4 +56,103 @@ fn getting_a_missing_file_fails_without_creating_the_output() {
         .failure()
         .stderr(contains("no such file or folder: /nope"));
     assert!(!tmp.path().join("out.txt").exists());
+}
+
+#[test]
+fn storage_accounts_can_be_added_listed_edited_and_removed() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
+
+    ok(&["init"]);
+    fails(&["put", "hello.txt", "/hello.txt"]).stderr(contains("no Storage Account has Room"));
+    ok(&[
+        "account",
+        "add",
+        "disk",
+        "local-dir",
+        "--path",
+        "blobs",
+        "--cap",
+        "2KiB",
+        "--reserve",
+        "1.5MB",
+    ]);
+    ok(&["put", "hello.txt", "/hello.txt"]);
+
+    // 5 bytes of content plus 41 bytes of encryption overhead.
+    let ls = ok(&["account", "ls"]).get_output().stdout.clone();
+    let ls = String::from_utf8(ls).unwrap();
+    let row: Vec<&str> = ls.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(
+        row,
+        [
+            "disk",
+            "local-dir",
+            "available",
+            "46",
+            "B",
+            "2.0",
+            "kB",
+            "1.5",
+            "MB",
+            "1"
+        ],
+        "{ls}"
+    );
+
+    fails(&["account", "rm", "disk"]).stderr(contains("still holds 1 Replica"));
+    ok(&[
+        "account",
+        "edit",
+        "disk",
+        "--name",
+        "main",
+        "--no-cap",
+        "--reserve",
+        "0",
+    ]);
+    ok(&["account", "ls"]).stdout(contains("main").and(contains("unlimited")));
+    ok(&["rm", "/hello.txt"]);
+    ok(&["account", "rm", "main"]);
+    assert_eq!(
+        String::from_utf8(ok(&["account", "ls"]).get_output().stdout.clone())
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "only the header is left"
+    );
+}
+
+#[test]
+fn a_second_instance_needs_take_over_and_locks_the_first_out() {
+    let tmp = TempDir::new().unwrap();
+    let as_home = |home: &str| {
+        let mut cmd = zenkumo(&tmp, "pw");
+        cmd.env("ZENKUMO_HOME", tmp.path().join(home));
+        cmd
+    };
+    let add = ["account", "add", "disk", "local-dir", "--path", "shared"];
+    as_home("one").arg("init").assert().success();
+    as_home("one").args(add).assert().success();
+    as_home("two").arg("init").assert().success();
+
+    as_home("two")
+        .args(add)
+        .assert()
+        .failure()
+        .stderr(contains("another Zenkumo Instance").and(contains("--take-over")));
+    as_home("two")
+        .args(add)
+        .arg("--take-over")
+        .assert()
+        .success();
+
+    as_home("one")
+        .args(["account", "ls"])
+        .assert()
+        .success()
+        .stdout(contains("taken over"));
 }

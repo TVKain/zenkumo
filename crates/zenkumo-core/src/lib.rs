@@ -5,9 +5,14 @@ mod catalog;
 mod crypto;
 mod drive;
 mod error;
+mod owner_marker;
 mod path;
 pub mod provider;
 
 pub use crypto::KdfCost;
+pub use drive::accounts::{
+    AccountState, NewStorageAccount, StorageAccountEdit, StorageAccountInfo, Takeover,
+};
 pub use drive::{CHUNK_SIZE, Drive, Entry, InitOptions};
 pub use error::{Error, Result};
+pub use provider::Login;

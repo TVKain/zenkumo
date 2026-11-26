@@ -9,8 +9,56 @@ use std::path::PathBuf;
 /// Chunk's random ID.
 pub type BlobId = str;
 
+/// What Zenkumo needs to reach one Storage Account on its Provider. Stored
+/// encrypted in the Catalog.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "provider", rename_all = "kebab-case")]
+pub enum Login {
+    /// A folder on this machine; a test/dev Provider.
+    LocalDir { path: PathBuf },
+}
+
+impl Login {
+    /// The Provider's name, as shown to the user.
+    #[must_use]
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Login::LocalDir { .. } => "local-dir",
+        }
+    }
+
+    /// Makes relative paths absolute, so the login keeps working from any
+    /// working directory.
+    pub(crate) fn absolutise(self) -> io::Result<Login> {
+        Ok(match self {
+            Login::LocalDir { path } => Login::LocalDir {
+                path: std::path::absolute(path)?,
+            },
+        })
+    }
+}
+
+/// Whether connecting may create the Storage Account's storage area.
+#[derive(Clone, Copy)]
+pub(crate) enum Connect {
+    CreateIfMissing,
+    ExistingOnly,
+}
+
+/// Connects to the Storage Account a login describes.
+pub(crate) fn connect(login: &Login, mode: Connect) -> io::Result<Box<dyn Provider>> {
+    match login {
+        Login::LocalDir { path } => Ok(Box::new(match mode {
+            Connect::CreateIfMissing => LocalDirProvider::create(path)?,
+            Connect::ExistingOnly => LocalDirProvider::open(path)?,
+        })),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
+    #[error("Storage Account unreachable: {0}")]
+    Unreachable(String),
     #[error("blob {0} not found")]
     NotFound(String),
     #[error("I/O error: {0}")]
