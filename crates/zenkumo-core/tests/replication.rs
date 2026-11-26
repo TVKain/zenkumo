@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zenkumo_core::{
     CHUNK_SIZE, Drive, Error, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount,
-    ReplicationFactor,
+    ReplicationFactor, StorageAccountState,
 };
 
 /// Bytes a full Chunk occupies once encrypted.
@@ -76,6 +76,16 @@ impl Fixture {
         walk(&root, &root, &mut out);
         out.sort();
         out
+    }
+
+    /// Sets the free space a fake Provider account reports.
+    fn set_free_space(&self, name: &str, bytes: u64) {
+        fs::write(free_space_file(&self.dir(name)), bytes.to_string()).unwrap();
+    }
+
+    fn state(&self, name: &str) -> StorageAccountState {
+        let accounts = self.drive.storage_accounts().unwrap();
+        accounts.into_iter().find(|a| a.name == name).unwrap().state
     }
 
     fn get(&self, path: &str) -> Result<Vec<u8>, Error> {
@@ -250,4 +260,82 @@ fn a_failed_upload_moves_the_replica_to_another_account() {
     // Exactly one replacement per failed upload, not a whole new set.
     assert_eq!(f.blobs("spare").len(), 0);
     assert_eq!(f.get("/f").unwrap(), data);
+}
+
+/// Where a fake Provider account's reported free space is kept.
+fn free_space_file(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(".free-space");
+    PathBuf::from(name)
+}
+
+/// Content of two Chunks that runs `hook` once the first has been read,
+/// i.e. after the Put has chosen where its Chunks go.
+struct HookedReader {
+    data: Vec<u8>,
+    sent: usize,
+    hook: Option<Box<dyn FnOnce()>>,
+}
+
+impl std::io::Read for HookedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.sent == CHUNK_SIZE
+            && let Some(hook) = self.hook.take()
+        {
+            hook();
+        }
+        let end = self
+            .data
+            .len()
+            .min(self.sent + buf.len())
+            .min((self.sent / CHUNK_SIZE + 1) * CHUNK_SIZE);
+        let n = end - self.sent;
+        buf[..n].copy_from_slice(&self.data[self.sent..end]);
+        self.sent = end;
+        Ok(n)
+    }
+}
+
+#[test]
+fn free_space_that_shrinks_after_placement_sends_the_chunk_elsewhere() {
+    let mut f = Fixture::new(1);
+    f.add_fake("shrinking", FakeKind::Alpha);
+    f.add_local("b");
+    f.set_free_space("shrinking", 100 * FULL_BLOB);
+    let data = content(2);
+    let free_space = free_space_file(&f.dir("shrinking"));
+    let reader = HookedReader {
+        data: data.clone(),
+        sent: 0,
+        // Someone else fills the account while the Put is running.
+        hook: Some(Box::new(move || fs::write(free_space, "10").unwrap())),
+    };
+    f.drive.put("/f", reader).unwrap();
+
+    assert_eq!(f.blobs("shrinking").len(), 1);
+    assert_eq!(f.blobs("b").len(), 1);
+    assert_eq!(f.get("/f").unwrap(), data);
+}
+
+#[test]
+fn the_reserve_keeps_an_account_full_until_room_frees_up() {
+    let mut f = Fixture::new(1);
+    let login = Login::Fake {
+        path: f.dir("shared"),
+        kind: FakeKind::Alpha,
+    };
+    f.add(NewStorageAccount::new("shared", login).reserve(5_000));
+    f.add_local("b");
+    // Free space for a whole Chunk, but not once the Reserve is left free.
+    f.set_free_space("shared", FULL_BLOB + 1_000);
+    assert_eq!(f.state("shared"), StorageAccountState::Full);
+    f.drive.put("/f", &content(1)[..]).unwrap();
+    assert_eq!(f.blobs("shared").len(), 0);
+    assert_eq!(f.blobs("b").len(), 1);
+
+    // The user frees space on their account.
+    f.set_free_space("shared", FULL_BLOB + 5_000);
+    assert_eq!(f.state("shared"), StorageAccountState::Available);
+    f.drive.put("/g", &content(1)[..]).unwrap();
+    assert_eq!(f.blobs("shared").len(), 1);
 }

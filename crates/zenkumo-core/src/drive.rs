@@ -387,17 +387,19 @@ impl Drive {
         Ok(placed.iter().map(|&i| targets[i].account.id).collect())
     }
 
-    /// Every Storage Account with the Room it has left. Ownership is
-    /// checked as each Chunk is placed.
+    /// Every Storage Account with the Room it has left, reading each
+    /// Provider's free space live; one that cannot report it takes nothing.
+    /// Ownership is checked as each Chunk is placed.
     fn placement_targets(&self) -> Result<Vec<PlacementTarget<'_>>> {
         self.accounts
             .iter()
             .map(|account| {
                 let used = self.catalog.storage_account_usage(account.id)?.bytes;
+                let live_room = account.live_room(used);
                 Ok(PlacementTarget {
                     account,
-                    room: account.room(used),
-                    excluded: false,
+                    excluded: live_room.is_err(),
+                    room: live_room.unwrap_or(Some(0)),
                 })
             })
             .collect()
