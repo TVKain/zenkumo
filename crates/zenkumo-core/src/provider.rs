@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The opaque name of a blob on a Storage Account. For data blobs this is the
 /// Chunk's random ID.
@@ -33,19 +33,34 @@ pub struct LocalDirProvider {
 }
 
 impl LocalDirProvider {
-    pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
+    /// Uses `root`, creating it if needed.
+    pub fn create(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
         Ok(Self { root })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// Uses an existing `root`. Fails rather than silently starting an empty
+    /// folder if it has gone missing (e.g. an unmounted disk).
+    pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "local-directory Provider folder {} is missing",
+                    root.display()
+                ),
+            ));
+        }
+        Ok(Self { root })
     }
 
+    /// Blobs are spread over subfolders named after their first two
+    /// characters, so no single folder grows huge.
     fn blob_path(&self, id: &BlobId) -> PathBuf {
-        let shard = id.get(..2).unwrap_or("__");
-        self.root.join(shard).join(id)
+        let subfolder = id.get(..2).unwrap_or("__");
+        self.root.join(subfolder).join(id)
     }
 }
 
@@ -55,11 +70,13 @@ impl Provider for LocalDirProvider {
         let dir = path.parent().expect("blob path has a parent");
         fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".{id}.tmp"));
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        let written = fs::File::create(&tmp)
+            .and_then(|mut file| file.write_all(data).and_then(|()| file.sync_all()))
+            .and_then(|()| fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(written?)
     }
 
     fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, ProviderError> {

@@ -45,13 +45,16 @@ pub struct Drive {
 impl Drive {
     /// Creates a new Virtual Drive whose Zenkumo Instance lives in `home`.
     pub fn init(home: &Path, options: InitOptions) -> Result<Drive> {
+        if options.passphrase.is_empty() {
+            return Err(Error::EmptyPassphrase);
+        }
         let catalog_file = home.join(CATALOG_FILE);
         if catalog_file.exists() {
             return Err(Error::AlreadyInitialised(home.display().to_string()));
         }
         fs::create_dir_all(home)?;
         let local_dir = std::path::absolute(&options.local_dir)?;
-        let provider = LocalDirProvider::new(&local_dir)?;
+        let provider = LocalDirProvider::create(&local_dir)?;
         let (key, locked) = MasterKey::generate(&options.passphrase, options.kdf)?;
         let catalog = Catalog::create(&catalog_file, &locked)?;
         let config = local_dir.to_str().ok_or_else(|| {
@@ -79,7 +82,7 @@ impl Drive {
         let mut accounts = Vec::new();
         for record in catalog.storage_accounts()? {
             let provider: Box<dyn Provider> = match record.provider.as_str() {
-                LOCAL_DIR_PROVIDER => Box::new(LocalDirProvider::new(&record.config)?),
+                LOCAL_DIR_PROVIDER => Box::new(LocalDirProvider::open(&record.config)?),
                 other => return Err(Error::CorruptCatalog(format!("unknown Provider {other}"))),
             };
             accounts.push(StorageAccount {
@@ -106,37 +109,32 @@ impl Drive {
         let mut stored: Vec<NewChunk> = Vec::new();
         let mut size = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
-        let upload = (|| -> Result<()> {
+        let result = (|| -> Result<()> {
             loop {
                 let n = read_full(&mut content, &mut buf)?;
                 if n == 0 {
-                    return Ok(());
+                    break;
                 }
                 let id = random_chunk_id();
+                self.catalog.expect_blob(&id, account.id)?;
                 account
                     .provider
                     .put_blob(&id, &self.key.seal_chunk(&id, &buf[..n]))?;
                 stored.push(NewChunk {
                     id,
-                    account_id: account.id,
+                    storage_account_id: account.id,
                 });
                 size += n as u64;
                 if n < CHUNK_SIZE {
-                    return Ok(());
+                    break;
                 }
             }
+            self.catalog.put_file(&path, size, &stored)
         })();
-
-        let recorded = upload.and_then(|()| self.catalog.put_file(&path, size, &stored));
-        if let Err(e) = recorded {
-            // Don't leave orphaned Chunks behind; best effort.
-            for chunk in &stored {
-                let _ = account.provider.delete_blob(&chunk.id);
-            }
-            return Err(e);
-        }
+        // On failure the uploaded Chunks are still garbage, so this also
+        // cleans them up.
         self.collect_garbage();
-        Ok(())
+        result
     }
 
     /// Streams the file at `path` into `out`, one Chunk at a time, checking
@@ -238,9 +236,13 @@ impl Drive {
     ) -> Result<Vec<u8>, crate::provider::ProviderError> {
         let account = holders
             .iter()
-            .find_map(|h| self.accounts.iter().find(|a| a.id == *h))
+            .find_map(|id| self.storage_account(*id))
             .expect("every Replica's Storage Account is in the Catalog");
         account.provider.get_blob(chunk_id)
+    }
+
+    fn storage_account(&self, id: i64) -> Option<&StorageAccount> {
+        self.accounts.iter().find(|a| a.id == id)
     }
 
     /// Deletes blobs no file refers to any more. Failures are left for the
@@ -250,7 +252,7 @@ impl Drive {
             return;
         };
         for g in garbage {
-            let Some(account) = self.accounts.iter().find(|a| a.id == g.account_id) else {
+            let Some(account) = self.storage_account(g.account_id) else {
                 continue;
             };
             if account.provider.delete_blob(&g.blob_id).is_ok() {

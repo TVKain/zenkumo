@@ -8,6 +8,8 @@ pub enum Error {
     AlreadyInitialised(String),
     #[error("no Virtual Drive at {0}; run `zenkumo init` first")]
     NotInitialised(String),
+    #[error("the Passphrase cannot be empty")]
+    EmptyPassphrase,
     #[error("wrong Passphrase")]
     WrongPassphrase,
     #[error("invalid path {0:?}: paths are absolute, like /photos/cat.jpg")]

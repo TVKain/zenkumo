@@ -111,7 +111,12 @@ fn get(drive: &Drive, path: &str, destination: &Path) -> Result<()> {
     let partial = destination.with_file_name(partial_name);
     let result = File::create(&partial)
         .with_context(|| format!("cannot create {}", partial.display()))
-        .and_then(|file| Ok(drive.get(path, BufWriter::new(file))?))
+        .and_then(|file| {
+            let mut out = BufWriter::new(file);
+            drive.get(path, &mut out)?;
+            out.into_inner()?.sync_all()?;
+            Ok(())
+        })
         .and_then(|_| Ok(fs::rename(&partial, destination)?));
     if result.is_err() {
         let _ = fs::remove_file(&partial);

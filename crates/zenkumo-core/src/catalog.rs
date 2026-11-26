@@ -36,9 +36,10 @@ CREATE TABLE replicas (
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
     PRIMARY KEY (chunk_id, account_id)
 );
--- Blobs no longer referenced by any Chunk, waiting to be deleted from their
--- Storage Account. Recorded in the same transaction that orphans them, so a
--- crash never leaks a blob.
+-- Blobs no Chunk refers to, waiting to be deleted from their Storage Account.
+-- A blob is recorded here before it is uploaded and claimed by the transaction
+-- that records its Chunk; replaced or deleted files' blobs are recorded in the
+-- transaction that orphans them. So a crash at any point never leaks a blob.
 CREATE TABLE garbage (
     blob_id    TEXT NOT NULL,
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
@@ -65,7 +66,7 @@ pub struct FileRecord {
 /// A Chunk just stored, ready to be recorded in the Catalog.
 pub struct NewChunk {
     pub id: String,
-    pub account_id: i64,
+    pub storage_account_id: i64,
 }
 
 pub struct Garbage {
@@ -169,12 +170,16 @@ impl Catalog {
         let file_id = tx.last_insert_rowid();
         for (idx, chunk) in chunks.iter().enumerate() {
             tx.execute(
+                "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
+                params![chunk.id, chunk.storage_account_id],
+            )?;
+            tx.execute(
                 "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
                 params![chunk.id, file_id, idx as i64],
             )?;
             tx.execute(
                 "INSERT INTO replicas (chunk_id, account_id) VALUES (?1, ?2)",
-                params![chunk.id, chunk.account_id],
+                params![chunk.id, chunk.storage_account_id],
             )?;
         }
         tx.commit()?;
@@ -217,8 +222,10 @@ impl Catalog {
         if file_in(&tx, to)?.is_some() || is_folder_in(&tx, to)? {
             return Err(Error::AlreadyExists(to.to_owned()));
         }
-        if let Some(a) = ancestors(to).find(|a| file_exists(&tx, a).unwrap_or(false)) {
-            return Err(Error::NotAFolder(a.to_owned()));
+        for a in ancestors(to) {
+            if file_exists(&tx, a)? {
+                return Err(Error::NotAFolder(a.to_owned()));
+            }
         }
         if file_exists(&tx, from)? {
             tx.execute(
@@ -251,6 +258,16 @@ impl Catalog {
         )?;
         let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records a blob about to be uploaded as garbage, so it is cleaned up
+    /// unless `put_file` later claims it.
+    pub fn expect_blob(&self, blob_id: &str, storage_account_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id) VALUES (?1, ?2)",
+            params![blob_id, storage_account_id],
+        )?;
+        Ok(())
     }
 
     pub fn garbage(&self) -> Result<Vec<Garbage>> {

@@ -381,3 +381,84 @@ fn initialising_twice_in_the_same_home_is_refused() {
 
     assert!(matches!(err, Error::AlreadyInitialised(_)), "{err:?}");
 }
+
+#[test]
+fn swapping_two_blobs_fails_get_with_an_integrity_error() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a", &b"aaaa"[..]).unwrap();
+    drive.put("/b", &b"bbbb"[..]).unwrap();
+    let blobs = blob_files(&f);
+    let (a, b) = (
+        std::fs::read(&blobs[0]).unwrap(),
+        std::fs::read(&blobs[1]).unwrap(),
+    );
+    std::fs::write(&blobs[0], b).unwrap();
+    std::fs::write(&blobs[1], a).unwrap();
+
+    let err = drive.get("/a", &mut Vec::new()).unwrap_err();
+
+    assert!(matches!(err, Error::Integrity { .. }), "{err:?}");
+}
+
+/// Yields `ok_bytes` of content, then fails.
+struct FailingReader {
+    ok_bytes: usize,
+}
+
+impl std::io::Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.ok_bytes == 0 {
+            return Err(std::io::Error::other("disk on fire"));
+        }
+        let n = buf.len().min(self.ok_bytes);
+        buf[..n].fill(7);
+        self.ok_bytes -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_failed_put_leaves_no_file_and_no_chunks_behind() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/keep", &b"old"[..]).unwrap();
+
+    let failed = drive.put(
+        "/keep",
+        FailingReader {
+            ok_bytes: 8 * 1024 * 1024 + 10,
+        },
+    );
+
+    assert!(failed.is_err());
+    assert_eq!(get(&drive, "/keep"), b"old");
+    assert_eq!(blob_files(&f).len(), 1);
+}
+
+#[test]
+fn opening_fails_if_the_local_directory_has_gone_missing() {
+    let f = fixture();
+    drop(init(&f));
+    std::fs::remove_dir_all(&f.blobs).unwrap();
+
+    assert!(Drive::open(&f.home, "correct horse").is_err());
+    assert!(!f.blobs.exists());
+}
+
+#[test]
+fn an_empty_passphrase_is_refused() {
+    let f = fixture();
+    let err = Drive::init(
+        &f.home,
+        InitOptions {
+            passphrase: String::new(),
+            local_dir: f.blobs.clone(),
+            kdf: KdfCost::Testing,
+        },
+    )
+    .err()
+    .unwrap();
+
+    assert!(matches!(err, Error::EmptyPassphrase), "{err:?}");
+}
