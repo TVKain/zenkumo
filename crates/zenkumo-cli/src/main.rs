@@ -12,7 +12,7 @@ use zenkumo_core::{Drive, Entry, InitOptions, KdfCost};
 #[command(version)]
 struct Cli {
     /// Folder holding this Zenkumo Instance's Catalog.
-    /// Defaults to $ZENKUMO_HOME, then the platform data folder.
+    /// Defaults to the `ZENKUMO_HOME` environment variable, then the platform data folder.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     #[command(subcommand)]
@@ -58,7 +58,7 @@ fn run(cli: Cli) -> Result<()> {
         let passphrase = new_passphrase()?;
         Drive::init(
             &home,
-            InitOptions {
+            &InitOptions {
                 passphrase,
                 local_dir,
                 kdf: KdfCost::Interactive,
@@ -117,11 +117,11 @@ fn get(drive: &Drive, path: &str, destination: &Path) -> Result<()> {
             out.into_inner()?.sync_all()?;
             Ok(())
         })
-        .and_then(|_| Ok(fs::rename(&partial, destination)?));
+        .and_then(|()| Ok(fs::rename(&partial, destination)?));
     if result.is_err() {
         let _ = fs::remove_file(&partial);
     }
-    result.map(|_| ())
+    result
 }
 
 fn home(flag: Option<PathBuf>) -> Result<PathBuf> {

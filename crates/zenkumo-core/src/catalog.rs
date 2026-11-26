@@ -165,7 +165,7 @@ impl Catalog {
         remove_file_in(&tx, path)?;
         tx.execute(
             "INSERT INTO files (path, size) VALUES (?1, ?2)",
-            params![path, size as i64],
+            params![path, size],
         )?;
         let file_id = tx.last_insert_rowid();
         for (idx, chunk) in chunks.iter().enumerate() {
@@ -175,7 +175,7 @@ impl Catalog {
             )?;
             tx.execute(
                 "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
-                params![chunk.id, file_id, idx as i64],
+                params![chunk.id, file_id, idx],
             )?;
             tx.execute(
                 "INSERT INTO replicas (chunk_id, account_id) VALUES (?1, ?2)",
@@ -256,7 +256,7 @@ impl Catalog {
         let mut stmt = self.conn.prepare(
             "SELECT path, size FROM files WHERE substr(path, 1, length(?1)) = ?1 ORDER BY path",
         )?;
-        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get::<_, u64>(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -328,7 +328,7 @@ fn check_can_hold_file(conn: &Connection, path: &str) -> Result<()> {
 fn file_in(conn: &Connection, path: &str) -> Result<Option<FileRecord>> {
     let Some((file_id, size)) = conn
         .query_row("SELECT id, size FROM files WHERE path = ?1", [path], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?))
         })
         .optional()?
     else {
@@ -348,10 +348,7 @@ fn file_in(conn: &Connection, path: &str) -> Result<Option<FileRecord>> {
             _ => chunks.push((id, vec![account])),
         }
     }
-    Ok(Some(FileRecord {
-        size: size as u64,
-        chunks,
-    }))
+    Ok(Some(FileRecord { size, chunks }))
 }
 
 /// Removes one file, moving its blobs to garbage. Returns whether it existed.

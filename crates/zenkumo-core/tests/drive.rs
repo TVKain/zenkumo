@@ -23,7 +23,7 @@ fn fixture() -> Fixture {
 fn init(f: &Fixture) -> Drive {
     Drive::init(
         &f.home,
-        InitOptions {
+        &InitOptions {
             passphrase: "correct horse".into(),
             local_dir: f.blobs.clone(),
             kdf: KdfCost::Testing,
@@ -58,7 +58,7 @@ fn content(len: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            x as u8
+            x.to_le_bytes()[0]
         })
         .collect()
 }
@@ -370,7 +370,7 @@ fn initialising_twice_in_the_same_home_is_refused() {
 
     let err = Drive::init(
         &f.home,
-        InitOptions {
+        &InitOptions {
             passphrase: "x".into(),
             local_dir: f.blobs.clone(),
             kdf: KdfCost::Testing,
@@ -451,7 +451,7 @@ fn an_empty_passphrase_is_refused() {
     let f = fixture();
     let err = Drive::init(
         &f.home,
-        InitOptions {
+        &InitOptions {
             passphrase: String::new(),
             local_dir: f.blobs.clone(),
             kdf: KdfCost::Testing,
