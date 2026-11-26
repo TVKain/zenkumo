@@ -137,17 +137,29 @@ impl LocalDirProvider {
     /// Uses an existing `root`. Fails rather than silently starting an empty
     /// folder if it has gone missing (e.g. an unmounted disk).
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
-        let root = root.into();
-        if !root.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "local-directory Provider folder {} is missing",
-                    root.display()
-                ),
-            ));
+        let provider = Self { root: root.into() };
+        provider.check_root()?;
+        Ok(provider)
+    }
+
+    /// Checked before every operation too: while the folder is missing, its
+    /// blobs are unreachable, not deleted, and must not be recreated empty.
+    fn check_root(&self) -> io::Result<()> {
+        if self.root.is_dir() {
+            return Ok(());
         }
-        Ok(Self { root })
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "local-directory Provider folder {} is missing",
+                self.root.display()
+            ),
+        ))
+    }
+
+    fn reachable(&self) -> Result<(), ProviderError> {
+        self.check_root()
+            .map_err(|e| ProviderError::Unavailable(e.to_string()))
     }
 
     /// Blobs are spread over subfolders named after their first two
@@ -160,6 +172,7 @@ impl LocalDirProvider {
 
 impl Provider for LocalDirProvider {
     fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<(), ProviderError> {
+        self.reachable()?;
         let path = self.blob_path(id);
         let dir = path.parent().expect("blob path has a parent");
         fs::create_dir_all(dir)?;
@@ -175,12 +188,16 @@ impl Provider for LocalDirProvider {
 
     fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, ProviderError> {
         fs::read(self.blob_path(id)).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => ProviderError::NotFound(id.to_owned()),
+            io::ErrorKind::NotFound => match self.reachable() {
+                Ok(()) => ProviderError::NotFound(id.to_owned()),
+                Err(unreachable) => unreachable,
+            },
             _ => e.into(),
         })
     }
 
     fn delete_blob(&self, id: &BlobId) -> Result<(), ProviderError> {
+        self.reachable()?;
         match fs::remove_file(self.blob_path(id)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),

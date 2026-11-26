@@ -14,7 +14,8 @@ pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
 pub use drive::{
-    CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, ReplicationFactor,
+    CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, RepairReport,
+    ReplicationFactor, ScrubReport,
 };
 pub use error::{Error, Result};
 #[cfg(feature = "test-providers")]

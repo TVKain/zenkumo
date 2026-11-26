@@ -2,104 +2,14 @@
 //! from whichever Replica still works.
 
 use std::fs;
-use std::path::{Path, PathBuf};
 
-use tempfile::TempDir;
+use common::{FULL_BLOB, Fixture, OWNER_MARKER, content, free_space_file};
 use zenkumo_core::{
-    CHUNK_SIZE, Drive, Error, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount,
-    ReplicationFactor, StorageAccountState,
+    CHUNK_SIZE, Drive, Error, FakeKind, Login, NewStorageAccount, ReplicationFactor,
+    StorageAccountState,
 };
 
-/// Bytes a full Chunk occupies once encrypted.
-const FULL_BLOB: u64 = CHUNK_SIZE as u64 + 41;
-const OWNER_MARKER: &str = "zenkumo-owner";
-
-struct Fixture {
-    tmp: TempDir,
-    drive: Drive,
-}
-
-impl Fixture {
-    fn new(replication_factor: u32) -> Fixture {
-        let tmp = TempDir::new().unwrap();
-        let drive = Drive::init(
-            &tmp.path().join("home"),
-            &InitOptions {
-                passphrase: "correct horse".into(),
-                kdf: KdfCost::Testing,
-                replication_factor: ReplicationFactor::new(replication_factor).unwrap(),
-            },
-        )
-        .unwrap();
-        Fixture { tmp, drive }
-    }
-
-    fn dir(&self, name: &str) -> PathBuf {
-        self.tmp.path().join(name)
-    }
-
-    fn add(&mut self, account: NewStorageAccount) {
-        self.drive
-            .add_storage_account(account, zenkumo_core::Takeover::Refuse)
-            .unwrap();
-    }
-
-    fn add_local(&mut self, name: &str) {
-        let login = Login::LocalDir {
-            path: self.dir(name),
-        };
-        self.add(NewStorageAccount::new(name, login));
-    }
-
-    fn add_fake(&mut self, name: &str, kind: FakeKind) {
-        let login = Login::Fake {
-            path: self.dir(name),
-            kind,
-        };
-        self.add(NewStorageAccount::new(name, login));
-    }
-
-    /// Paths, relative to the account's folder, of the Chunk blobs it holds.
-    fn blobs(&self, name: &str) -> Vec<PathBuf> {
-        fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(root, &path, out);
-                } else if path.file_name().unwrap() != OWNER_MARKER {
-                    out.push(path.strip_prefix(root).unwrap().to_owned());
-                }
-            }
-        }
-        let root = self.dir(name);
-        let mut out = Vec::new();
-        walk(&root, &root, &mut out);
-        out.sort();
-        out
-    }
-
-    /// Sets the free space a fake Provider account reports.
-    fn set_free_space(&self, name: &str, bytes: u64) {
-        fs::write(free_space_file(&self.dir(name)), bytes.to_string()).unwrap();
-    }
-
-    fn state(&self, name: &str) -> StorageAccountState {
-        let accounts = self.drive.storage_accounts().unwrap();
-        accounts.into_iter().find(|a| a.name == name).unwrap().state
-    }
-
-    fn get(&self, path: &str) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.drive.get(path, &mut out).map(|_| out)
-    }
-}
-
-/// Content spanning `chunks` Chunks, the last one partial.
-fn content(chunks: usize) -> Vec<u8> {
-    (0..(chunks - 1) * CHUNK_SIZE + 1000)
-        .map(|i| u8::try_from(i % 251).unwrap())
-        .collect()
-}
+mod common;
 
 #[test]
 fn with_factor_two_every_chunk_is_on_both_accounts() {
@@ -260,13 +170,6 @@ fn a_failed_upload_moves_the_replica_to_another_account() {
     // Exactly one replacement per failed upload, not a whole new set.
     assert_eq!(f.blobs("spare").len(), 0);
     assert_eq!(f.get("/f").unwrap(), data);
-}
-
-/// Where a fake Provider account's reported free space is kept.
-fn free_space_file(dir: &Path) -> PathBuf {
-    let mut name = dir.as_os_str().to_owned();
-    name.push(".free-space");
-    PathBuf::from(name)
 }
 
 /// Content of two Chunks that runs `hook` once the first has been read,

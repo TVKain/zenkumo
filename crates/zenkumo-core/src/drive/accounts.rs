@@ -94,6 +94,7 @@ pub enum StorageAccountState {
     Full,
     Unavailable,
     TakenOver,
+    Lost,
 }
 
 /// A Storage Account as `zenkumo account ls` shows it.
@@ -123,6 +124,8 @@ pub(super) struct StorageAccount {
     pub(super) id: i64,
     uid: String,
     settings: Settings,
+    /// Declared permanently gone; nothing is read from or placed on it.
+    pub(super) lost: bool,
     /// `Err` holds why the account's storage could not be reached.
     provider: Result<Box<dyn Provider>, String>,
 }
@@ -222,6 +225,7 @@ fn record(id: i64, uid: &str, settings: &Settings, key: &MasterKey) -> StorageAc
         sealed_login: key.seal_login(uid, &login),
         capacity_cap: settings.capacity_cap,
         reserve: settings.reserve,
+        lost: false,
     }
 }
 
@@ -244,6 +248,7 @@ pub(super) fn load(catalog: &Catalog, key: &MasterKey) -> Result<Vec<StorageAcco
                     capacity_cap: r.capacity_cap,
                     reserve: r.reserve,
                 },
+                lost: r.lost,
                 provider,
             })
         })
@@ -301,6 +306,7 @@ impl Drive {
             id,
             uid,
             settings,
+            lost: false,
             provider: Ok(provider),
         });
         Ok(())
@@ -312,8 +318,16 @@ impl Drive {
             .iter()
             .map(|a| {
                 let usage = self.catalog.storage_account_usage(a.id)?;
-                let LiveRoom { room, unreadable } = a.live_room(usage.bytes);
+                let LiveRoom { room, unreadable } = if a.lost {
+                    LiveRoom {
+                        room: Some(0),
+                        unreadable: None,
+                    }
+                } else {
+                    a.live_room(usage.bytes)
+                };
                 let state = match a.ownership(&self.instance_id) {
+                    _ if a.lost => StorageAccountState::Lost,
                     Ownership::TakenOver => StorageAccountState::TakenOver,
                     Ownership::Unavailable => StorageAccountState::Unavailable,
                     Ownership::Ours if unreadable.is_some() => StorageAccountState::Unavailable,
@@ -401,11 +415,22 @@ impl Drive {
                 blobs,
             });
         }
-        if matches!(ownership, Ownership::Ours) {
+        // A Lost account is gone; nothing is written to it, even if it answers.
+        if !account.lost && matches!(ownership, Ownership::Ours) {
             owner_marker::remove(account.provider()?)?;
         }
         self.catalog.remove_storage_account(id)?;
         self.accounts.remove(index);
+        Ok(())
+    }
+
+    /// Declares a Storage Account permanently gone. Its Replicas stop
+    /// counting at once, so its Chunks may become Under-replicated until
+    /// Repair runs. This cannot be undone.
+    pub fn mark_storage_account_lost(&mut self, name: &str) -> Result<()> {
+        let index = self.storage_account_index(name)?;
+        self.catalog.mark_lost(self.accounts[index].id)?;
+        self.accounts[index].lost = true;
         Ok(())
     }
 
