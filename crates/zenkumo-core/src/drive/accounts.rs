@@ -125,16 +125,19 @@ pub(super) struct StorageAccount {
     uid: String,
     settings: Settings,
     /// Declared permanently gone; nothing is read from or placed on it.
-    pub(super) lost: bool,
+    lost: bool,
     /// `Err` holds why the account's storage could not be reached.
     provider: Result<Box<dyn Provider>, String>,
 }
 
-/// Whose Storage Account this is, according to its Owner Marker.
+/// Whose Storage Account this is, according to its Owner Marker, unless
+/// it was declared Lost.
 pub(super) enum Ownership {
     Ours,
     TakenOver,
     Unavailable,
+    /// Declared permanently gone; nothing is read from or written to it.
+    Lost,
 }
 
 impl StorageAccount {
@@ -149,7 +152,14 @@ impl StorageAccount {
             .map_err(|why| ProviderError::Unavailable(why.clone()))
     }
 
+    pub(super) fn is_lost(&self) -> bool {
+        self.lost
+    }
+
     pub(super) fn ownership(&self, instance_id: &str) -> Ownership {
+        if self.is_lost() {
+            return Ownership::Lost;
+        }
         match self.provider().and_then(owner_marker::read) {
             Err(_) => Ownership::Unavailable,
             Ok(owner) if owner.is(instance_id, &self.uid) => Ownership::Ours,
@@ -318,16 +328,16 @@ impl Drive {
             .iter()
             .map(|a| {
                 let usage = self.catalog.storage_account_usage(a.id)?;
-                let LiveRoom { room, unreadable } = if a.lost {
-                    LiveRoom {
+                let ownership = a.ownership(&self.instance_id);
+                let LiveRoom { room, unreadable } = match ownership {
+                    Ownership::Lost => LiveRoom {
                         room: Some(0),
                         unreadable: None,
-                    }
-                } else {
-                    a.live_room(usage.bytes)
+                    },
+                    _ => a.live_room(usage.bytes),
                 };
-                let state = match a.ownership(&self.instance_id) {
-                    _ if a.lost => StorageAccountState::Lost,
+                let state = match ownership {
+                    Ownership::Lost => StorageAccountState::Lost,
                     Ownership::TakenOver => StorageAccountState::TakenOver,
                     Ownership::Unavailable => StorageAccountState::Unavailable,
                     Ownership::Ours if unreadable.is_some() => StorageAccountState::Unavailable,
@@ -406,17 +416,16 @@ impl Drive {
         self.collect_garbage();
         let account = &self.accounts[index];
         let ownership = account.ownership(&self.instance_id);
-        // Blobs left on a Taken Over account are no longer ours to delete;
-        // anywhere else, removing now would leak them.
+        // Blobs left on a Taken Over account are no longer ours to delete
+        // (a Lost one has none); anywhere else, removing now would leak them.
         let blobs = self.catalog.garbage_count(id)?;
-        if blobs > 0 && !matches!(ownership, Ownership::TakenOver) {
+        if blobs > 0 && matches!(ownership, Ownership::Ours | Ownership::Unavailable) {
             return Err(Error::StorageAccountHasGarbage {
                 name: name.to_owned(),
                 blobs,
             });
         }
-        // A Lost account is gone; nothing is written to it, even if it answers.
-        if !account.lost && matches!(ownership, Ownership::Ours) {
+        if matches!(ownership, Ownership::Ours) {
             owner_marker::remove(account.provider()?)?;
         }
         self.catalog.remove_storage_account(id)?;

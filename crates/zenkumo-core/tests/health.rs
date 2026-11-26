@@ -135,7 +135,10 @@ fn a_chunk_whose_only_replica_was_lost_cannot_be_read_or_repaired() {
     assert_eq!(report.replicas_added, 0);
     assert_eq!(report.under_replicated_files, 1);
     let err = f.get("/f").unwrap_err();
-    assert!(matches!(err, Error::ChunkLost { index: 0, .. }), "{err:?}");
+    assert!(
+        matches!(err, Error::ChunkHasNoReplicas { index: 0, .. }),
+        "{err:?}"
+    );
 
     // Once Lost it holds nothing, so it can be removed; its folder is left
     // alone.
@@ -191,4 +194,30 @@ fn removing_extra_replicas_keeps_the_ones_on_reachable_accounts() {
 fn replicas(f: &Fixture, name: &str) -> u64 {
     let accounts = f.drive.storage_accounts().unwrap();
     accounts.iter().find(|a| a.name == name).unwrap().replicas
+}
+
+#[test]
+fn a_corrupt_replica_on_a_taken_over_account_is_dropped_but_its_blob_left_alone() {
+    let mut f = Fixture::new(2);
+    f.add_local("a");
+    f.add_local("b");
+    f.drive.put("/f", &content(1)[..]).unwrap();
+    let blob = f.dir("b").join(&f.blobs("b")[0]);
+    let mut bytes = std::fs::read(&blob).unwrap();
+    bytes[100] ^= 0xff;
+    std::fs::write(&blob, bytes).unwrap();
+    std::fs::write(
+        f.dir("b").join("ze").join(common::OWNER_MARKER),
+        "another instance",
+    )
+    .unwrap();
+
+    let report = f.drive.scrub().unwrap();
+    assert_eq!(report.corrupt, 1);
+    assert_eq!(replicas(&f, "b"), 0);
+    assert_eq!(f.blobs("b").len(), 1, "not ours to delete");
+
+    // Removing it forgets the blob without touching it.
+    f.drive.remove_storage_account("b").unwrap();
+    assert_eq!(f.blobs("b").len(), 1);
 }

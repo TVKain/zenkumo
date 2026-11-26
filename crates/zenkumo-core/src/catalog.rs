@@ -84,8 +84,8 @@ pub struct StorageAccountUsage {
 
 pub struct FileRecord {
     pub size: u64,
-    /// Chunks in order: (Chunk ID, Storage Accounts holding a Replica).
-    pub chunks: Vec<(String, Vec<i64>)>,
+    /// Chunks in order, including any with no Replicas left.
+    pub chunks: Vec<ChunkReplicas>,
 }
 
 /// A Chunk just stored, ready to be recorded in the Catalog.
@@ -101,6 +101,13 @@ pub struct NewChunk {
 pub struct ChunkReplicas {
     pub id: String,
     pub holders: Vec<i64>,
+}
+
+/// One Replica: a Chunk's blob on one Storage Account.
+#[derive(Clone, Copy)]
+pub struct ReplicaRef<'a> {
+    pub chunk_id: &'a str,
+    pub account_id: i64,
 }
 
 pub struct Garbage {
@@ -409,30 +416,16 @@ impl Catalog {
     /// Every Chunk with the Storage Accounts holding its Replicas, including
     /// Chunks that have none left.
     pub fn chunk_replicas(&self) -> Result<Vec<ChunkReplicas>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT c.id, r.account_id FROM chunks c LEFT JOIN replicas r ON r.chunk_id = c.id
-             ORDER BY c.file_id, c.idx, r.account_id",
-        )?;
-        let mut chunks: Vec<ChunkReplicas> = Vec::new();
-        for row in stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-        })? {
-            let (id, account) = row?;
-            if chunks.last().is_none_or(|c| c.id != id) {
-                chunks.push(ChunkReplicas {
-                    id,
-                    holders: Vec::new(),
-                });
-            }
-            let chunk = chunks.last_mut().expect("just pushed");
-            chunk.holders.extend(account);
-        }
-        Ok(chunks)
+        chunks_with_holders(&self.conn, None)
     }
 
     /// Records a new Replica of an existing Chunk, claiming its blob from
     /// garbage.
-    pub fn add_replica(&self, chunk_id: &str, account_id: i64, size: u64) -> Result<()> {
+    pub fn add_replica(&self, replica: ReplicaRef<'_>, size: u64) -> Result<()> {
+        let ReplicaRef {
+            chunk_id,
+            account_id,
+        } = replica;
         self.conn.execute(
             "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
             params![chunk_id, account_id],
@@ -445,25 +438,18 @@ impl Catalog {
     }
 
     /// Forgets a Replica whose blob is gone from its Storage Account.
-    pub fn forget_replica(&self, chunk_id: &str, account_id: i64) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
-            params![chunk_id, account_id],
-        )?;
-        Ok(())
+    pub fn forget_replica(&self, replica: ReplicaRef<'_>) -> Result<()> {
+        delete_replica(&self.conn, replica)
     }
 
-    /// Forgets a Replica whose blob is damaged, keeping the blob as garbage
-    /// so it is deleted.
-    pub fn discard_replica(&self, chunk_id: &str, account_id: i64) -> Result<()> {
+    /// Forgets a Replica whose blob is damaged or no longer wanted, keeping
+    /// the blob as garbage so it is deleted.
+    pub fn discard_replica(&self, replica: ReplicaRef<'_>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
-            params![chunk_id, account_id],
-        )?;
+        delete_replica(&tx, replica)?;
         tx.execute(
             "INSERT OR IGNORE INTO garbage (blob_id, account_id) VALUES (?1, ?2)",
-            params![chunk_id, account_id],
+            params![replica.chunk_id, replica.account_id],
         )?;
         tx.commit()?;
         Ok(())
@@ -562,22 +548,42 @@ fn file_in(conn: &Connection, path: &str) -> Result<Option<FileRecord>> {
     else {
         return Ok(None);
     };
+    let chunks = chunks_with_holders(conn, Some(file_id))?;
+    Ok(Some(FileRecord { size, chunks }))
+}
+
+/// Every Chunk in order (only `file_id`'s, if given), each with the
+/// Storage Accounts holding its Replicas. A Chunk whose Replicas were all
+/// Lost or dropped still appears, with none.
+fn chunks_with_holders(conn: &Connection, file_id: Option<i64>) -> Result<Vec<ChunkReplicas>> {
     let mut stmt = conn.prepare(
-        // A Chunk whose Replicas were all Lost or dropped still appears.
         "SELECT c.id, r.account_id FROM chunks c LEFT JOIN replicas r ON r.chunk_id = c.id
-         WHERE c.file_id = ?1 ORDER BY c.idx, r.account_id",
+         WHERE ?1 IS NULL OR c.file_id = ?1
+         ORDER BY c.file_id, c.idx, r.account_id",
     )?;
-    let mut chunks: Vec<(String, Vec<i64>)> = Vec::new();
+    let mut chunks: Vec<ChunkReplicas> = Vec::new();
     for row in stmt.query_map([file_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
     })? {
         let (id, account) = row?;
-        match chunks.last_mut() {
-            Some((last, accounts)) if *last == id => accounts.extend(account),
-            _ => chunks.push((id, account.into_iter().collect())),
+        if chunks.last().is_none_or(|c| c.id != id) {
+            chunks.push(ChunkReplicas {
+                id,
+                holders: Vec::new(),
+            });
         }
+        let chunk = chunks.last_mut().expect("just pushed");
+        chunk.holders.extend(account);
     }
-    Ok(Some(FileRecord { size, chunks }))
+    Ok(chunks)
+}
+
+fn delete_replica(conn: &Connection, replica: ReplicaRef<'_>) -> Result<()> {
+    conn.execute(
+        "DELETE FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
+        params![replica.chunk_id, replica.account_id],
+    )?;
+    Ok(())
 }
 
 /// Removes one file, moving its blobs to garbage. Returns whether it existed.
