@@ -1,0 +1,464 @@
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+use zenkumo_core::{Drive, InitOptions, KdfCost};
+
+struct Fixture {
+    _tmp: TempDir,
+    home: PathBuf,
+    blobs: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let blobs = tmp.path().join("blobs");
+    Fixture {
+        _tmp: tmp,
+        home,
+        blobs,
+    }
+}
+
+fn init(f: &Fixture) -> Drive {
+    Drive::init(
+        &f.home,
+        InitOptions {
+            passphrase: "correct horse".into(),
+            local_dir: f.blobs.clone(),
+            kdf: KdfCost::Testing,
+        },
+    )
+    .unwrap()
+}
+
+fn get(drive: &Drive, path: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    drive.get(path, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn small_file_round_trips() {
+    let f = fixture();
+    let mut drive = init(&f);
+
+    drive
+        .put("/notes/hello.txt", &b"hello zenkumo"[..])
+        .unwrap();
+
+    assert_eq!(get(&drive, "/notes/hello.txt"), b"hello zenkumo");
+}
+
+/// Deterministic, non-repeating-looking content of a given length.
+fn content(len: usize) -> Vec<u8> {
+    let mut x: u32 = 0x9e37_79b9;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn files_of_every_chunk_boundary_round_trip_after_reopening() {
+    let f = fixture();
+    let cases = [
+        ("/empty", 0),
+        ("/small", 1000),
+        ("/exactly-one-chunk", 8 * 1024 * 1024),
+        ("/multi-chunk", 2 * 8 * 1024 * 1024 + 12345),
+    ];
+    {
+        let mut drive = init(&f);
+        for (path, len) in cases {
+            drive.put(path, &content(len)[..]).unwrap();
+        }
+    }
+
+    let drive = Drive::open(&f.home, "correct horse").unwrap();
+    for (path, len) in cases {
+        assert_eq!(get(&drive, path), content(len), "{path}");
+    }
+}
+
+fn blob_files(f: &Fixture) -> Vec<PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&f.blobs, &mut out);
+    out
+}
+
+#[test]
+fn wrong_passphrase_is_rejected() {
+    let f = fixture();
+    drop(init(&f));
+
+    let err = Drive::open(&f.home, "wrong horse").err().unwrap();
+
+    assert!(
+        matches!(err, zenkumo_core::Error::WrongPassphrase),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn blobs_on_disk_do_not_reveal_file_content() {
+    let f = fixture();
+    let mut drive = init(&f);
+    let secret = b"the treasure is buried under the old oak tree".repeat(100);
+
+    drive.put("/secret.txt", &secret[..]).unwrap();
+
+    let blobs = blob_files(&f);
+    assert_eq!(blobs.len(), 1);
+    let stored = std::fs::read(&blobs[0]).unwrap();
+    assert!(
+        !stored
+            .windows(16)
+            .any(|w| secret.windows(16).any(|s| s == w))
+    );
+}
+
+#[test]
+fn tampered_blob_fails_get_with_an_integrity_error() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/doc", &content(5000)[..]).unwrap();
+    let blob = &blob_files(&f)[0];
+    let mut bytes = std::fs::read(blob).unwrap();
+    bytes[100] ^= 0x01;
+    std::fs::write(blob, bytes).unwrap();
+
+    let err = drive.get("/doc", &mut Vec::new()).unwrap_err();
+
+    assert!(
+        matches!(err, zenkumo_core::Error::Integrity { index: 0, .. }),
+        "{err:?}"
+    );
+}
+
+/// A sink that deletes every blob on the Storage Account the first time it is
+/// written to.
+struct DeleteBlobsOnFirstWrite<'a> {
+    fixture: &'a Fixture,
+    received: usize,
+}
+
+impl std::io::Write for DeleteBlobsOnFirstWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.received == 0 {
+            for blob in blob_files(self.fixture) {
+                std::fs::remove_file(blob)?;
+            }
+        }
+        self.received += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn get_streams_one_chunk_at_a_time_instead_of_buffering_the_file() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive
+        .put("/big", &content(3 * 8 * 1024 * 1024)[..])
+        .unwrap();
+    let mut sink = DeleteBlobsOnFirstWrite {
+        fixture: &f,
+        received: 0,
+    };
+
+    // Had Get fetched every Chunk before writing, it would succeed.
+    let err = drive.get("/big", &mut sink).unwrap_err();
+
+    assert!(
+        matches!(err, zenkumo_core::Error::ChunkUnavailable { index: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(sink.received, 8 * 1024 * 1024);
+}
+
+#[test]
+fn putting_to_an_existing_path_replaces_the_whole_file_and_drops_its_old_chunks() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive
+        .put("/report", &content(2 * 8 * 1024 * 1024)[..])
+        .unwrap();
+
+    drive.put("/report", &b"v2"[..]).unwrap();
+
+    assert_eq!(get(&drive, "/report"), b"v2");
+    assert_eq!(blob_files(&f).len(), 1);
+}
+
+#[test]
+fn deleting_a_file_removes_it_and_its_chunks() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a/one", &b"1"[..]).unwrap();
+    drive.put("/a/two", &b"2"[..]).unwrap();
+
+    drive.rm("/a/one").unwrap();
+
+    assert!(matches!(
+        drive.get("/a/one", &mut Vec::new()),
+        Err(zenkumo_core::Error::NotFound(_))
+    ));
+    assert_eq!(get(&drive, "/a/two"), b"2");
+    assert_eq!(blob_files(&f).len(), 1);
+}
+
+use zenkumo_core::{Entry, Error};
+
+fn file(name: &str, size: u64) -> Entry {
+    Entry::File {
+        name: name.into(),
+        size,
+    }
+}
+
+fn folder(name: &str) -> Entry {
+    Entry::Folder { name: name.into() }
+}
+
+#[test]
+fn listing_a_folder_shows_its_files_and_subfolders_by_name() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/photos/cat.jpg", &b"meow"[..]).unwrap();
+    drive.put("/photos/2024/dog.jpg", &b"woof"[..]).unwrap();
+    drive.put("/readme", &b"hi"[..]).unwrap();
+
+    assert_eq!(
+        drive.list("/").unwrap(),
+        vec![folder("photos"), file("readme", 2)]
+    );
+    assert_eq!(
+        drive.list("/photos/").unwrap(),
+        vec![folder("2024"), file("cat.jpg", 4)]
+    );
+    assert!(matches!(drive.list("/nope"), Err(Error::NotFound(_))));
+}
+
+#[test]
+fn listing_an_empty_drive_shows_nothing() {
+    let f = fixture();
+    assert_eq!(init(&f).list("/").unwrap(), vec![]);
+}
+
+#[test]
+fn moving_a_file_renames_it_without_touching_its_content() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/draft.txt", &b"words"[..]).unwrap();
+
+    drive.mv("/draft.txt", "/docs/final.txt").unwrap();
+
+    assert_eq!(get(&drive, "/docs/final.txt"), b"words");
+    assert!(matches!(
+        drive.get("/draft.txt", &mut Vec::new()),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn moving_a_folder_moves_everything_under_it() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/old/a", &b"a"[..]).unwrap();
+    drive.put("/old/sub/b", &b"b"[..]).unwrap();
+    drive.put("/older", &b"not inside /old"[..]).unwrap();
+
+    drive.mv("/old", "/new").unwrap();
+
+    assert_eq!(get(&drive, "/new/a"), b"a");
+    assert_eq!(get(&drive, "/new/sub/b"), b"b");
+    assert_eq!(get(&drive, "/older"), b"not inside /old");
+}
+
+#[test]
+fn moving_onto_an_existing_path_or_into_itself_is_refused() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a/x", &b"x"[..]).unwrap();
+    drive.put("/b", &b"b"[..]).unwrap();
+
+    assert!(matches!(
+        drive.mv("/a/x", "/b"),
+        Err(Error::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        drive.mv("/a", "/a/inner"),
+        Err(Error::MoveIntoSelf { .. })
+    ));
+    assert!(matches!(
+        drive.mv("/missing", "/c"),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn a_path_cannot_be_both_a_file_and_a_folder() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a/b", &b"b"[..]).unwrap();
+
+    assert!(matches!(
+        drive.put("/a", &b"x"[..]),
+        Err(Error::IsAFolder(_))
+    ));
+    assert!(matches!(
+        drive.put("/a/b/c", &b"x"[..]),
+        Err(Error::NotAFolder(_))
+    ));
+    assert!(matches!(
+        drive.get("/a", &mut Vec::new()),
+        Err(Error::IsAFolder(_))
+    ));
+}
+
+#[test]
+fn deleting_a_folder_deletes_everything_under_it() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/tmp/a", &b"a"[..]).unwrap();
+    drive.put("/tmp/b/c", &b"c"[..]).unwrap();
+    drive.put("/keep", &b"k"[..]).unwrap();
+
+    drive.rm("/tmp").unwrap();
+
+    assert_eq!(drive.list("/").unwrap(), vec![file("keep", 1)]);
+    assert_eq!(blob_files(&f).len(), 1);
+}
+
+#[test]
+fn relative_and_dot_dot_paths_are_rejected() {
+    let f = fixture();
+    let mut drive = init(&f);
+
+    assert!(matches!(
+        drive.put("relative", &b""[..]),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(matches!(
+        drive.put("/a/../b", &b""[..]),
+        Err(Error::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn initialising_twice_in_the_same_home_is_refused() {
+    let f = fixture();
+    drop(init(&f));
+
+    let err = Drive::init(
+        &f.home,
+        InitOptions {
+            passphrase: "x".into(),
+            local_dir: f.blobs.clone(),
+            kdf: KdfCost::Testing,
+        },
+    )
+    .err()
+    .unwrap();
+
+    assert!(matches!(err, Error::AlreadyInitialised(_)), "{err:?}");
+}
+
+#[test]
+fn swapping_two_blobs_fails_get_with_an_integrity_error() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a", &b"aaaa"[..]).unwrap();
+    drive.put("/b", &b"bbbb"[..]).unwrap();
+    let blobs = blob_files(&f);
+    let (a, b) = (
+        std::fs::read(&blobs[0]).unwrap(),
+        std::fs::read(&blobs[1]).unwrap(),
+    );
+    std::fs::write(&blobs[0], b).unwrap();
+    std::fs::write(&blobs[1], a).unwrap();
+
+    let err = drive.get("/a", &mut Vec::new()).unwrap_err();
+
+    assert!(matches!(err, Error::Integrity { .. }), "{err:?}");
+}
+
+/// Yields `ok_bytes` of content, then fails.
+struct FailingReader {
+    ok_bytes: usize,
+}
+
+impl std::io::Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.ok_bytes == 0 {
+            return Err(std::io::Error::other("disk on fire"));
+        }
+        let n = buf.len().min(self.ok_bytes);
+        buf[..n].fill(7);
+        self.ok_bytes -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_failed_put_leaves_no_file_and_no_chunks_behind() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/keep", &b"old"[..]).unwrap();
+
+    let failed = drive.put(
+        "/keep",
+        FailingReader {
+            ok_bytes: 8 * 1024 * 1024 + 10,
+        },
+    );
+
+    assert!(failed.is_err());
+    assert_eq!(get(&drive, "/keep"), b"old");
+    assert_eq!(blob_files(&f).len(), 1);
+}
+
+#[test]
+fn opening_fails_if_the_local_directory_has_gone_missing() {
+    let f = fixture();
+    drop(init(&f));
+    std::fs::remove_dir_all(&f.blobs).unwrap();
+
+    assert!(Drive::open(&f.home, "correct horse").is_err());
+    assert!(!f.blobs.exists());
+}
+
+#[test]
+fn an_empty_passphrase_is_refused() {
+    let f = fixture();
+    let err = Drive::init(
+        &f.home,
+        InitOptions {
+            passphrase: String::new(),
+            local_dir: f.blobs.clone(),
+            kdf: KdfCost::Testing,
+        },
+    )
+    .err()
+    .unwrap();
+
+    assert!(matches!(err, Error::EmptyPassphrase), "{err:?}");
+}
