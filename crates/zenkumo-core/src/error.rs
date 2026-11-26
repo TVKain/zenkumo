@@ -35,6 +35,10 @@ pub enum Error {
         #[source]
         source: ProviderError,
     },
+    #[error(
+        "Chunk {index} of {path} has no Replicas left: every Storage Account that held one was declared Lost or dropped it in a Scrub"
+    )]
+    ChunkLost { path: String, index: u64 },
     #[error("a Storage Account named {0} already exists")]
     StorageAccountExists(String),
     #[error("no Storage Account named {0}")]

@@ -11,7 +11,7 @@ use crate::path::{ancestors, folder_prefix};
 use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -27,7 +27,9 @@ CREATE TABLE storage_accounts (
     -- The Provider login, encrypted under the Master Key (ADR 0003).
     login        BLOB NOT NULL,
     capacity_cap INTEGER,
-    reserve      INTEGER NOT NULL
+    reserve      INTEGER NOT NULL,
+    -- Declared permanently gone by the user; it holds no Replicas.
+    lost         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE files (
     id   INTEGER PRIMARY KEY,
@@ -70,6 +72,8 @@ pub struct StorageAccountRecord {
     pub sealed_login: Vec<u8>,
     pub capacity_cap: Option<u64>,
     pub reserve: u64,
+    /// Set only by `mark_lost`; adding or updating an account ignores it.
+    pub lost: bool,
 }
 
 /// How much of a Storage Account the Virtual Drive uses.
@@ -91,6 +95,12 @@ pub struct NewChunk {
     pub storage_account_ids: Vec<i64>,
     /// Bytes the blob occupies on each Storage Account.
     pub stored_size: u64,
+}
+
+/// A Chunk and the Storage Accounts holding its Replicas.
+pub struct ChunkReplicas {
+    pub id: String,
+    pub holders: Vec<i64>,
 }
 
 pub struct Garbage {
@@ -239,9 +249,20 @@ impl Catalog {
         Ok(())
     }
 
+    /// Marks a Storage Account Lost: its Replicas stop counting and are
+    /// forgotten, along with any garbage on it, since its blobs are gone.
+    pub fn mark_lost(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE storage_accounts SET lost = 1 WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM replicas WHERE account_id = ?1", [id])?;
+        tx.execute("DELETE FROM garbage WHERE account_id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn storage_accounts(&self) -> Result<Vec<StorageAccountRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, uid, name, provider, login, capacity_cap, reserve
+            "SELECT id, uid, name, provider, login, capacity_cap, reserve, lost
              FROM storage_accounts ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -253,6 +274,7 @@ impl Catalog {
                 sealed_login: r.get(4)?,
                 capacity_cap: r.get(5)?,
                 reserve: r.get(6)?,
+                lost: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -384,6 +406,79 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every Chunk with the Storage Accounts holding its Replicas, including
+    /// Chunks that have none left.
+    pub fn chunk_replicas(&self) -> Result<Vec<ChunkReplicas>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, r.account_id FROM chunks c LEFT JOIN replicas r ON r.chunk_id = c.id
+             ORDER BY c.file_id, c.idx, r.account_id",
+        )?;
+        let mut chunks: Vec<ChunkReplicas> = Vec::new();
+        for row in stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+        })? {
+            let (id, account) = row?;
+            if chunks.last().is_none_or(|c| c.id != id) {
+                chunks.push(ChunkReplicas {
+                    id,
+                    holders: Vec::new(),
+                });
+            }
+            let chunk = chunks.last_mut().expect("just pushed");
+            chunk.holders.extend(account);
+        }
+        Ok(chunks)
+    }
+
+    /// Records a new Replica of an existing Chunk, claiming its blob from
+    /// garbage.
+    pub fn add_replica(&self, chunk_id: &str, account_id: i64, size: u64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
+            params![chunk_id, account_id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO replicas (chunk_id, account_id, size) VALUES (?1, ?2, ?3)",
+            params![chunk_id, account_id, size],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets a Replica whose blob is gone from its Storage Account.
+    pub fn forget_replica(&self, chunk_id: &str, account_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
+            params![chunk_id, account_id],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets a Replica whose blob is damaged, keeping the blob as garbage
+    /// so it is deleted.
+    pub fn discard_replica(&self, chunk_id: &str, account_id: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
+            params![chunk_id, account_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id) VALUES (?1, ?2)",
+            params![chunk_id, account_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// How many files have a Chunk with fewer Replicas than `factor`.
+    pub fn under_replicated_files(&self, factor: ReplicationFactor) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT count(DISTINCT c.file_id) FROM chunks c
+             WHERE (SELECT count(*) FROM replicas r WHERE r.chunk_id = c.id) < ?1",
+            [factor.get()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Records a blob about to be uploaded as garbage, so it is cleaned up
     /// unless `put_file` later claims it.
     pub fn expect_blob(&self, blob_id: &str, storage_account_id: i64) -> Result<()> {
@@ -468,17 +563,18 @@ fn file_in(conn: &Connection, path: &str) -> Result<Option<FileRecord>> {
         return Ok(None);
     };
     let mut stmt = conn.prepare(
-        "SELECT c.id, r.account_id FROM chunks c JOIN replicas r ON r.chunk_id = c.id
+        // A Chunk whose Replicas were all Lost or dropped still appears.
+        "SELECT c.id, r.account_id FROM chunks c LEFT JOIN replicas r ON r.chunk_id = c.id
          WHERE c.file_id = ?1 ORDER BY c.idx, r.account_id",
     )?;
     let mut chunks: Vec<(String, Vec<i64>)> = Vec::new();
     for row in stmt.query_map([file_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
     })? {
         let (id, account) = row?;
         match chunks.last_mut() {
-            Some((last, accounts)) if *last == id => accounts.push(account),
-            _ => chunks.push((id, vec![account])),
+            Some((last, accounts)) if *last == id => accounts.extend(account),
+            _ => chunks.push((id, account.into_iter().collect())),
         }
     }
     Ok(Some(FileRecord { size, chunks }))

@@ -243,7 +243,8 @@ impl Drive {
                 let id = random_id();
                 let blob = self.key.seal_chunk(&id, &buf[..n]);
                 let blob_size = blob.len() as u64;
-                let storage_account_ids = self.place_replicas(&mut targets, factor, &id, &blob)?;
+                let storage_account_ids =
+                    self.place_replicas(&mut targets, factor, &id, &blob, Vec::new())?;
                 stored.push(NewChunk {
                     id,
                     storage_account_ids,
@@ -290,7 +291,12 @@ impl Drive {
                         index,
                         source,
                     },
-                })?;
+                    ChunkFailure::NoReplicas => Error::ChunkLost {
+                        path: path.clone(),
+                        index,
+                    },
+                })?
+                .plain;
             out.write_all(&plain)?;
             written += plain.len() as u64;
         }
@@ -355,17 +361,19 @@ impl Drive {
         Ok(())
     }
 
-    /// Uploads one Chunk's blob to `factor` distinct Storage Accounts. An
-    /// account whose upload fails is skipped for the rest of the Put and
-    /// another is tried; returns the accounts now holding a Replica.
+    /// Uploads one Chunk's blob until, with the targets already `placed`,
+    /// it is on `factor` distinct Storage Accounts. An account whose upload
+    /// fails is skipped for the rest of the Put and another is tried;
+    /// returns the accounts that newly hold a Replica.
     fn place_replicas(
         &self,
         targets: &mut [PlacementTarget<'_>],
         factor: ReplicationFactor,
         id: &str,
         blob: &[u8],
+        mut placed: Vec<usize>,
     ) -> Result<Vec<i64>> {
-        let mut placed: Vec<usize> = Vec::new();
+        let already = placed.len();
         while placed.len() < factor.get() as usize {
             let more = choose_replica_targets(targets, factor, &placed, &self.instance_id)
                 // Running out because a Provider failed is reported as that failure.
@@ -391,7 +399,10 @@ impl Drive {
                 }
             }
         }
-        Ok(placed.iter().map(|&i| targets[i].account.id).collect())
+        Ok(placed[already..]
+            .iter()
+            .map(|&i| targets[i].account.id)
+            .collect())
     }
 
     /// Every Storage Account with the Room it has left, reading each
@@ -400,6 +411,7 @@ impl Drive {
     fn placement_targets(&self) -> Result<Vec<PlacementTarget<'_>>> {
         self.accounts
             .iter()
+            .filter(|account| !account.lost)
             .map(|account| {
                 let used = self.catalog.storage_account_usage(account.id)?.bytes;
                 let LiveRoom { room, unreadable } = account.live_room(used);
@@ -416,12 +428,12 @@ impl Drive {
     /// Reads a Chunk from the first Replica that can be fetched and passes
     /// its integrity check. Taken Over accounts are still read from: their
     /// Replicas still count.
-    fn read_chunk(&self, chunk_id: &str, holders: &[i64]) -> Result<Vec<u8>, ChunkFailure> {
+    fn read_chunk(&self, chunk_id: &str, holders: &[i64]) -> Result<ReadChunk, ChunkFailure> {
         let mut failure = None;
         for account in holders.iter().filter_map(|id| self.storage_account(*id)) {
             match account.provider().and_then(|p| p.get_blob(chunk_id)) {
                 Ok(blob) => match self.key.open_chunk(chunk_id, &blob) {
-                    Some(plain) => return Ok(plain),
+                    Some(plain) => return Ok(ReadChunk { blob, plain }),
                     None => failure = Some(ChunkFailure::Corrupt),
                 },
                 // A corrupt Replica says more about the Chunk than a missing one.
@@ -431,7 +443,123 @@ impl Drive {
                 Err(_) => {}
             }
         }
-        Err(failure.expect("every Chunk has a Replica on a known Storage Account"))
+        Err(failure.unwrap_or(ChunkFailure::NoReplicas))
+    }
+
+    /// How many files have a Chunk with fewer Replicas than the Replication
+    /// Factor.
+    pub fn under_replicated_files(&self) -> Result<u64> {
+        let factor = self.catalog.replication_factor()?;
+        self.catalog.under_replicated_files(factor)
+    }
+
+    /// Checks that every Replica in the Catalog still exists and passes its
+    /// integrity check. Missing and corrupt Replicas are dropped, which may
+    /// leave their Chunks Under-replicated; Replicas on accounts that cannot
+    /// be reached are skipped and still count.
+    pub fn scrub(&mut self) -> Result<ScrubReport> {
+        let mut report = ScrubReport::default();
+        for chunk in self.catalog.chunk_replicas()? {
+            for &account_id in &chunk.holders {
+                let Some(account) = self.storage_account(account_id) else {
+                    continue;
+                };
+                match account.provider().and_then(|p| p.get_blob(&chunk.id)) {
+                    Ok(blob) if self.key.open_chunk(&chunk.id, &blob).is_some() => {}
+                    Ok(_) => {
+                        report.corrupt += 1;
+                        self.catalog.discard_replica(&chunk.id, account_id)?;
+                    }
+                    Err(ProviderError::NotFound(_)) => {
+                        report.missing += 1;
+                        self.catalog.forget_replica(&chunk.id, account_id)?;
+                    }
+                    Err(_) => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                }
+                report.checked += 1;
+            }
+        }
+        self.collect_garbage();
+        report.under_replicated_files = self.under_replicated_files()?;
+        Ok(report)
+    }
+
+    /// Makes new Replicas, following the usual placement rules and Room,
+    /// until every Chunk meets the Replication Factor, and removes Replicas
+    /// beyond it. Chunks that cannot be repaired now (no readable Replica,
+    /// or nowhere to put one) are left and counted in the report.
+    pub fn repair(&mut self) -> Result<RepairReport> {
+        let factor = self.catalog.replication_factor()?;
+        let needed = factor.get() as usize;
+        let mut replicas_added = 0;
+        let mut replicas_removed = 0;
+        let mut targets = self.placement_targets()?;
+        for chunk in self.catalog.chunk_replicas()? {
+            if chunk.holders.len() > needed {
+                for account_id in self.extra_replicas(&chunk.holders, needed) {
+                    self.catalog.discard_replica(&chunk.id, account_id)?;
+                    replicas_removed += 1;
+                }
+                continue;
+            }
+            if chunk.holders.len() == needed {
+                continue;
+            }
+            let Ok(ReadChunk { blob, .. }) = self.read_chunk(&chunk.id, &chunk.holders) else {
+                continue;
+            };
+            let placed = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| chunk.holders.contains(&t.account.id))
+                .map(|(i, _)| i)
+                .collect();
+            match self.place_replicas(&mut targets, factor, &chunk.id, &blob, placed) {
+                Ok(new) => {
+                    for account_id in new {
+                        self.catalog
+                            .add_replica(&chunk.id, account_id, blob.len() as u64)?;
+                        replicas_added += 1;
+                    }
+                }
+                // Nowhere to put it now; the next Repair tries again.
+                Err(Error::NoRoom { .. } | Error::Provider(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        drop(targets);
+        // Uploads that were not recorded are garbage.
+        self.collect_garbage();
+        Ok(RepairReport {
+            replicas_added,
+            replicas_removed,
+            under_replicated_files: self.under_replicated_files()?,
+        })
+    }
+
+    /// Which of a Chunk's Replicas to remove so `keep` remain, keeping them
+    /// on as many distinct Providers as possible.
+    fn extra_replicas(&self, holders: &[i64], keep: usize) -> Vec<i64> {
+        let provider = |id: i64| self.storage_account(id).map(StorageAccount::provider_id);
+        let mut kept: Vec<i64> = Vec::new();
+        for &id in holders {
+            if kept.len() < keep && !kept.iter().any(|&k| provider(k) == provider(id)) {
+                kept.push(id);
+            }
+        }
+        for &id in holders {
+            if kept.len() < keep && !kept.contains(&id) {
+                kept.push(id);
+            }
+        }
+        holders
+            .iter()
+            .copied()
+            .filter(|id| !kept.contains(id))
+            .collect()
     }
 
     fn storage_account(&self, id: i64) -> Option<&StorageAccount> {
@@ -462,8 +590,42 @@ impl Drive {
     }
 }
 
+/// What Scrub found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubReport {
+    /// Replicas that could be read, whether intact or not.
+    pub checked: u64,
+    /// Replicas whose blob was gone; dropped.
+    pub missing: u64,
+    /// Replicas that failed their integrity check; dropped and deleted.
+    pub corrupt: u64,
+    /// Replicas on Storage Accounts that could not be reached; kept.
+    pub skipped: u64,
+    /// Files Under-replicated afterwards.
+    pub under_replicated_files: u64,
+}
+
+/// What Repair did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairReport {
+    pub replicas_added: u64,
+    /// Replicas beyond the Replication Factor, removed.
+    pub replicas_removed: u64,
+    /// Files still Under-replicated afterwards.
+    pub under_replicated_files: u64,
+}
+
+/// A Chunk read back from one of its Replicas.
+struct ReadChunk {
+    /// The encrypted blob as stored, ready to copy to another account.
+    blob: Vec<u8>,
+    plain: Vec<u8>,
+}
+
 /// Why no Replica of a Chunk could be read.
 enum ChunkFailure {
+    /// The Catalog records no Replica of it at all.
+    NoReplicas,
     /// At least one Replica was fetched, but none passed its integrity check.
     Corrupt,
     /// No Replica could be fetched; holds the last error.

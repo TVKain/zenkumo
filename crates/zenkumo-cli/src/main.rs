@@ -49,6 +49,12 @@ enum Command {
     Mv { from: String, to: String },
     /// Delete a file, or a folder and everything in it.
     Rm { path: String },
+    /// Check that every Replica still exists and is intact. Missing or
+    /// corrupt ones are dropped; run `repair` afterwards.
+    Scrub,
+    /// Make new Replicas until every Chunk meets the Replication Factor, and
+    /// remove extras. Exits with an error while files stay Under-replicated.
+    Repair,
 }
 
 #[derive(Subcommand)]
@@ -97,6 +103,14 @@ enum AccountCommand {
     },
     /// Remove a Storage Account that holds no Replicas.
     Rm { name: String },
+    /// Declare a Storage Account permanently gone (banned, deleted, wiped).
+    /// Its Replicas stop counting at once. This cannot be undone.
+    Lost {
+        name: String,
+        /// Confirm that the account is gone for good.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -180,8 +194,35 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Mv { from, to } => drive.mv(&from, &to)?,
         Command::Rm { path } => drive.rm(&path)?,
+        Command::Scrub => {
+            let report = drive.scrub()?;
+            println!(
+                "Checked {} Replica(s): {} missing, {} corrupt, {} skipped (Storage Account unreachable).",
+                report.checked, report.missing, report.corrupt, report.skipped
+            );
+            print_under_replicated(report.under_replicated_files);
+        }
+        Command::Repair => {
+            let report = drive.repair()?;
+            println!(
+                "Added {} Replica(s), removed {}.",
+                report.replicas_added, report.replicas_removed
+            );
+            match report.under_replicated_files {
+                0 => println!("Every file meets the Replication Factor."),
+                n => bail!(
+                    "{n} file(s) still Under-replicated; add Storage Accounts or free up Room, then run `zenkumo repair` again"
+                ),
+            }
+        }
     }
     Ok(())
+}
+
+fn print_under_replicated(files: u64) {
+    if files > 0 {
+        println!("{files} file(s) Under-replicated; run `zenkumo repair`.");
+    }
 }
 
 /// Downloads into a temporary file next to the destination and renames it
@@ -249,6 +290,7 @@ fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
                     StorageAccountState::Full => "full",
                     StorageAccountState::Unavailable => "unavailable",
                     StorageAccountState::TakenOver => "taken over",
+                    StorageAccountState::Lost => "lost",
                 };
                 let room = a.room.map_or_else(|| "unlimited".into(), human_size);
                 writeln!(
@@ -289,6 +331,16 @@ fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
             drive.edit_storage_account(&name, edit)?;
         }
         AccountCommand::Rm { name } => drive.remove_storage_account(&name)?,
+        AccountCommand::Lost { name, yes } => {
+            if !yes {
+                bail!(
+                    "marking {name} Lost cannot be undone; pass --yes if it is gone for good. Its Replicas stop counting at once."
+                );
+            }
+            drive.mark_storage_account_lost(&name)?;
+            println!("Storage Account {name} is Lost.");
+            print_under_replicated(drive.under_replicated_files()?);
+        }
     }
     Ok(())
 }

@@ -214,3 +214,36 @@ fn a_full_account_shows_as_full_and_gets_no_new_replicas() {
         .stdout(contains("small\tlocal-dir\tfull\t0 B\t"))
         .stdout(contains("big\tlocal-dir\tavailable\t46 B\t"));
 }
+
+#[test]
+fn lost_accounts_scrub_and_repair_report_under_replicated_files() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
+
+    ok(&["init"]);
+    for name in ["a", "b", "c"] {
+        ok(&["account", "add", name, "local-dir", "--path", name]);
+    }
+    ok(&["put", "f.txt", "/f"]);
+
+    fails(&["account", "lost", "a"]).stderr(contains("cannot be undone; pass --yes"));
+    ok(&["account", "lost", "a", "--yes"])
+        .stdout(contains("1 file(s) Under-replicated; run `zenkumo repair`"));
+    ok(&["account", "ls"]).stdout(contains("a\tlocal-dir\tlost\t"));
+    ok(&["repair"]).stdout(contains(
+        "Added 1 Replica(s), removed 0.\nEvery file meets the Replication Factor.",
+    ));
+    ok(&["scrub"]).stdout(contains(
+        "Checked 2 Replica(s): 0 missing, 0 corrupt, 0 skipped (Storage Account unreachable).",
+    ));
+
+    // Only one account left: Repair cannot reach factor 2.
+    ok(&["account", "lost", "b", "--yes"]);
+    fails(&["repair"])
+        .stdout(contains("Added 0 Replica(s), removed 0."))
+        .stderr(contains("1 file(s) still Under-replicated"));
+    std::fs::remove_dir_all(tmp.path().join("c")).unwrap();
+    ok(&["scrub"]).stdout(contains("1 skipped"));
+}
