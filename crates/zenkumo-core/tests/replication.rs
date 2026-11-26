@@ -338,4 +338,36 @@ fn the_reserve_keeps_an_account_full_until_room_frees_up() {
     assert_eq!(f.state("shared"), StorageAccountState::Available);
     f.drive.put("/g", &content(1)[..]).unwrap();
     assert_eq!(f.blobs("shared").len(), 1);
+
+    // Full again: its Replica still reads.
+    f.set_free_space("shared", 0);
+    assert_eq!(f.state("shared"), StorageAccountState::Full);
+    assert_eq!(f.get("/g").unwrap(), content(1));
+}
+
+#[test]
+fn a_put_reports_why_free_space_could_not_be_read() {
+    let mut f = Fixture::new(1);
+    f.add_fake("broken", FakeKind::Alpha);
+    fs::write(free_space_file(&f.dir("broken")), "not a number").unwrap();
+
+    let err = f.drive.put("/f", &content(1)[..]).unwrap_err();
+    assert!(matches!(err, Error::Provider(_)), "{err:?}");
+    let accounts = f.drive.storage_accounts().unwrap();
+    assert_eq!(accounts[0].state, StorageAccountState::Unavailable);
+    assert_eq!(accounts[0].room, Some(0), "it takes nothing");
+}
+
+#[test]
+fn a_taken_over_account_shows_as_taken_over_even_if_its_free_space_cannot_be_read() {
+    let mut f = Fixture::new(1);
+    f.add_fake("gone", FakeKind::Alpha);
+    fs::write(
+        f.dir("gone").join("ze").join(OWNER_MARKER),
+        "another instance",
+    )
+    .unwrap();
+    fs::write(free_space_file(&f.dir("gone")), "not a number").unwrap();
+
+    assert_eq!(f.state("gone"), StorageAccountState::TakenOver);
 }

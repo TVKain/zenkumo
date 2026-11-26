@@ -163,9 +163,18 @@ impl StorageAccount {
     }
 
     /// Room right now: the Provider's free space is read live, never cached.
-    pub(super) fn live_room(&self, used: u64) -> Result<Option<u64>, ProviderError> {
-        let free_space = self.provider()?.free_space()?;
-        Ok(self.room(used, free_space))
+    pub(super) fn live_room(&self, used: u64) -> LiveRoom {
+        match self.provider().and_then(Provider::free_space) {
+            Ok(free_space) => LiveRoom {
+                room: self.room(used, free_space),
+                unreadable: None,
+            },
+            // An account that cannot report its free space takes nothing.
+            Err(e) => LiveRoom {
+                room: Some(0),
+                unreadable: Some(e),
+            },
+        }
     }
 
     /// How many more bytes may be placed here, given what Zenkumo already
@@ -192,8 +201,8 @@ fn room(
     let under_cap = capacity_cap.map(|cap| cap.saturating_sub(used));
     let above_reserve = free_space.map(|free| free.saturating_sub(reserve));
     match (under_cap, above_reserve) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+        (Some(cap), Some(free)) => Some(cap.min(free)),
+        (cap, free) => cap.or(free),
     }
 }
 
@@ -303,15 +312,14 @@ impl Drive {
             .iter()
             .map(|a| {
                 let usage = self.catalog.storage_account_usage(a.id)?;
-                let live_room = a.live_room(usage.bytes);
-                let state = match (a.ownership(&self.instance_id), &live_room) {
-                    (Ownership::Unavailable, _) | (_, Err(_)) => StorageAccountState::Unavailable,
-                    (Ownership::TakenOver, _) => StorageAccountState::TakenOver,
-                    (Ownership::Ours, Ok(room)) if is_full(*room) => StorageAccountState::Full,
-                    (Ownership::Ours, Ok(_)) => StorageAccountState::Available,
+                let LiveRoom { room, unreadable } = a.live_room(usage.bytes);
+                let state = match a.ownership(&self.instance_id) {
+                    Ownership::TakenOver => StorageAccountState::TakenOver,
+                    Ownership::Unavailable => StorageAccountState::Unavailable,
+                    Ownership::Ours if unreadable.is_some() => StorageAccountState::Unavailable,
+                    Ownership::Ours if is_full(room) => StorageAccountState::Full,
+                    Ownership::Ours => StorageAccountState::Available,
                 };
-                // An account whose free space cannot be read takes nothing.
-                let room = live_room.unwrap_or(Some(0));
                 Ok(StorageAccountInfo {
                     name: a.settings.name.clone(),
                     provider: a.settings.login.provider(),
@@ -411,6 +419,15 @@ impl Drive {
     }
 }
 
+/// A Storage Account's Room as just read from its Provider.
+pub(super) struct LiveRoom {
+    /// `None` means unlimited.
+    pub(super) room: Option<u64>,
+    /// Why the Provider's free space could not be read, in which case the
+    /// account takes nothing.
+    pub(super) unreadable: Option<ProviderError>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::room;
@@ -418,17 +435,17 @@ mod tests {
     const NONE: Option<u64> = None;
 
     #[test]
-    fn room_for_every_combination_of_cap_quota_and_reserve() {
+    fn room_for_every_combination_of_cap_free_space_and_reserve() {
         // (capacity cap, used by Zenkumo, Provider free space, reserve) -> Room
         let cases = [
-            // Neither a cap nor a quota: unlimited, whatever the Reserve.
+            // Neither a cap nor a free-space figure: unlimited, whatever the Reserve.
             ((NONE, 500, NONE, 0), NONE),
             ((NONE, 500, NONE, 100), NONE),
             // Only a cap: cap minus usage; the Reserve has nothing to apply to.
             ((Some(1000), 300, NONE, 0), Some(700)),
             ((Some(1000), 300, NONE, 100), Some(700)),
             ((Some(1000), 1300, NONE, 0), Some(0)),
-            // Only a quota: free space minus Reserve.
+            // Only free space: free space minus Reserve.
             ((NONE, 300, Some(2000), 0), Some(2000)),
             ((NONE, 300, Some(2000), 500), Some(1500)),
             ((NONE, 300, Some(400), 500), Some(0)),

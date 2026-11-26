@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use tempfile::TempDir;
+use zenkumo_core::provider::ProviderError;
 use zenkumo_core::{
     Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, StorageAccountState,
     Takeover,
@@ -465,8 +466,12 @@ fn a_missing_local_directory_makes_its_account_unavailable_without_recreating_it
     assert_eq!(accounts[0].state, StorageAccountState::Unavailable);
     let err = drive.get("/a", Vec::new()).unwrap_err();
     assert!(matches!(err, Error::ChunkUnavailable { .. }), "{err:?}");
+    // The Put says why, rather than that there is no Room.
     let err = drive.put("/b", &b"data"[..]).unwrap_err();
-    assert!(matches!(err, Error::NoRoom { .. }), "{err:?}");
+    assert!(
+        matches!(err, Error::Provider(ProviderError::Unavailable(_))),
+        "{err:?}"
+    );
     assert!(!f.blobs.exists());
 }
 

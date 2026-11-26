@@ -15,7 +15,7 @@ use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
 use crate::provider::ProviderError;
 use crate::{Error, Result};
-use accounts::{StorageAccount, is_full};
+use accounts::{LiveRoom, StorageAccount, is_full};
 
 /// Every Chunk holds this many bytes of file content, except a file's last.
 pub const CHUNK_SIZE: usize = 8 * 1024 * 1024;
@@ -94,9 +94,12 @@ pub struct Drive {
 struct PlacementTarget<'a> {
     account: &'a StorageAccount,
     room: Option<u64>,
-    /// Set once it is Taken Over or an upload to it fails; this Put places
+    /// Set once it is Taken Over or a Provider call fails; this Put places
     /// nothing more on it.
     excluded: bool,
+    /// The Provider error that excluded it, reported if the Put then cannot
+    /// meet the Replication Factor.
+    failure: Option<ProviderError>,
 }
 
 impl PlacementTarget<'_> {
@@ -363,11 +366,15 @@ impl Drive {
         blob: &[u8],
     ) -> Result<Vec<i64>> {
         let mut placed: Vec<usize> = Vec::new();
-        let mut upload_error = None;
         while placed.len() < factor.get() as usize {
             let more = choose_replica_targets(targets, factor, &placed, &self.instance_id)
-                // Running out because uploads failed is reported as that failure.
-                .map_err(|no_room| upload_error.take().unwrap_or(no_room))?;
+                // Running out because a Provider failed is reported as that failure.
+                .map_err(|no_room| {
+                    targets
+                        .iter_mut()
+                        .find_map(|t| t.failure.take())
+                        .map_or(no_room, Error::from)
+                })?;
             for i in more {
                 let target = &mut targets[i];
                 // Recorded first, so a partly written blob is cleaned up.
@@ -379,7 +386,7 @@ impl Drive {
                     }
                     Err(e) => {
                         target.excluded = true;
-                        upload_error = Some(Error::from(e));
+                        target.failure = Some(e);
                     }
                 }
             }
@@ -395,11 +402,12 @@ impl Drive {
             .iter()
             .map(|account| {
                 let used = self.catalog.storage_account_usage(account.id)?.bytes;
-                let live_room = account.live_room(used);
+                let LiveRoom { room, unreadable } = account.live_room(used);
                 Ok(PlacementTarget {
                     account,
-                    excluded: live_room.is_err(),
-                    room: live_room.unwrap_or(Some(0)),
+                    room,
+                    excluded: unreadable.is_some(),
+                    failure: unreadable,
                 })
             })
             .collect()
