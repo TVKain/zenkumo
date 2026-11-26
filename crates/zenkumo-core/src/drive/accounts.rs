@@ -2,7 +2,7 @@
 //! enforced through each account's Owner Marker: an Instance only ever
 //! writes to accounts whose marker names it.
 
-use super::{Drive, MAX_BLOB_SIZE};
+use super::{Drive, MAX_BLOB_SIZE, Removal, RemovalReport};
 use crate::catalog::{Catalog, StorageAccountRecord};
 use crate::crypto::{MasterKey, random_id};
 use crate::owner_marker::{self, Owner};
@@ -401,17 +401,20 @@ impl Drive {
         Ok(())
     }
 
-    /// Removes a Storage Account that holds no Replicas, deleting its Owner
-    /// Marker if it is still ours.
-    pub fn remove_storage_account(&mut self, name: &str) -> Result<()> {
+    /// Removes a Storage Account, first Draining its Replicas onto others
+    /// or, with [`Removal::Force`], forgetting them. Its Owner Marker is
+    /// deleted if it is still ours.
+    pub fn remove_storage_account(
+        &mut self,
+        name: &str,
+        removal: Removal,
+    ) -> Result<RemovalReport> {
         let index = self.storage_account_index(name)?;
         let id = self.accounts[index].id;
-        let replicas = self.catalog.storage_account_usage(id)?.replicas;
-        if replicas > 0 {
-            return Err(Error::StorageAccountHoldsReplicas {
-                name: name.to_owned(),
-                replicas,
-            });
+        let mut report = RemovalReport::default();
+        match removal {
+            Removal::Drain => report.replicas_moved = self.drain(id, name)?,
+            Removal::Force => self.catalog.discard_replicas_on(id)?,
         }
         self.collect_garbage();
         let account = &self.accounts[index];
@@ -419,7 +422,10 @@ impl Drive {
         // Blobs left on a Taken Over account are no longer ours to delete
         // (a Lost one has none); anywhere else, removing now would leak them.
         let blobs = self.catalog.garbage_count(id)?;
-        if blobs > 0 && matches!(ownership, Ownership::Ours | Ownership::Unavailable) {
+        if blobs > 0
+            && removal == Removal::Drain
+            && matches!(ownership, Ownership::Ours | Ownership::Unavailable)
+        {
             return Err(Error::StorageAccountHasGarbage {
                 name: name.to_owned(),
                 blobs,
@@ -428,9 +434,11 @@ impl Drive {
         if matches!(ownership, Ownership::Ours) {
             owner_marker::remove(account.provider()?)?;
         }
+        report.blobs_left = blobs;
         self.catalog.remove_storage_account(id)?;
         self.accounts.remove(index);
-        Ok(())
+        report.under_replicated_files = self.under_replicated_files()?;
+        Ok(report)
     }
 
     /// Declares a Storage Account permanently gone. Its Replicas stop

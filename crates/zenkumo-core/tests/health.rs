@@ -3,7 +3,7 @@
 //! the Replication Factor.
 
 use common::{Fixture, content};
-use zenkumo_core::{Error, FakeKind, ReplicationFactor, ScrubReport, StorageAccountState};
+use zenkumo_core::{Error, FakeKind, Removal, ReplicationFactor, ScrubReport, StorageAccountState};
 
 mod common;
 
@@ -142,7 +142,7 @@ fn a_chunk_whose_only_replica_was_lost_cannot_be_read_or_repaired() {
 
     // Once Lost it holds nothing, so it can be removed; its folder is left
     // alone.
-    f.drive.remove_storage_account("a").unwrap();
+    f.drive.remove_storage_account("a", Removal::Drain).unwrap();
     assert_eq!(f.blobs("a").len(), 1);
     assert!(f.dir("a").join("ze").join(common::OWNER_MARKER).exists());
 }
@@ -218,6 +218,6 @@ fn a_corrupt_replica_on_a_taken_over_account_is_dropped_but_its_blob_left_alone(
     assert_eq!(f.blobs("b").len(), 1, "not ours to delete");
 
     // Removing it forgets the blob without touching it.
-    f.drive.remove_storage_account("b").unwrap();
+    f.drive.remove_storage_account("b", Removal::Drain).unwrap();
     assert_eq!(f.blobs("b").len(), 1);
 }

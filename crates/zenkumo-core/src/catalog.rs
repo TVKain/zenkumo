@@ -103,6 +103,15 @@ pub struct ChunkReplicas {
     pub holders: Vec<i64>,
 }
 
+/// A Replica on one Storage Account, with where its Chunk sits in its file.
+pub struct HeldReplica {
+    pub chunk_id: String,
+    /// Bytes its blob occupies.
+    pub size: u64,
+    pub path: String,
+    pub index: u64,
+}
+
 /// One Replica: a Chunk's blob on one Storage Account.
 #[derive(Clone, Copy)]
 pub struct ReplicaRef<'a> {
@@ -419,6 +428,24 @@ impl Catalog {
         chunks_with_holders(&self.conn, None)
     }
 
+    /// Every Replica on `account_id`, in file and Chunk order.
+    pub fn replicas_on(&self, account_id: i64) -> Result<Vec<HeldReplica>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.chunk_id, r.size, f.path, c.idx FROM replicas r
+             JOIN chunks c ON c.id = r.chunk_id JOIN files f ON f.id = c.file_id
+             WHERE r.account_id = ?1 ORDER BY c.file_id, c.idx",
+        )?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok(HeldReplica {
+                chunk_id: r.get(0)?,
+                size: r.get(1)?,
+                path: r.get(2)?,
+                index: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Records a new Replica of an existing Chunk, claiming its blob from
     /// garbage.
     pub fn add_replica(&self, replica: ReplicaRef<'_>, size: u64) -> Result<()> {
@@ -451,6 +478,19 @@ impl Catalog {
             "INSERT OR IGNORE INTO garbage (blob_id, account_id) VALUES (?1, ?2)",
             params![replica.chunk_id, replica.account_id],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets every Replica on `account_id`, keeping their blobs as garbage.
+    pub fn discard_replicas_on(&mut self, account_id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id)
+             SELECT chunk_id, account_id FROM replicas WHERE account_id = ?1",
+            [account_id],
+        )?;
+        tx.execute("DELETE FROM replicas WHERE account_id = ?1", [account_id])?;
         tx.commit()?;
         Ok(())
     }

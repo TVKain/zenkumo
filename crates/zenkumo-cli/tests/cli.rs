@@ -109,7 +109,8 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
         "{ls}"
     );
 
-    fails(&["account", "rm", "disk"]).stderr(contains("still holds 1 Replica"));
+    fails(&["account", "rm", "disk"])
+        .stderr(contains("lack the Room for 1 of its Chunk(s)").and(contains("--force")));
     ok(&[
         "account",
         "edit",
@@ -248,4 +249,23 @@ fn lost_accounts_scrub_and_repair_report_under_replicated_files() {
         .stderr(contains("1 file(s) still Under-replicated"));
     std::fs::remove_dir_all(tmp.path().join("c")).unwrap();
     ok(&["scrub"]).stdout(contains("1 skipped"));
+}
+
+#[test]
+fn removing_an_account_drains_it_unless_forced() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+
+    ok(&["init"]);
+    for name in ["a", "b", "c"] {
+        ok(&["account", "add", name, "local-dir", "--path", name]);
+    }
+    ok(&["put", "f.txt", "/f"]);
+    // Placement fills a and b first.
+    ok(&["account", "rm", "a"]).stdout("Moved 1 Replica(s) off a.\nStorage Account a removed.\n");
+    ok(&["account", "rm", "b", "--force"])
+        .stdout("Storage Account b removed.\n1 file(s) Under-replicated; run `zenkumo repair`.\n");
+    ok(&["status"]).stdout(contains("Under-replicated files: 1\n"));
+    ok(&["get", "/f", "-"]).stdout("hello");
 }

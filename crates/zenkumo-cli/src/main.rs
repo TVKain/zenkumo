@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
-    Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor,
-    StorageAccountEdit, StorageAccountState, Takeover,
+    Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
+    ReplicationFactor, StorageAccountEdit, StorageAccountState, Takeover,
 };
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
@@ -104,8 +104,16 @@ enum AccountCommand {
         #[arg(long, value_parser = parse_size)]
         reserve: Option<u64>,
     },
-    /// Remove a Storage Account that holds no Replicas.
-    Rm { name: String },
+    /// Remove a Storage Account, first Draining it: every Replica it holds
+    /// is moved onto the other Storage Accounts. Refused if they lack the
+    /// Room.
+    Rm {
+        name: String,
+        /// Remove it at once without Draining, leaving its files
+        /// Under-replicated until `zenkumo repair`.
+        #[arg(long)]
+        force: bool,
+    },
     /// Declare a Storage Account permanently gone (banned, deleted, wiped).
     /// Its Replicas stop counting at once. This cannot be undone.
     Lost {
@@ -229,6 +237,35 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Removes a Storage Account, Draining it first unless `force`d.
+fn remove_account(drive: &mut Drive, name: &str, force: bool) -> Result<()> {
+    let removal = if force {
+        Removal::Force
+    } else {
+        Removal::Drain
+    };
+    let report = drive
+        .remove_storage_account(name, removal)
+        .map_err(|e| match e {
+            Error::NoRoomToDrain { .. } | Error::StorageAccountHasGarbage { .. } => {
+                anyhow!("{e}. Pass --force to remove it anyway")
+            }
+            e => e.into(),
+        })?;
+    if report.replicas_moved > 0 {
+        println!("Moved {} Replica(s) off {name}.", report.replicas_moved);
+    }
+    println!("Storage Account {name} removed.");
+    if report.blobs_left > 0 {
+        println!(
+            "{} blob(s) were left on its storage; delete them there by hand if you no longer need them.",
+            report.blobs_left
+        );
+    }
+    print_under_replicated(report.under_replicated_files);
+    Ok(())
+}
+
 fn print_under_replicated(files: u64) {
     if files > 0 {
         println!("{files} file(s) Under-replicated; run `zenkumo repair`.");
@@ -340,7 +377,7 @@ fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
             }
             drive.edit_storage_account(&name, edit)?;
         }
-        AccountCommand::Rm { name } => drive.remove_storage_account(&name)?,
+        AccountCommand::Rm { name, force } => remove_account(drive, &name, force)?,
         AccountCommand::Lost { name, yes } => {
             if !yes {
                 bail!(
