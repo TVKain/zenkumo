@@ -1,4 +1,6 @@
-use common::{FULL_BLOB, Fixture, OWNER_MARKER, content};
+//! Draining a Storage Account before it is removed, or forcing it out.
+
+use common::{FULL_BLOB, Fixture, OWNER_MARKER, content, free_space_file};
 use zenkumo_core::{Error, FakeKind, Removal, RemovalReport, ReplicationFactor};
 
 mod common;
@@ -22,9 +24,10 @@ fn removing_an_account_that_holds_replicas_drains_it_first() {
     assert_eq!(
         report,
         RemovalReport {
-            replicas_moved: 2,
+            replicas_added: 2,
             under_replicated_files: 0,
             blobs_left: 0,
+            owner_marker_left: false,
         }
     );
     assert_eq!(f.drive.storage_accounts().unwrap().len(), 2);
@@ -72,9 +75,10 @@ fn a_forced_removal_leaves_chunks_under_replicated_for_repair() {
     assert_eq!(
         report,
         RemovalReport {
-            replicas_moved: 0,
+            replicas_added: 0,
             under_replicated_files: 1,
             blobs_left: 0,
+            owner_marker_left: false,
         }
     );
     assert!(f.blobs("a").is_empty(), "its blobs are deleted");
@@ -111,9 +115,10 @@ fn an_unavailable_account_is_drained_from_other_replicas_then_forced_out() {
     assert_eq!(
         report,
         RemovalReport {
-            replicas_moved: 0,
+            replicas_added: 0,
             under_replicated_files: 0,
             blobs_left: 2,
+            owner_marker_left: true,
         }
     );
     std::fs::remove_dir_all(f.dir("b")).unwrap();
@@ -141,15 +146,23 @@ fn a_drain_that_fails_midway_keeps_its_progress_and_resumes() {
         .drive
         .remove_storage_account("a", Removal::Drain)
         .unwrap_err();
+    let Error::DrainInterrupted {
+        replicas_added: 1,
+        source,
+        ..
+    } = &err
+    else {
+        panic!("{err:?}");
+    };
     assert!(
-        matches!(&err, Error::ChunkUnavailable { path, index: 0, .. } if path == "/2"),
-        "{err:?}"
+        matches!(&**source, Error::ChunkUnavailable { path, index: 0, .. } if path == "/2"),
+        "{source:?}"
     );
     assert_eq!((replicas(&f, "a"), replicas(&f, "b")), (1, 1), "/1 moved");
 
     std::fs::rename(&aside, f.dir("a").join(&second)).unwrap();
     let report = f.drive.remove_storage_account("a", Removal::Drain).unwrap();
-    assert_eq!(report.replicas_moved, 1);
+    assert_eq!(report.replicas_added, 1);
     assert_eq!(f.get("/1").unwrap(), b"first");
     assert_eq!(f.get("/2").unwrap(), b"second");
 }
@@ -188,8 +201,77 @@ fn an_extra_replica_is_dropped_without_reading_it() {
     std::fs::rename(f.dir("b"), &gone).unwrap();
 
     let report = f.drive.remove_storage_account("a", Removal::Drain).unwrap();
-    assert_eq!(report.replicas_moved, 0);
+    assert_eq!(report.replicas_added, 0);
     assert_eq!(report.under_replicated_files, 0);
     std::fs::rename(&gone, f.dir("b")).unwrap();
     assert_eq!(f.get("/f").unwrap(), b"data");
+}
+
+#[test]
+fn forcing_out_the_last_replica_of_a_file_is_refused() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.add_local("b");
+    f.drive.put("/f", &b"data"[..]).unwrap();
+    let holder = if replicas(&f, "a") == 1 { "a" } else { "b" };
+
+    let err = f
+        .drive
+        .remove_storage_account(holder, Removal::Force)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::RemovalWouldLoseFiles { files: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(f.drive.storage_accounts().unwrap().len(), 2);
+    assert_eq!(f.get("/f").unwrap(), b"data");
+}
+
+#[test]
+fn an_account_whose_free_space_cannot_be_read_is_reported_not_counted_as_full() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/f", &b"data"[..]).unwrap();
+    f.add_fake("b", FakeKind::Alpha);
+    std::fs::write(free_space_file(&f.dir("b")), "not a number").unwrap();
+
+    let err = f
+        .drive
+        .remove_storage_account("a", Removal::Drain)
+        .unwrap_err();
+    assert!(err.to_string().contains("bad free-space file"), "{err}");
+    assert_eq!(replicas(&f, "a"), 1);
+}
+
+#[test]
+fn a_draining_account_that_cannot_report_its_free_space_is_still_told_it_lacks_room() {
+    let mut f = Fixture::new(1);
+    f.add_fake("a", FakeKind::Alpha);
+    f.drive.put("/f", &b"data"[..]).unwrap();
+    std::fs::write(free_space_file(&f.dir("a")), "not a number").unwrap();
+
+    let err = f
+        .drive
+        .remove_storage_account("a", Removal::Drain)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::NoRoomToDrain { chunks: 1, .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_drain_brings_an_under_replicated_chunk_up_to_the_replication_factor() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/f", &b"data"[..]).unwrap();
+    f.drive
+        .set_replication_factor(ReplicationFactor::new(2).unwrap())
+        .unwrap();
+    f.add_local("b");
+    f.add_local("c");
+
+    let report = f.drive.remove_storage_account("a", Removal::Drain).unwrap();
+    assert_eq!(report.replicas_added, 2);
+    assert_eq!(report.under_replicated_files, 0);
 }

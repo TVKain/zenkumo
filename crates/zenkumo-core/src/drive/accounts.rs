@@ -412,10 +412,24 @@ impl Drive {
         let index = self.storage_account_index(name)?;
         let id = self.accounts[index].id;
         let mut report = RemovalReport::default();
-        match removal {
-            Removal::Drain => report.replicas_moved = self.drain(id, name)?,
-            Removal::Force => self.catalog.discard_replicas_on(id)?,
-        }
+        // Only a Drain waits until every blob on the account is deleted.
+        let refuse_leftover_blobs = match removal {
+            Removal::Drain => {
+                report.replicas_added = self.drain(id, name)?;
+                true
+            }
+            Removal::Force => {
+                let files = self.catalog.files_only_on(id)?;
+                if files > 0 {
+                    return Err(Error::RemovalWouldLoseFiles {
+                        name: name.to_owned(),
+                        files,
+                    });
+                }
+                self.catalog.discard_replicas_on(id)?;
+                false
+            }
+        };
         self.collect_garbage();
         let account = &self.accounts[index];
         let ownership = account.ownership(&self.instance_id);
@@ -423,7 +437,7 @@ impl Drive {
         // (a Lost one has none); anywhere else, removing now would leak them.
         let blobs = self.catalog.garbage_count(id)?;
         if blobs > 0
-            && removal == Removal::Drain
+            && refuse_leftover_blobs
             && matches!(ownership, Ownership::Ours | Ownership::Unavailable)
         {
             return Err(Error::StorageAccountHasGarbage {
@@ -435,6 +449,7 @@ impl Drive {
             owner_marker::remove(account.provider()?)?;
         }
         report.blobs_left = blobs;
+        report.owner_marker_left = matches!(ownership, Ownership::Unavailable);
         self.catalog.remove_storage_account(id)?;
         self.accounts.remove(index);
         report.under_replicated_files = self.under_replicated_files()?;

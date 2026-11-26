@@ -108,7 +108,9 @@ pub struct HeldReplica {
     pub chunk_id: String,
     /// Bytes its blob occupies.
     pub size: u64,
+    /// The file the Chunk belongs to.
     pub path: String,
+    /// The Chunk's position in that file.
     pub index: u64,
 }
 
@@ -480,6 +482,18 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// How many files have a Chunk whose only Replicas are on `account_id`.
+    pub fn files_only_on(&self, account_id: i64) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT count(DISTINCT c.file_id) FROM chunks c
+             JOIN replicas r ON r.chunk_id = c.id AND r.account_id = ?1
+             WHERE NOT EXISTS (SELECT 1 FROM replicas o
+                               WHERE o.chunk_id = c.id AND o.account_id <> ?1)",
+            [account_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Forgets every Replica on `account_id`, keeping their blobs as garbage.
