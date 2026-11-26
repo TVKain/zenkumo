@@ -1,0 +1,20 @@
+[package]
+name = "zenkumo-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "zenkumo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+rpassword = "7.5.5"
+zenkumo-core = { path = "../zenkumo-core" }
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"

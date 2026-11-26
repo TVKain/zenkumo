@@ -1,0 +1,358 @@
+//! The local Catalog (ADR 0003): every file's path, its Chunks, where each
+//! Replica lives, and the Storage Accounts.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::crypto::LockedMasterKey;
+use crate::path::{ancestors, folder_prefix};
+use crate::{Error, Result};
+
+const SCHEMA: &str = "
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+);
+CREATE TABLE storage_accounts (
+    id       INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL UNIQUE,
+    provider TEXT NOT NULL,
+    config   TEXT NOT NULL
+);
+CREATE TABLE files (
+    id   INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    size INTEGER NOT NULL
+);
+CREATE TABLE chunks (
+    id      TEXT PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    idx     INTEGER NOT NULL,
+    UNIQUE (file_id, idx)
+);
+CREATE TABLE replicas (
+    chunk_id   TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
+    PRIMARY KEY (chunk_id, account_id)
+);
+-- Blobs no longer referenced by any Chunk, waiting to be deleted from their
+-- Storage Account. Recorded in the same transaction that orphans them, so a
+-- crash never leaks a blob.
+CREATE TABLE garbage (
+    blob_id    TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
+    PRIMARY KEY (blob_id, account_id)
+);
+";
+
+pub struct Catalog {
+    conn: Connection,
+}
+
+pub struct StorageAccountRecord {
+    pub id: i64,
+    pub provider: String,
+    pub config: String,
+}
+
+pub struct FileRecord {
+    pub size: u64,
+    /// Chunks in order: (Chunk ID, Storage Accounts holding a Replica).
+    pub chunks: Vec<(String, Vec<i64>)>,
+}
+
+/// A Chunk just stored, ready to be recorded in the Catalog.
+pub struct NewChunk {
+    pub id: String,
+    pub account_id: i64,
+}
+
+pub struct Garbage {
+    pub blob_id: String,
+    pub account_id: i64,
+}
+
+impl Catalog {
+    pub fn create(file: &Path, locked: &LockedMasterKey) -> Result<Catalog> {
+        let conn = Connection::open(file)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.execute_batch(SCHEMA)?;
+        let catalog = Catalog { conn };
+        let put = |k: &str, v: &dyn rusqlite::ToSql| {
+            catalog.conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![k, v],
+            )
+        };
+        put("schema_version", &1i64)?;
+        put("kdf_salt", &locked.salt)?;
+        put("kdf_m_cost", &locked.m_cost)?;
+        put("kdf_t_cost", &locked.t_cost)?;
+        put("kdf_p_cost", &locked.p_cost)?;
+        put("master_key", &locked.sealed)?;
+        Ok(catalog)
+    }
+
+    pub fn open(file: &Path) -> Result<Catalog> {
+        let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(Catalog { conn })
+    }
+
+    pub fn locked_master_key(&self) -> Result<LockedMasterKey> {
+        let get = |k: &str| -> Result<rusqlite::types::Value> {
+            self.conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::CorruptCatalog(format!("missing {k}")))
+        };
+        let blob = |v| match v {
+            rusqlite::types::Value::Blob(b) => Ok(b),
+            _ => Err(Error::CorruptCatalog("expected a blob".into())),
+        };
+        let int = |v| match v {
+            rusqlite::types::Value::Integer(i) => {
+                u32::try_from(i).map_err(|_| Error::CorruptCatalog("out of range".into()))
+            }
+            _ => Err(Error::CorruptCatalog("expected an integer".into())),
+        };
+        Ok(LockedMasterKey {
+            salt: blob(get("kdf_salt")?)?,
+            m_cost: int(get("kdf_m_cost")?)?,
+            t_cost: int(get("kdf_t_cost")?)?,
+            p_cost: int(get("kdf_p_cost")?)?,
+            sealed: blob(get("master_key")?)?,
+        })
+    }
+
+    pub fn add_storage_account(&self, name: &str, provider: &str, config: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO storage_accounts (name, provider, config) VALUES (?1, ?2, ?3)",
+            params![name, provider, config],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn storage_accounts(&self) -> Result<Vec<StorageAccountRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, provider, config FROM storage_accounts ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StorageAccountRecord {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                config: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn file(&self, path: &str) -> Result<Option<FileRecord>> {
+        file_in(&self.conn, path)
+    }
+
+    pub fn is_folder(&self, path: &str) -> Result<bool> {
+        is_folder_in(&self.conn, path)
+    }
+
+    /// Records `path` as consisting of `chunks`, replacing any existing file
+    /// there; the replaced file's blobs become garbage.
+    pub fn put_file(&mut self, path: &str, size: u64, chunks: &[NewChunk]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        check_can_hold_file(&tx, path)?;
+        remove_file_in(&tx, path)?;
+        tx.execute(
+            "INSERT INTO files (path, size) VALUES (?1, ?2)",
+            params![path, size as i64],
+        )?;
+        let file_id = tx.last_insert_rowid();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
+                params![chunk.id, file_id, idx as i64],
+            )?;
+            tx.execute(
+                "INSERT INTO replicas (chunk_id, account_id) VALUES (?1, ?2)",
+                params![chunk.id, chunk.account_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fails like `put_file` would, without changing anything.
+    pub fn check_can_hold_file(&self, path: &str) -> Result<()> {
+        check_can_hold_file(&self.conn, path)
+    }
+
+    /// Removes a file, or a folder and everything in it.
+    pub fn remove(&mut self, path: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if !remove_file_in(&tx, path)? {
+            let prefix = folder_prefix(path);
+            let ids: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT path FROM files WHERE substr(path, 1, length(?1)) = ?1")?;
+                stmt.query_map([&prefix], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?
+            };
+            if ids.is_empty() {
+                return Err(Error::NotFound(path.to_owned()));
+            }
+            for p in ids {
+                remove_file_in(&tx, &p)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves a file, or a folder and everything in it.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if from == "/" {
+            return Err(Error::InvalidPath(from.to_owned()));
+        }
+        if file_in(&tx, to)?.is_some() || is_folder_in(&tx, to)? {
+            return Err(Error::AlreadyExists(to.to_owned()));
+        }
+        if let Some(a) = ancestors(to).find(|a| file_exists(&tx, a).unwrap_or(false)) {
+            return Err(Error::NotAFolder(a.to_owned()));
+        }
+        if file_exists(&tx, from)? {
+            tx.execute(
+                "UPDATE files SET path = ?2 WHERE path = ?1",
+                params![from, to],
+            )?;
+        } else if is_folder_in(&tx, from)? {
+            if to.starts_with(&folder_prefix(from)) {
+                return Err(Error::MoveIntoSelf {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                });
+            }
+            tx.execute(
+                "UPDATE files SET path = ?2 || substr(path, length(?1) + 1)
+                 WHERE substr(path, 1, length(?1)) = ?1",
+                params![folder_prefix(from), folder_prefix(to)],
+            )?;
+        } else {
+            return Err(Error::NotFound(from.to_owned()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every file whose path starts with `prefix`, with its size.
+    pub fn files_under(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, size FROM files WHERE substr(path, 1, length(?1)) = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn garbage(&self) -> Result<Vec<Garbage>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blob_id, account_id FROM garbage")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Garbage {
+                blob_id: r.get(0)?,
+                account_id: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn forget_garbage(&self, g: &Garbage) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
+            params![g.blob_id, g.account_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn file_exists(conn: &Connection, path: &str) -> Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM files WHERE path = ?1", [path], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+fn is_folder_in(conn: &Connection, path: &str) -> Result<bool> {
+    if path == "/" {
+        return Ok(true);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM files WHERE substr(path, 1, length(?1)) = ?1 LIMIT 1",
+            [folder_prefix(path)],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn check_can_hold_file(conn: &Connection, path: &str) -> Result<()> {
+    if is_folder_in(conn, path)? {
+        return Err(Error::IsAFolder(path.to_owned()));
+    }
+    for a in ancestors(path) {
+        if file_exists(conn, a)? {
+            return Err(Error::NotAFolder(a.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn file_in(conn: &Connection, path: &str) -> Result<Option<FileRecord>> {
+    let Some((file_id, size)) = conn
+        .query_row("SELECT id, size FROM files WHERE path = ?1", [path], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT c.id, r.account_id FROM chunks c JOIN replicas r ON r.chunk_id = c.id
+         WHERE c.file_id = ?1 ORDER BY c.idx, r.account_id",
+    )?;
+    let mut chunks: Vec<(String, Vec<i64>)> = Vec::new();
+    for row in stmt.query_map([file_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (id, account) = row?;
+        match chunks.last_mut() {
+            Some((last, accounts)) if *last == id => accounts.push(account),
+            _ => chunks.push((id, vec![account])),
+        }
+    }
+    Ok(Some(FileRecord {
+        size: size as u64,
+        chunks,
+    }))
+}
+
+/// Removes one file, moving its blobs to garbage. Returns whether it existed.
+fn remove_file_in(tx: &Transaction, path: &str) -> Result<bool> {
+    let Some(file_id) = tx
+        .query_row("SELECT id FROM files WHERE path = ?1", [path], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO garbage (blob_id, account_id)
+         SELECT r.chunk_id, r.account_id FROM chunks c JOIN replicas r ON r.chunk_id = c.id
+         WHERE c.file_id = ?1",
+        [file_id],
+    )?;
+    tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+    Ok(true)
+}
