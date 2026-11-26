@@ -17,6 +17,13 @@ const BLOB_VERSION: u8 = 1;
 const CHUNK_AAD: &[u8] = b"zenkumo/chunk/v1/";
 const MASTER_KEY_AAD: &[u8] = b"zenkumo/master-key/v1";
 const LOGIN_AAD: &[u8] = b"zenkumo/login/v1/";
+const SNAPSHOT_AAD: &[u8] = b"zenkumo/snapshot/v1/";
+
+/// Binds a Catalog Snapshot part to its snapshot, position and part count,
+/// so parts cannot be reordered, dropped or mixed between snapshots.
+fn snapshot_aad(seq: u64, index: u32, parts: u32) -> Vec<u8> {
+    [SNAPSHOT_AAD, format!("{seq}/{index}/{parts}").as_bytes()].concat()
+}
 /// Poly1305 authentication tag.
 const TAG_LEN: usize = 16;
 
@@ -63,6 +70,7 @@ pub struct MasterKey {
 }
 
 /// The Master Key as stored in the Catalog: locked by the Passphrase.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct LockedMasterKey {
     pub salt: Vec<u8>,
     pub m_cost: u32,
@@ -132,6 +140,23 @@ impl MasterKey {
         let mut blob = vec![BLOB_VERSION];
         blob.extend(seal_with(&self.cipher, plaintext, &aad));
         blob
+    }
+
+    /// Encrypts part `index` of a Catalog Snapshot's `parts`, bound to
+    /// its place in that snapshot.
+    pub fn seal_snapshot_part(&self, seq: u64, index: u32, parts: u32, data: &[u8]) -> Vec<u8> {
+        seal_with(&self.cipher, data, &snapshot_aad(seq, index, parts))
+    }
+
+    /// `None` if the part was altered, corrupted or belongs elsewhere.
+    pub fn open_snapshot_part(
+        &self,
+        seq: u64,
+        index: u32,
+        parts: u32,
+        sealed: &[u8],
+    ) -> Option<Vec<u8>> {
+        open_with(&self.cipher, sealed, &snapshot_aad(seq, index, parts))
     }
 
     /// Decrypts a blob; `None` if it was altered, corrupted or belongs to a

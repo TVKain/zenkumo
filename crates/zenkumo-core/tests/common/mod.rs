@@ -67,7 +67,7 @@ impl Fixture {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     walk(root, &path, out);
-                } else if path.file_name().unwrap() != OWNER_MARKER {
+                } else if !is_zenkumo_blob(&path) {
                     out.push(path.strip_prefix(root).unwrap().to_owned());
                 }
             }
@@ -93,6 +93,15 @@ impl Fixture {
         let mut out = Vec::new();
         self.drive.get(path, &mut out).map(|_| out)
     }
+}
+
+/// Whether a file is Zenkumo's own (the Owner Marker or a Catalog
+/// Snapshot) rather than a Chunk's blob.
+pub fn is_zenkumo_blob(path: &Path) -> bool {
+    path.file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("zenkumo-")
 }
 
 /// Content spanning `chunks` Chunks, the last one partial.

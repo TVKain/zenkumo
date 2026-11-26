@@ -271,3 +271,31 @@ fn removing_an_account_drains_it_unless_forced() {
     ok(&["status"]).stdout(contains("Under-replicated files: 1\n"));
     ok(&["get", "/f", "-"]).stdout("hello");
 }
+
+#[test]
+fn a_lost_catalog_is_restored_from_one_storage_account() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+
+    ok(&["init", "--replication-factor", "1"]);
+    ok(&["account", "add", "a", "local-dir", "--path", "a"]);
+    ok(&["account", "add", "b", "local-dir", "--path", "b"]);
+    ok(&["put", "hello.txt", "/docs/hello.txt"]);
+    std::fs::rename(tmp.path().join("b"), tmp.path().join("b-away")).unwrap();
+    ok(&["mv", "/docs/hello.txt", "/hello.txt"]).stderr(contains(
+        "warning: the Catalog Snapshot could not be stored on Storage Account(s) b",
+    ));
+    std::fs::rename(tmp.path().join("b-away"), tmp.path().join("b")).unwrap();
+    ok(&["snapshot"]).stderr("");
+    std::fs::remove_dir_all(tmp.path().join("home")).unwrap();
+
+    zenkumo(&tmp, "wrong")
+        .args(["restore", "local-dir", "--path", "b"])
+        .assert()
+        .failure()
+        .stderr(contains("wrong Passphrase"));
+    ok(&["restore", "local-dir", "--path", "b"]).stdout(contains("Restored the Virtual Drive"));
+    ok(&["get", "/hello.txt", "-"]).stdout("hello");
+    ok(&["account", "ls"]).stdout(contains("a").and(contains("b")));
+}

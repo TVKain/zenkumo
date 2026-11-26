@@ -72,6 +72,13 @@ pub enum Error {
         "Storage Account {name} still has {blobs} unused blob(s) that could not be deleted yet; try again once it is Available"
     )]
     StorageAccountHasGarbage { name: String, blobs: u64 },
+    #[error(
+        "the Catalog Snapshot could not be stored on Storage Account(s) {}; run `zenkumo snapshot` to retry once they are Available",
+        .accounts.join(", ")
+    )]
+    SnapshotNotStored { accounts: Vec<String> },
+    #[error("no readable Catalog Snapshot was found on that Storage Account")]
+    NoCatalogSnapshot,
     #[error("this Catalog has schema version {found}, but this Zenkumo reads version {expected}")]
     UnsupportedCatalog { found: i64, expected: i64 },
     #[error(
