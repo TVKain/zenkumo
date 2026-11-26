@@ -11,7 +11,7 @@ use crate::path::{ancestors, folder_prefix};
 use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -57,6 +57,12 @@ CREATE TABLE garbage (
     blob_id    TEXT NOT NULL,
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
     PRIMARY KEY (blob_id, account_id)
+);
+-- Storage Accounts whose Owner Marker still names the Instance this one was
+-- restored from (ADR 0003); each is taken over the next time it is reachable.
+CREATE TABLE pending_reclaims (
+    account_id    INTEGER PRIMARY KEY REFERENCES storage_accounts(id) ON DELETE CASCADE,
+    from_instance TEXT NOT NULL
 );
 ";
 
@@ -151,6 +157,7 @@ impl Catalog {
         put("master_key", &locked.sealed)?;
         put("instance_id", &instance_id)?;
         put("replication_factor", &replication_factor.get())?;
+        put("snapshot_seq", &0)?;
         Ok(catalog)
     }
 
@@ -217,6 +224,58 @@ impl Catalog {
             .ok_or_else(|| Error::CorruptCatalog(format!("missing {key}")))
     }
 
+    /// Numbers the next Catalog Snapshot, recording it so the snapshot
+    /// itself carries its number.
+    pub fn next_snapshot_seq(&self) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "UPDATE meta SET value = value + 1 WHERE key = 'snapshot_seq' RETURNING value",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The whole Catalog as one SQLite database file.
+    pub fn dump(&mut self) -> Result<Vec<u8>> {
+        Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec())
+    }
+
+    /// Makes `instance_id` this Catalog's Instance after a restore, noting
+    /// that every Storage Account still has to be taken over from the
+    /// Instance it was restored from.
+    pub fn take_over(&mut self, instance_id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_reclaims (account_id, from_instance)
+             SELECT a.id, m.value FROM storage_accounts a, meta m
+             WHERE m.key = 'instance_id' AND a.lost = 0",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'instance_id'",
+            [instance_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Storage Accounts still to be taken over, with the Instance each is
+    /// to be taken from.
+    pub fn pending_reclaims(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id, from_instance FROM pending_reclaims")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn reclaimed(&self, account_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_reclaims WHERE account_id = ?1",
+            [account_id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_replication_factor(&self, factor: ReplicationFactor) -> Result<()> {
         self.conn.execute(
             "UPDATE meta SET value = ?1 WHERE key = 'replication_factor'",
@@ -272,6 +331,7 @@ impl Catalog {
     pub fn mark_lost(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("UPDATE storage_accounts SET lost = 1 WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM pending_reclaims WHERE account_id = ?1", [id])?;
         tx.execute("DELETE FROM replicas WHERE account_id = ?1", [id])?;
         tx.execute("DELETE FROM garbage WHERE account_id = ?1", [id])?;
         tx.commit()?;

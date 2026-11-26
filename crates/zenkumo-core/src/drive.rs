@@ -1,6 +1,7 @@
 //! The Virtual Drive: Put, Get, List, Move and Delete over Storage Accounts.
 
 pub mod accounts;
+pub mod snapshots;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -87,6 +88,8 @@ pub struct Drive {
     /// This Zenkumo Instance's identity, as written in Owner Markers.
     instance_id: String,
     accounts: Vec<StorageAccount>,
+    /// Why the last change's Catalog Snapshot was not stored everywhere.
+    snapshot_problem: Option<Error>,
 }
 
 /// A Storage Account Put may place Replicas on, and how much more it may
@@ -212,6 +215,7 @@ impl Drive {
             key,
             instance_id,
             accounts: Vec::new(),
+            snapshot_problem: None,
         })
     }
 
@@ -224,12 +228,15 @@ impl Drive {
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
         let accounts = accounts::load(&catalog, &key)?;
-        Ok(Drive {
+        let mut drive = Drive {
             instance_id: catalog.instance_id()?,
             catalog,
             key,
             accounts,
-        })
+            snapshot_problem: None,
+        };
+        drive.reclaim_storage_accounts()?;
+        Ok(drive)
     }
 
     /// How many Replicas every Chunk is meant to have.
@@ -240,7 +247,9 @@ impl Drive {
     /// Changes the Replication Factor for new Puts. Existing Chunks keep the
     /// Replicas they have until Repair runs.
     pub fn set_replication_factor(&mut self, factor: ReplicationFactor) -> Result<()> {
-        self.catalog.set_replication_factor(factor)
+        self.catalog.set_replication_factor(factor)?;
+        self.changed();
+        Ok(())
     }
 
     /// Stores a whole file at `path`, replacing any file already there.
@@ -287,7 +296,9 @@ impl Drive {
         // On failure the uploaded Chunks are still garbage, so this also
         // cleans them up.
         self.collect_garbage();
-        result
+        result?;
+        self.changed();
+        Ok(())
     }
 
     /// Streams the file at `path` into `out`, one Chunk at a time, checking
@@ -358,7 +369,9 @@ impl Drive {
 
     /// Moves a file or folder. The destination must not exist.
     pub fn mv(&mut self, from: &str, to: &str) -> Result<()> {
-        self.catalog.rename(&normalise(from)?, &normalise(to)?)
+        self.catalog.rename(&normalise(from)?, &normalise(to)?)?;
+        self.changed();
+        Ok(())
     }
 
     /// Deletes a file, or a folder and everything in it.
@@ -369,6 +382,7 @@ impl Drive {
         }
         self.catalog.remove(&path)?;
         self.collect_garbage();
+        self.changed();
         Ok(())
     }
 
@@ -517,6 +531,7 @@ impl Drive {
             }
         }
         self.collect_garbage();
+        self.changed();
         report.under_replicated_files = self.under_replicated_files()?;
         Ok(report)
     }
@@ -565,6 +580,7 @@ impl Drive {
         drop(targets);
         // Uploads that were not recorded are garbage.
         self.collect_garbage();
+        self.changed();
         report.under_replicated_files = self.under_replicated_files()?;
         Ok(report)
     }

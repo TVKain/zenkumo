@@ -8,11 +8,13 @@ mod error;
 mod owner_marker;
 mod path;
 pub mod provider;
+mod snapshot;
 
 pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
+pub use drive::snapshots::{RestoreOptions, RestoreReport};
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, Removal, RemovalReport,
     RepairReport, ReplicationFactor, ScrubReport,

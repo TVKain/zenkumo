@@ -45,7 +45,7 @@ The authoritative record of the Virtual Drive: every file's path, its Chunks, wh
 _Avoid_: Index, metadata DB, manifest
 
 **Catalog Snapshot**:
-An encrypted copy of the Catalog stored as Chunks on the Storage Accounts, used to recover the Virtual Drive after the local machine is lost.
+An encrypted copy of the Catalog kept on every Storage Account, used to restore the Virtual Drive after the local Catalog is lost.
 _Avoid_: Backup, metadata backup
 
 **Master Key**:

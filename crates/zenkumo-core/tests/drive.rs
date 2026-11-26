@@ -107,7 +107,12 @@ fn blob_files(f: &Fixture) -> Vec<PathBuf> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, out);
-            } else if path.file_name().unwrap() != "zenkumo-owner" {
+            } else if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("zenkumo-")
+            {
                 out.push(path);
             }
         }

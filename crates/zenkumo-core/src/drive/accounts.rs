@@ -7,6 +7,7 @@ use crate::catalog::{Catalog, StorageAccountRecord};
 use crate::crypto::{MasterKey, random_id};
 use crate::owner_marker::{self, Owner};
 use crate::provider::{Connect, Login, Provider, ProviderError, connect};
+use crate::snapshot;
 use crate::{Error, Result};
 
 /// A Storage Account to add to the Virtual Drive.
@@ -141,6 +142,14 @@ pub(super) enum Ownership {
 }
 
 impl StorageAccount {
+    pub(super) fn name(&self) -> &str {
+        &self.settings.name
+    }
+
+    pub(super) fn uid(&self) -> &str {
+        &self.uid
+    }
+
     /// Which Provider this account is on, such as `local-dir`.
     pub(super) fn provider_id(&self) -> &'static str {
         self.settings.login.provider()
@@ -303,6 +312,9 @@ impl Drive {
         if !owner_marker::read(&*provider)?.is(&self.instance_id, &uid) {
             return Err(Error::OwnedByAnotherInstance(account.name));
         }
+        // A previous owner's Catalog Snapshots would otherwise be found by a
+        // restore from this account, newer than ours.
+        snapshot::remove_all(&*provider)?;
         let settings = Settings {
             name: account.name,
             login,
@@ -319,6 +331,7 @@ impl Drive {
             lost: false,
             provider: Ok(provider),
         });
+        self.changed();
         Ok(())
     }
 
@@ -398,6 +411,7 @@ impl Drive {
         if let Some(provider) = provider {
             account.provider = Ok(provider);
         }
+        self.changed();
         Ok(())
     }
 
@@ -446,12 +460,14 @@ impl Drive {
             });
         }
         if matches!(ownership, Ownership::Ours) {
+            snapshot::remove_all(account.provider()?)?;
             owner_marker::remove(account.provider()?)?;
         }
         report.blobs_left = blobs;
         report.owner_marker_left = matches!(ownership, Ownership::Unavailable);
         self.catalog.remove_storage_account(id)?;
         self.accounts.remove(index);
+        self.changed();
         report.under_replicated_files = self.under_replicated_files()?;
         Ok(report)
     }
@@ -463,6 +479,7 @@ impl Drive {
         let index = self.storage_account_index(name)?;
         self.catalog.mark_lost(self.accounts[index].id)?;
         self.accounts[index].lost = true;
+        self.changed();
         Ok(())
     }
 

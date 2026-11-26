@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
     Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
-    ReplicationFactor, StorageAccountEdit, StorageAccountState, Takeover,
+    ReplicationFactor, RestoreOptions, StorageAccountEdit, StorageAccountState, Takeover,
 };
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
@@ -30,6 +30,17 @@ enum Command {
         #[arg(long, default_value_t = ReplicationFactor::DEFAULT)]
         replication_factor: ReplicationFactor,
     },
+    /// Rebuild the Virtual Drive here after its Catalog was lost, from the
+    /// Catalog Snapshot on any one of its Storage Accounts. This machine
+    /// then takes over every Storage Account.
+    Restore {
+        provider: ProviderKind,
+        #[command(flatten)]
+        login: LoginArgs,
+    },
+    /// Store a fresh Catalog Snapshot on every Storage Account. Zenkumo does
+    /// this after every change; run it when that failed.
+    Snapshot,
     /// Show or change the drive's settings.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -174,16 +185,57 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Command::Restore { provider, login } = cli.command {
+        return restore(&home, provider, login);
+    }
+
     let mut drive = Drive::open(&home, &passphrase("Passphrase: ")?)?;
-    match cli.command {
-        Command::Init { .. } => unreachable!("handled above"),
+    let result = command(&mut drive, cli.command);
+    if let Some(problem) = drive.snapshot_problem() {
+        eprintln!("zenkumo: warning: {problem}");
+    }
+    result
+}
+
+fn restore(home: &Path, provider: ProviderKind, login: LoginArgs) -> Result<()> {
+    let options = RestoreOptions {
+        passphrase: passphrase("Passphrase: ")?,
+        login: login.login(provider)?,
+    };
+    let (drive, report) = Drive::restore(home, &options)?;
+    println!("Restored the Virtual Drive into {}", home.display());
+    if report.snapshots_skipped > 0 {
+        println!(
+            "Skipped {} unreadable Catalog Snapshot(s).",
+            report.snapshots_skipped
+        );
+    }
+    if !report.not_taken_over.is_empty() {
+        println!(
+            "Not yet taken over (Unavailable): {}. Each is taken over the next time it can be reached.",
+            report.not_taken_over.join(", ")
+        );
+    }
+    if let Some(problem) = drive.snapshot_problem() {
+        eprintln!("zenkumo: warning: {problem}");
+    }
+    Ok(())
+}
+
+fn command(drive: &mut Drive, command: Command) -> Result<()> {
+    match command {
+        Command::Init { .. } | Command::Restore { .. } => unreachable!("handled before opening"),
+        Command::Snapshot => {
+            drive.snapshot()?;
+            println!("Stored a Catalog Snapshot on every Storage Account.");
+        }
         Command::Config(ConfigCommand::ReplicationFactor { factor: None }) => {
             println!("{}", drive.replication_factor()?);
         }
         Command::Config(ConfigCommand::ReplicationFactor {
             factor: Some(factor),
         }) => drive.set_replication_factor(factor)?,
-        Command::Account(command) => account(&mut drive, command)?,
+        Command::Account(command) => account(drive, command)?,
         Command::Put { source, path } => {
             if source == Path::new("-") {
                 drive.put(&path, io::stdin().lock())?;
@@ -193,7 +245,7 @@ fn run(cli: Cli) -> Result<()> {
                 drive.put(&path, BufReader::new(file))?;
             }
         }
-        Command::Get { path, destination } => get(&drive, &path, &destination)?,
+        Command::Get { path, destination } => get(drive, &path, &destination)?,
         Command::Ls { path } => {
             let mut out = io::stdout().lock();
             for entry in drive.list(&path)? {
