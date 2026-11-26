@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use zenkumo_core::{AccountState, Drive, InitOptions, KdfCost, Login, NewStorageAccount, Takeover};
+use zenkumo_core::{
+    Drive, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountState, Takeover,
+};
 
 struct Fixture {
     _tmp: TempDir,
@@ -457,7 +459,7 @@ fn a_missing_local_directory_makes_its_account_unavailable_without_recreating_it
     let mut drive = Drive::open(&f.home, "correct horse").unwrap();
 
     let accounts = drive.storage_accounts().unwrap();
-    assert_eq!(accounts[0].state, AccountState::Unavailable);
+    assert_eq!(accounts[0].state, StorageAccountState::Unavailable);
     let err = drive.get("/a", Vec::new()).unwrap_err();
     assert!(matches!(err, Error::ChunkUnavailable { .. }), "{err:?}");
     let err = drive.put("/b", &b"data"[..]).unwrap_err();

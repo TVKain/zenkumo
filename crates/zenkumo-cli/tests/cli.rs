@@ -75,7 +75,7 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
         "--path",
         "blobs",
         "--cap",
-        "2KiB",
+        "20MiB",
         "--reserve",
         "1.5MB",
     ]);
@@ -93,8 +93,8 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
             "available",
             "46",
             "B",
-            "2.0",
-            "kB",
+            "20.9",
+            "MB",
             "1.5",
             "MB",
             "1"
@@ -127,7 +127,7 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
 }
 
 #[test]
-fn a_second_instance_needs_take_over_and_locks_the_first_out() {
+fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
     let tmp = TempDir::new().unwrap();
     let as_home = |home: &str| {
         let mut cmd = zenkumo(&tmp, "pw");

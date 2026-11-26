@@ -11,7 +11,7 @@ const HEADER: &str = "zenkumo-owner/v1";
 /// Who a Storage Account's Owner Marker says owns it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// No marker: nobody has claimed the account.
+    /// No marker: no Zenkumo Instance owns the account.
     Nobody,
     Instance {
         instance_id: String,

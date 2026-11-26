@@ -9,6 +9,9 @@ use crate::crypto::LockedMasterKey;
 use crate::path::{ancestors, folder_prefix};
 use crate::{Error, Result};
 
+/// Bumped whenever `SCHEMA` changes incompatibly.
+const SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA: &str = "
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
@@ -105,7 +108,7 @@ impl Catalog {
                 params![k, v],
             )
         };
-        put("schema_version", &1i64)?;
+        put("schema_version", &SCHEMA_VERSION)?;
         put("kdf_salt", &locked.salt)?;
         put("kdf_m_cost", &locked.m_cost)?;
         put("kdf_t_cost", &locked.t_cost)?;
@@ -118,6 +121,20 @@ impl Catalog {
     pub fn open(file: &Path) -> Result<Catalog> {
         let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        let found: i64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CorruptCatalog("missing schema_version".into()))?;
+        if found != SCHEMA_VERSION {
+            return Err(Error::UnsupportedCatalog {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
         Ok(Catalog { conn })
     }
 
@@ -351,6 +368,15 @@ impl Catalog {
             params![blob_id, storage_account_id],
         )?;
         Ok(())
+    }
+
+    /// How many blobs on the Storage Account are still waiting to be deleted.
+    pub fn garbage_count(&self, account_id: i64) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM garbage WHERE account_id = ?1",
+            [account_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn garbage(&self) -> Result<Vec<Garbage>> {

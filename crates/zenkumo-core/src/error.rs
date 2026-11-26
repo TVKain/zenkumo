@@ -42,7 +42,7 @@ pub enum Error {
     #[error("cannot add {name}: that storage is already Storage Account {existing}")]
     StorageAccountAlreadyAdded { name: String, existing: String },
     #[error(
-        "Storage Account {0} belongs to another Zenkumo Instance; taking it over locks that Instance out of it"
+        "Storage Account {0} belongs to another Zenkumo Instance; taking it over stops that Instance from ever writing to it again"
     )]
     OwnedByAnotherInstance(String),
     #[error("the new location does not hold Storage Account {0}")]
@@ -51,6 +51,12 @@ pub enum Error {
         "Storage Account {name} still holds {replicas} Replica(s); it can only be removed once it holds none"
     )]
     StorageAccountHoldsReplicas { name: String, replicas: u64 },
+    #[error(
+        "Storage Account {name} still has {blobs} unused blob(s) that could not be deleted yet; try again once it is Available"
+    )]
+    StorageAccountHasGarbage { name: String, blobs: u64 },
+    #[error("this Catalog has schema version {found}, but this Zenkumo reads version {expected}")]
+    UnsupportedCatalog { found: i64, expected: i64 },
     #[error("no Storage Account has Room for more data; add one first")]
     NoRoom,
     #[error(transparent)]

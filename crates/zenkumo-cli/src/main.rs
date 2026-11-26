@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
-    AccountState, Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount,
-    StorageAccountEdit, Takeover,
+    Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountEdit,
+    StorageAccountState, Takeover,
 };
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
@@ -224,10 +224,10 @@ fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
             writeln!(out, "NAME\tPROVIDER\tSTATE\tUSED\tROOM\tRESERVE\tREPLICAS")?;
             for a in drive.storage_accounts()? {
                 let state = match a.state {
-                    AccountState::Available => "available",
-                    AccountState::Full => "full",
-                    AccountState::Unavailable => "unavailable",
-                    AccountState::TakenOver => "taken over",
+                    StorageAccountState::Available => "available",
+                    StorageAccountState::Full => "full",
+                    StorageAccountState::Unavailable => "unavailable",
+                    StorageAccountState::TakenOver => "taken over",
                 };
                 let room = a.room.map_or_else(|| "unlimited".into(), human_size);
                 writeln!(
