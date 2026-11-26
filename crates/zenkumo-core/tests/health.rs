@@ -143,3 +143,52 @@ fn a_chunk_whose_only_replica_was_lost_cannot_be_read_or_repaired() {
     assert_eq!(f.blobs("a").len(), 1);
     assert!(f.dir("a").join("ze").join(common::OWNER_MARKER).exists());
 }
+
+#[test]
+fn repair_adds_what_replicas_it_can_even_when_the_factor_stays_out_of_reach() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    let data = content(2);
+    f.drive.put("/f", &data[..]).unwrap();
+    f.drive
+        .set_replication_factor(ReplicationFactor::new(3).unwrap())
+        .unwrap();
+    f.add_local("b");
+
+    let report = f.drive.repair().unwrap();
+    assert_eq!(report.replicas_added, 2);
+    assert_eq!(report.under_replicated_files, 1);
+    assert_eq!(f.blobs("b").len(), 2);
+    assert_eq!(replicas(&f, "b"), 2);
+    std::fs::remove_dir_all(f.dir("a")).unwrap();
+    assert_eq!(f.get("/f").unwrap(), data);
+}
+
+#[test]
+fn removing_extra_replicas_keeps_the_ones_on_reachable_accounts() {
+    let mut f = Fixture::new(3);
+    f.add_local("a");
+    f.add_local("b");
+    f.add_fake("x", FakeKind::Alpha);
+    let data = content(1);
+    f.drive.put("/f", &data[..]).unwrap();
+    std::fs::rename(f.dir("x"), f.tmp.path().join("x-away")).unwrap();
+
+    f.drive
+        .set_replication_factor(ReplicationFactor::new(2).unwrap())
+        .unwrap();
+    let report = f.drive.repair().unwrap();
+    assert_eq!(report.replicas_removed, 1);
+    assert_eq!(replicas(&f, "x"), 0);
+    assert_eq!(replicas(&f, "a") + replicas(&f, "b"), 2);
+
+    // Its blob is deleted once it is back.
+    std::fs::rename(f.tmp.path().join("x-away"), f.dir("x")).unwrap();
+    f.drive.repair().unwrap();
+    assert_eq!(f.blobs("x"), Vec::<std::path::PathBuf>::new());
+}
+
+fn replicas(f: &Fixture, name: &str) -> u64 {
+    let accounts = f.drive.storage_accounts().unwrap();
+    accounts.iter().find(|a| a.name == name).unwrap().replicas
+}

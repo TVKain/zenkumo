@@ -124,16 +124,16 @@ impl PlacementTarget<'_> {
 }
 
 /// Picks more Storage Accounts for one Chunk's Replicas, so that with the
-/// `placed` ones there are `factor`. Accounts are taken in order,
-/// preferring Providers this Chunk has no Replica on yet. Each pick's Owner
-/// Marker is checked, so a takeover mid-Put stops writes at once.
+/// `placed` ones there are up to `needed`; fewer if that is all there is.
+/// Accounts are taken in order, preferring Providers this Chunk has no
+/// Replica on yet. Each pick's Owner Marker is checked, so a takeover
+/// mid-Put stops writes at once.
 fn choose_replica_targets(
     targets: &mut [PlacementTarget<'_>],
-    factor: ReplicationFactor,
+    needed: usize,
     placed: &[usize],
     instance_id: &str,
-) -> Result<Vec<usize>> {
-    let needed = factor.get() as usize;
+) -> Vec<usize> {
     let mut used_providers: HashSet<&str> = placed
         .iter()
         .map(|&i| targets[i].account.provider_id())
@@ -158,14 +158,16 @@ fn choose_replica_targets(
             }
         }
     }
-    let found = placed.len() + chosen.len();
-    if found < needed {
-        return Err(Error::NoRoom {
-            needed: factor.get(),
-            found: u32::try_from(found).unwrap_or(u32::MAX),
-        });
-    }
-    Ok(chosen)
+    chosen
+}
+
+/// What to do when a Chunk cannot get all the Replicas it needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shortfall {
+    /// Fail, uploading nothing if the targets are short from the start.
+    Fail,
+    /// Make as many Replicas as possible.
+    Accept,
 }
 
 impl Drive {
@@ -243,8 +245,14 @@ impl Drive {
                 let id = random_id();
                 let blob = self.key.seal_chunk(&id, &buf[..n]);
                 let blob_size = blob.len() as u64;
-                let storage_account_ids =
-                    self.place_replicas(&mut targets, factor, &id, &blob, Vec::new())?;
+                let storage_account_ids = self.place_replicas(
+                    &mut targets,
+                    factor,
+                    &id,
+                    &blob,
+                    Vec::new(),
+                    Shortfall::Fail,
+                )?;
                 stored.push(NewChunk {
                     id,
                     storage_account_ids,
@@ -372,17 +380,27 @@ impl Drive {
         id: &str,
         blob: &[u8],
         mut placed: Vec<usize>,
+        shortfall: Shortfall,
     ) -> Result<Vec<i64>> {
+        let needed = factor.get() as usize;
         let already = placed.len();
-        while placed.len() < factor.get() as usize {
-            let more = choose_replica_targets(targets, factor, &placed, &self.instance_id)
+        while placed.len() < needed {
+            let more = choose_replica_targets(targets, needed, &placed, &self.instance_id);
+            let found = placed.len() + more.len();
+            if found < needed && (more.is_empty() || shortfall == Shortfall::Fail) {
+                if shortfall == Shortfall::Accept {
+                    break;
+                }
+                let no_room = Error::NoRoom {
+                    needed: factor.get(),
+                    found: u32::try_from(found).unwrap_or(u32::MAX),
+                };
                 // Running out because a Provider failed is reported as that failure.
-                .map_err(|no_room| {
-                    targets
-                        .iter_mut()
-                        .find_map(|t| t.failure.take())
-                        .map_or(no_room, Error::from)
-                })?;
+                return Err(targets
+                    .iter_mut()
+                    .find_map(|t| t.failure.take())
+                    .map_or(no_room, Error::from));
+            }
             for i in more {
                 let target = &mut targets[i];
                 // Recorded first, so a partly written blob is cleaned up.
@@ -455,8 +473,8 @@ impl Drive {
 
     /// Checks that every Replica in the Catalog still exists and passes its
     /// integrity check. Missing and corrupt Replicas are dropped, which may
-    /// leave their Chunks Under-replicated; Replicas on accounts that cannot
-    /// be reached are skipped and still count.
+    /// leave their Chunks Under-replicated; Replicas on Unavailable Storage
+    /// Accounts are skipped and still count.
     pub fn scrub(&mut self) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
         for chunk in self.catalog.chunk_replicas()? {
@@ -497,9 +515,10 @@ impl Drive {
         let mut replicas_added = 0;
         let mut replicas_removed = 0;
         let mut targets = self.placement_targets()?;
+        let mut ownership = HashMap::new();
         for chunk in self.catalog.chunk_replicas()? {
             if chunk.holders.len() > needed {
-                for account_id in self.extra_replicas(&chunk.holders, needed) {
+                for account_id in self.extra_replicas(&chunk.holders, needed, &mut ownership) {
                     self.catalog.discard_replica(&chunk.id, account_id)?;
                     replicas_removed += 1;
                 }
@@ -517,17 +536,19 @@ impl Drive {
                 .filter(|(_, t)| chunk.holders.contains(&t.account.id))
                 .map(|(i, _)| i)
                 .collect();
-            match self.place_replicas(&mut targets, factor, &chunk.id, &blob, placed) {
-                Ok(new) => {
-                    for account_id in new {
-                        self.catalog
-                            .add_replica(&chunk.id, account_id, blob.len() as u64)?;
-                        replicas_added += 1;
-                    }
-                }
-                // Nowhere to put it now; the next Repair tries again.
-                Err(Error::NoRoom { .. } | Error::Provider(_)) => {}
-                Err(e) => return Err(e),
+            // Whatever cannot be placed now, the next Repair tries again.
+            let added = self.place_replicas(
+                &mut targets,
+                factor,
+                &chunk.id,
+                &blob,
+                placed,
+                Shortfall::Accept,
+            )?;
+            for account_id in added {
+                self.catalog
+                    .add_replica(&chunk.id, account_id, blob.len() as u64)?;
+                replicas_added += 1;
             }
         }
         drop(targets);
@@ -540,19 +561,37 @@ impl Drive {
         })
     }
 
-    /// Which of a Chunk's Replicas to remove so `keep` remain, keeping them
-    /// on as many distinct Providers as possible.
-    fn extra_replicas(&self, holders: &[i64], keep: usize) -> Vec<i64> {
+    /// Which of a Chunk's Replicas to remove so `keep` remain. Those on
+    /// accounts this Instance owns and can reach are kept first, then
+    /// spread over as many distinct Providers as possible. `ownership`
+    /// caches each account's ownership check.
+    fn extra_replicas(
+        &self,
+        holders: &[i64],
+        keep: usize,
+        ownership: &mut HashMap<i64, bool>,
+    ) -> Vec<i64> {
         let provider = |id: i64| self.storage_account(id).map(StorageAccount::provider_id);
+        let mut is_reachable = |id: i64| {
+            *ownership.entry(id).or_insert_with(|| {
+                self.storage_account(id)
+                    .is_some_and(|a| a.is_ours(&self.instance_id))
+            })
+        };
+        let (reachable, unreachable): (Vec<i64>, Vec<i64>) =
+            holders.iter().partition(|&&id| is_reachable(id));
         let mut kept: Vec<i64> = Vec::new();
-        for &id in holders {
-            if kept.len() < keep && !kept.iter().any(|&k| provider(k) == provider(id)) {
-                kept.push(id);
-            }
-        }
-        for &id in holders {
-            if kept.len() < keep && !kept.contains(&id) {
-                kept.push(id);
+        for group in [reachable, unreachable] {
+            for distinct_providers_only in [true, false] {
+                for &id in &group {
+                    if kept.len() < keep
+                        && !kept.contains(&id)
+                        && (!distinct_providers_only
+                            || !kept.iter().any(|&k| provider(k) == provider(id)))
+                    {
+                        kept.push(id);
+                    }
+                }
             }
         }
         holders
@@ -593,13 +632,14 @@ impl Drive {
 /// What Scrub found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScrubReport {
-    /// Replicas that could be read, whether intact or not.
+    /// Replicas looked at: intact, missing or corrupt. Skipped ones are
+    /// not included.
     pub checked: u64,
     /// Replicas whose blob was gone; dropped.
     pub missing: u64,
     /// Replicas that failed their integrity check; dropped and deleted.
     pub corrupt: u64,
-    /// Replicas on Storage Accounts that could not be reached; kept.
+    /// Replicas on Unavailable Storage Accounts; kept.
     pub skipped: u64,
     /// Files Under-replicated afterwards.
     pub under_replicated_files: u64,

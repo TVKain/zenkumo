@@ -197,7 +197,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Scrub => {
             let report = drive.scrub()?;
             println!(
-                "Checked {} Replica(s): {} missing, {} corrupt, {} skipped (Storage Account unreachable).",
+                "Checked {} Replica(s): {} missing, {} corrupt, {} skipped (Storage Account Unavailable).",
                 report.checked, report.missing, report.corrupt, report.skipped
             );
             print_under_replicated(report.under_replicated_files);

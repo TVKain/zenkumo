@@ -236,7 +236,7 @@ fn lost_accounts_scrub_and_repair_report_under_replicated_files() {
         "Added 1 Replica(s), removed 0.\nEvery file meets the Replication Factor.",
     ));
     ok(&["scrub"]).stdout(contains(
-        "Checked 2 Replica(s): 0 missing, 0 corrupt, 0 skipped (Storage Account unreachable).",
+        "Checked 2 Replica(s): 0 missing, 0 corrupt, 0 skipped (Storage Account Unavailable).",
     ));
 
     // Only one account left: Repair cannot reach factor 2.
