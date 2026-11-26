@@ -8,14 +8,17 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::catalog::{Catalog, NewChunk};
-use crate::crypto::{KdfCost, MasterKey, random_id};
+use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
 use crate::provider::ProviderError;
 use crate::{Error, Result};
-use accounts::{Ownership, StorageAccount};
+use accounts::{StorageAccount, is_full};
 
 /// Every Chunk holds this many bytes of file content, except a file's last.
 pub const CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Bytes a full Chunk occupies on a Storage Account once encrypted.
+const MAX_BLOB_SIZE: u64 = (CHUNK_SIZE + BLOB_OVERHEAD) as u64;
 
 const CATALOG_FILE: &str = "catalog.db";
 
@@ -41,7 +44,7 @@ pub struct Drive {
 
 /// A Storage Account Put may place Replicas on, and how much more it may
 /// take.
-struct Target<'a> {
+struct PlacementTarget<'a> {
     account: &'a StorageAccount,
     room: Option<u64>,
 }
@@ -91,7 +94,7 @@ impl Drive {
         let path = normalise(path)?;
         self.catalog.check_can_hold_file(&path)?;
         // Replication Factor is 1 for now: each Chunk goes to the first
-        // account with Room for it.
+        // Storage Account that is ours and not Full.
         let mut targets = self.placement_targets()?;
 
         let mut stored: Vec<NewChunk> = Vec::new();
@@ -106,10 +109,18 @@ impl Drive {
                 let id = random_id();
                 let blob = self.key.seal_chunk(&id, &buf[..n]);
                 let blob_size = blob.len() as u64;
-                let target = targets
-                    .iter_mut()
-                    .find(|t| t.room.is_none_or(|room| room >= blob_size))
-                    .ok_or(Error::NoRoom)?;
+                // The Owner Marker is checked before every Chunk, so a
+                // takeover mid-Put stops this Instance writing at once.
+                let target = loop {
+                    let i = targets
+                        .iter()
+                        .position(|t| !is_full(t.room))
+                        .ok_or(Error::NoRoom)?;
+                    if targets[i].account.is_ours(&self.instance_id) {
+                        break &mut targets[i];
+                    }
+                    targets.remove(i);
+                };
                 self.catalog.expect_blob(&id, target.account.id)?;
                 target.account.provider()?.put_blob(&id, &blob)?;
                 if let Some(room) = &mut target.room {
@@ -227,19 +238,19 @@ impl Drive {
         Ok(())
     }
 
-    /// Storage Accounts this Instance owns, with the Room each has left.
-    fn placement_targets(&self) -> Result<Vec<Target<'_>>> {
-        let mut targets = Vec::new();
-        for account in &self.accounts {
-            if let Ownership::Ours = account.ownership(&self.instance_id) {
+    /// Every Storage Account with the Room it has left. Ownership is
+    /// checked as each Chunk is placed.
+    fn placement_targets(&self) -> Result<Vec<PlacementTarget<'_>>> {
+        self.accounts
+            .iter()
+            .map(|account| {
                 let used = self.catalog.storage_account_usage(account.id)?.bytes;
-                targets.push(Target {
+                Ok(PlacementTarget {
                     account,
                     room: account.room(used),
-                });
-            }
-        }
-        Ok(targets)
+                })
+            })
+            .collect()
     }
 
     /// Reads a Chunk's blob from the first Replica that can be read. Taken
@@ -265,14 +276,14 @@ impl Drive {
         let Ok(garbage) = self.catalog.garbage() else {
             return;
         };
-        let mut ours = HashMap::new();
+        let mut owned_by_us = HashMap::new();
         for g in garbage {
             let Some(account) = self.storage_account(g.account_id) else {
                 continue;
             };
-            let owned = *ours
+            let owned = *owned_by_us
                 .entry(account.id)
-                .or_insert_with(|| matches!(account.ownership(&self.instance_id), Ownership::Ours));
+                .or_insert_with(|| account.is_ours(&self.instance_id));
             if owned
                 && let Ok(provider) = account.provider()
                 && provider.delete_blob(&g.blob_id).is_ok()

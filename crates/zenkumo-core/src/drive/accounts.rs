@@ -2,7 +2,7 @@
 //! enforced through each account's Owner Marker: an Instance only ever
 //! writes to accounts whose marker names it.
 
-use super::Drive;
+use super::{Drive, MAX_BLOB_SIZE};
 use crate::catalog::{Catalog, StorageAccountRecord};
 use crate::crypto::{MasterKey, random_id};
 use crate::owner_marker::{self, Owner};
@@ -42,7 +42,7 @@ impl NewStorageAccount {
 }
 
 /// Whether adding a Storage Account owned by another Zenkumo Instance may
-/// take it over. Taking over locks the other Instance out of it.
+/// take it over. Once taken over, the other Instance never writes to it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Takeover {
     Refuse,
@@ -89,7 +89,7 @@ impl StorageAccountEdit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountState {
+pub enum StorageAccountState {
     Available,
     Full,
     Unavailable,
@@ -101,7 +101,7 @@ pub enum AccountState {
 pub struct StorageAccountInfo {
     pub name: String,
     pub provider: &'static str,
-    pub state: AccountState,
+    pub state: StorageAccountState,
     /// Bytes of Replicas this Virtual Drive stores on the account.
     pub used_bytes: u64,
     pub replicas: u64,
@@ -131,24 +131,30 @@ pub(super) struct StorageAccount {
 pub(super) enum Ownership {
     Ours,
     TakenOver,
-    Unreachable,
+    Unavailable,
 }
 
 impl StorageAccount {
     pub(super) fn provider(&self) -> Result<&dyn Provider, ProviderError> {
         self.provider
             .as_deref()
-            .map_err(|why| ProviderError::Unreachable(why.clone()))
+            .map_err(|why| ProviderError::Unavailable(why.clone()))
     }
 
     pub(super) fn ownership(&self, instance_id: &str) -> Ownership {
         match self.provider().and_then(owner_marker::read) {
-            Err(_) => Ownership::Unreachable,
+            Err(_) => Ownership::Unavailable,
             Ok(owner) if owner.is(instance_id, &self.uid) => Ownership::Ours,
             // A missing or unreadable marker is treated like another
             // Instance's: never write to an account we cannot prove is ours.
             Ok(_) => Ownership::TakenOver,
         }
+    }
+
+    /// Whether this Instance may write to the account: its Owner Marker
+    /// names us. Reads the marker from the Provider every time.
+    pub(super) fn is_ours(&self, instance_id: &str) -> bool {
+        matches!(self.ownership(instance_id), Ownership::Ours)
     }
 
     /// How many more bytes may be placed here; `None` means unlimited.
@@ -157,6 +163,12 @@ impl StorageAccount {
             .capacity_cap
             .map(|cap| cap.saturating_sub(used))
     }
+}
+
+/// An account is Full once its Room cannot hold a whole Chunk, so a Full
+/// account never takes a new Replica.
+pub(super) fn is_full(room: Option<u64>) -> bool {
+    room.is_some_and(|room| room < MAX_BLOB_SIZE)
 }
 
 fn record(id: i64, uid: &str, settings: &Settings, key: &MasterKey) -> StorageAccountRecord {
@@ -205,7 +217,7 @@ impl Drive {
         account: NewStorageAccount,
         takeover: Takeover,
     ) -> Result<()> {
-        if self.account_named(&account.name).is_some() {
+        if self.storage_account_named(&account.name).is_some() {
             return Err(Error::StorageAccountExists(account.name));
         }
         let login = account.login.absolutise()?;
@@ -230,6 +242,11 @@ impl Drive {
         }
         let uid = random_id();
         owner_marker::write(&*provider, &self.instance_id, &uid)?;
+        // Narrows the window in which two Instances add the same fresh
+        // account at once: whoever wrote last owns it, and the other notices.
+        if !owner_marker::read(&*provider)?.is(&self.instance_id, &uid) {
+            return Err(Error::OwnedByAnotherInstance(account.name));
+        }
         let settings = Settings {
             name: account.name,
             login,
@@ -256,10 +273,10 @@ impl Drive {
                 let usage = self.catalog.storage_account_usage(a.id)?;
                 let room = a.room(usage.bytes);
                 let state = match a.ownership(&self.instance_id) {
-                    Ownership::Unreachable => AccountState::Unavailable,
-                    Ownership::TakenOver => AccountState::TakenOver,
-                    Ownership::Ours if room == Some(0) => AccountState::Full,
-                    Ownership::Ours => AccountState::Available,
+                    Ownership::Unavailable => StorageAccountState::Unavailable,
+                    Ownership::TakenOver => StorageAccountState::TakenOver,
+                    Ownership::Ours if is_full(room) => StorageAccountState::Full,
+                    Ownership::Ours => StorageAccountState::Available,
                 };
                 Ok(StorageAccountInfo {
                     name: a.settings.name.clone(),
@@ -276,10 +293,10 @@ impl Drive {
     }
 
     pub fn edit_storage_account(&mut self, name: &str, edit: StorageAccountEdit) -> Result<()> {
-        let index = self.account_index(name)?;
+        let index = self.storage_account_index(name)?;
         if let Some(new_name) = &edit.name
             && new_name != name
-            && self.account_named(new_name).is_some()
+            && self.storage_account_named(new_name).is_some()
         {
             return Err(Error::StorageAccountExists(new_name.clone()));
         }
@@ -321,7 +338,7 @@ impl Drive {
     /// Removes a Storage Account that holds no Replicas, deleting its Owner
     /// Marker if it is still ours.
     pub fn remove_storage_account(&mut self, name: &str) -> Result<()> {
-        let index = self.account_index(name)?;
+        let index = self.storage_account_index(name)?;
         let id = self.accounts[index].id;
         let replicas = self.catalog.storage_account_usage(id)?.replicas;
         if replicas > 0 {
@@ -332,7 +349,17 @@ impl Drive {
         }
         self.collect_garbage();
         let account = &self.accounts[index];
-        if let Ownership::Ours = account.ownership(&self.instance_id) {
+        let ownership = account.ownership(&self.instance_id);
+        // Blobs left on a Taken Over account are no longer ours to delete;
+        // anywhere else, removing now would leak them.
+        let blobs = self.catalog.garbage_count(id)?;
+        if blobs > 0 && !matches!(ownership, Ownership::TakenOver) {
+            return Err(Error::StorageAccountHasGarbage {
+                name: name.to_owned(),
+                blobs,
+            });
+        }
+        if matches!(ownership, Ownership::Ours) {
             owner_marker::remove(account.provider()?)?;
         }
         self.catalog.remove_storage_account(id)?;
@@ -340,12 +367,12 @@ impl Drive {
         Ok(())
     }
 
-    fn account_named(&self, name: &str) -> Option<usize> {
+    fn storage_account_named(&self, name: &str) -> Option<usize> {
         self.accounts.iter().position(|a| a.settings.name == name)
     }
 
-    fn account_index(&self, name: &str) -> Result<usize> {
-        self.account_named(name)
+    fn storage_account_index(&self, name: &str) -> Result<usize> {
+        self.storage_account_named(name)
             .ok_or_else(|| Error::UnknownStorageAccount(name.to_owned()))
     }
 }

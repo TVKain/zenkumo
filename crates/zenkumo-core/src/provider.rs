@@ -57,8 +57,8 @@ pub(crate) fn connect(login: &Login, mode: Connect) -> io::Result<Box<dyn Provid
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
-    #[error("Storage Account unreachable: {0}")]
-    Unreachable(String),
+    #[error("Storage Account unavailable: {0}")]
+    Unavailable(String),
     #[error("blob {0} not found")]
     NotFound(String),
     #[error("I/O error: {0}")]

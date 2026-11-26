@@ -11,7 +11,7 @@ pub mod provider;
 
 pub use crypto::KdfCost;
 pub use drive::accounts::{
-    AccountState, NewStorageAccount, StorageAccountEdit, StorageAccountInfo, Takeover,
+    NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
 pub use drive::{CHUNK_SIZE, Drive, Entry, InitOptions};
 pub use error::{Error, Result};

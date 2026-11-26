@@ -17,6 +17,12 @@ const BLOB_VERSION: u8 = 1;
 const CHUNK_AAD: &[u8] = b"zenkumo/chunk/v1/";
 const MASTER_KEY_AAD: &[u8] = b"zenkumo/master-key/v1";
 const LOGIN_AAD: &[u8] = b"zenkumo/login/v1/";
+/// Poly1305 authentication tag.
+const TAG_LEN: usize = 16;
+
+/// Bytes an encrypted Chunk blob adds to its content: a version byte, the
+/// nonce and the authentication tag.
+pub const BLOB_OVERHEAD: usize = 1 + NONCE_LEN + TAG_LEN;
 
 /// How expensive deriving a key from the Passphrase is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,9 +1,10 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zenkumo_core::{
-    AccountState, Drive, Error, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountEdit,
-    Takeover,
+    CHUNK_SIZE, Drive, Error, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountEdit,
+    StorageAccountState, Takeover,
 };
 
 const PASSPHRASE: &str = "correct horse";
@@ -54,7 +55,7 @@ fn added_storage_accounts_are_listed_with_their_settings() {
     drive
         .add_storage_account(
             local("disk-b", &f.path("b"))
-                .capacity_cap(1_000_000)
+                .capacity_cap(100_000_000)
                 .reserve(5_000),
             Takeover::Refuse,
         )
@@ -65,10 +66,10 @@ fn added_storage_accounts_are_listed_with_their_settings() {
     assert_eq!(names, ["disk-a", "disk-b"]);
     let b = &accounts[1];
     assert_eq!(b.provider, "local-dir");
-    assert_eq!(b.state, AccountState::Available);
-    assert_eq!(b.capacity_cap, Some(1_000_000));
+    assert_eq!(b.state, StorageAccountState::Available);
+    assert_eq!(b.capacity_cap, Some(100_000_000));
     assert_eq!(b.reserve, 5_000);
-    assert_eq!(b.room, Some(1_000_000));
+    assert_eq!(b.room, Some(100_000_000));
     assert_eq!(b.used_bytes, 0);
     assert_eq!(b.replicas, 0);
     assert_eq!(
@@ -146,7 +147,7 @@ fn usage_is_reported_per_storage_account() {
     let mut drive = new_drive(&f.path("home"));
     drive
         .add_storage_account(
-            local("disk", &f.path("a")).capacity_cap(1_000_000),
+            local("disk", &f.path("a")).capacity_cap(100_000_000),
             Takeover::Refuse,
         )
         .unwrap();
@@ -158,7 +159,7 @@ fn usage_is_reported_per_storage_account() {
     assert_eq!(disk.replicas, 2);
     // Each blob carries a version byte, a 24-byte nonce and a 16-byte tag.
     assert_eq!(disk.used_bytes, 1000 + 500 + 2 * 41);
-    assert_eq!(disk.room, Some(1_000_000 - disk.used_bytes));
+    assert_eq!(disk.room, Some(100_000_000 - disk.used_bytes));
 }
 
 #[test]
@@ -167,7 +168,7 @@ fn chunks_go_elsewhere_once_a_capacity_cap_is_reached() {
     let mut drive = new_drive(&f.path("home"));
     drive
         .add_storage_account(
-            local("small", &f.path("a")).capacity_cap(1041),
+            local("small", &f.path("a")).capacity_cap(FULL_BLOB + 1000),
             Takeover::Refuse,
         )
         .unwrap();
@@ -177,7 +178,7 @@ fn chunks_go_elsewhere_once_a_capacity_cap_is_reached() {
     assert!(matches!(err, Error::NoRoom), "{err:?}");
     assert_eq!(
         drive.storage_accounts().unwrap()[0].state,
-        AccountState::Full
+        StorageAccountState::Full
     );
 
     drive
@@ -345,7 +346,7 @@ fn a_second_instance_is_refused_unless_it_takes_the_account_over() {
         .unwrap();
     second.put("/new", &b"new"[..]).unwrap();
 
-    // The first Instance is locked out, even without reopening...
+    // The first Instance no longer writes to it, even without reopening...
     let blobs_before = files_under(&shared).len();
     let err = first.put("/more", &b"more"[..]).unwrap_err();
     assert!(matches!(err, Error::NoRoom), "{err:?}");
@@ -358,7 +359,7 @@ fn a_second_instance_is_refused_unless_it_takes_the_account_over() {
     // ...but its Replicas still count and stay readable.
     let first = reopen(&home1);
     let disk = &first.storage_accounts().unwrap()[0];
-    assert_eq!(disk.state, AccountState::TakenOver);
+    assert_eq!(disk.state, StorageAccountState::TakenOver);
     assert_eq!(disk.replicas, 2);
     assert_eq!(get(&first, "/old"), b"old");
     assert_eq!(get(&reopen(&home2), "/new"), b"new");
@@ -383,7 +384,133 @@ fn a_taken_over_account_can_be_removed_once_empty_without_touching_its_new_owner
     let second = reopen(&f.path("home2"));
     assert_eq!(
         second.storage_accounts().unwrap()[0].state,
-        AccountState::Available
+        StorageAccountState::Available
     );
     assert_eq!(get(&second, "/new"), b"new");
+}
+
+/// Bytes a full Chunk occupies on a Storage Account once encrypted.
+const FULL_BLOB: u64 = CHUNK_SIZE as u64 + 41;
+
+#[test]
+fn an_account_without_room_for_a_whole_chunk_is_full() {
+    let f = Fixture::new();
+    let mut drive = new_drive(&f.path("home"));
+    drive
+        .add_storage_account(
+            local("disk", &f.path("a")).capacity_cap(FULL_BLOB + 999),
+            Takeover::Refuse,
+        )
+        .unwrap();
+    assert_eq!(
+        drive.storage_accounts().unwrap()[0].state,
+        StorageAccountState::Available
+    );
+
+    drive.put("/a", &[1u8; 1000][..]).unwrap();
+
+    let disk = &drive.storage_accounts().unwrap()[0];
+    assert_eq!(disk.room, Some(FULL_BLOB - 42));
+    assert_eq!(disk.state, StorageAccountState::Full);
+    let err = drive.put("/b", &[1u8; 1][..]).unwrap_err();
+    assert!(
+        matches!(err, Error::NoRoom),
+        "a Full account takes no new Replicas: {err:?}"
+    );
+}
+
+#[test]
+fn removing_waits_until_leftover_blobs_have_been_deleted() {
+    let f = Fixture::new();
+    let (home, disk) = (f.path("home"), f.path("a"));
+    let mut drive = new_drive(&home);
+    drive
+        .add_storage_account(local("disk", &disk), Takeover::Refuse)
+        .unwrap();
+    drive.put("/file", &b"data"[..]).unwrap();
+    drop(drive);
+    std::fs::rename(&disk, f.path("away")).unwrap();
+    let mut drive = reopen(&home);
+    drive.rm("/file").unwrap(); // the blob cannot be deleted right now
+
+    let err = drive.remove_storage_account("disk").unwrap_err();
+    assert!(
+        matches!(err, Error::StorageAccountHasGarbage { blobs: 1, .. }),
+        "{err:?}"
+    );
+
+    std::fs::rename(f.path("away"), &disk).unwrap();
+    reopen(&home).remove_storage_account("disk").unwrap();
+    assert_eq!(files_under(&disk), Vec::<PathBuf>::new());
+}
+
+/// Yields `len` bytes, running `on_second_chunk` just before the second
+/// Chunk's first byte.
+struct HookedReader {
+    remaining: usize,
+    sent: usize,
+    on_second_chunk: Option<Box<dyn FnOnce()>>,
+}
+
+impl Read for HookedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.sent == CHUNK_SIZE
+            && let Some(hook) = self.on_second_chunk.take()
+        {
+            hook();
+        }
+        let n = buf
+            .len()
+            .min(self.remaining)
+            .min(CHUNK_SIZE - self.sent % CHUNK_SIZE);
+        buf[..n].fill(9);
+        self.remaining -= n;
+        self.sent += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_takeover_during_a_put_stops_the_put_before_its_next_chunk() {
+    let f = Fixture::new();
+    let shared = f.path("shared");
+    let mut first = new_drive(&f.path("home1"));
+    first
+        .add_storage_account(local("disk", &shared), Takeover::Refuse)
+        .unwrap();
+    let home2 = f.path("home2");
+    let shared2 = shared.clone();
+    let content = HookedReader {
+        remaining: 2 * CHUNK_SIZE,
+        sent: 0,
+        on_second_chunk: Some(Box::new(move || {
+            new_drive(&home2)
+                .add_storage_account(local("disk", &shared2), Takeover::Allow)
+                .unwrap();
+        })),
+    };
+
+    let err = first.put("/big", content).unwrap_err();
+
+    assert!(matches!(err, Error::NoRoom), "{err:?}");
+    assert_eq!(first.list("/").unwrap().len(), 0);
+    assert_eq!(first.storage_accounts().unwrap()[0].replicas, 0);
+}
+
+#[test]
+fn a_catalog_from_another_schema_version_is_refused_clearly() {
+    let f = Fixture::new();
+    let home = f.path("home");
+    drop(new_drive(&home));
+    rusqlite::Connection::open(home.join("catalog.db"))
+        .unwrap()
+        .execute("UPDATE meta SET value = 1 WHERE key = 'schema_version'", [])
+        .unwrap();
+
+    let err = Drive::open(&home, PASSPHRASE).err().unwrap();
+
+    assert!(
+        matches!(err, Error::UnsupportedCatalog { found: 1, .. }),
+        "{err:?}"
+    );
 }
