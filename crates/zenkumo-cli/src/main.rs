@@ -25,7 +25,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create a new, empty Virtual Drive, protected by a Passphrase.
-    Init,
+    Init {
+        /// How many Replicas, on distinct Storage Accounts, every Chunk gets.
+        #[arg(long, default_value_t = 2)]
+        replication_factor: u32,
+    },
+    /// Show or change the drive's settings.
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Manage the Storage Accounts the drive stores its data on.
     #[command(subcommand)]
     Account(AccountCommand),
@@ -42,6 +49,13 @@ enum Command {
     Mv { from: String, to: String },
     /// Delete a file, or a folder and everything in it.
     Rm { path: String },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Show the Replication Factor, or set it for new uploads. Existing
+    /// files keep their Replicas until Repair runs.
+    ReplicationFactor { factor: Option<u32> },
 }
 
 #[derive(Subcommand)]
@@ -120,13 +134,14 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     let home = home(cli.home)?;
-    if let Command::Init = cli.command {
+    if let Command::Init { replication_factor } = cli.command {
         let passphrase = new_passphrase()?;
         Drive::init(
             &home,
             &InitOptions {
                 passphrase,
                 kdf: KdfCost::Interactive,
+                replication_factor,
             },
         )?;
         println!("Created a Virtual Drive in {}", home.display());
@@ -136,7 +151,13 @@ fn run(cli: Cli) -> Result<()> {
 
     let mut drive = Drive::open(&home, &passphrase("Passphrase: ")?)?;
     match cli.command {
-        Command::Init => unreachable!("handled above"),
+        Command::Init { .. } => unreachable!("handled above"),
+        Command::Config(ConfigCommand::ReplicationFactor { factor: None }) => {
+            println!("{}", drive.replication_factor()?);
+        }
+        Command::Config(ConfigCommand::ReplicationFactor {
+            factor: Some(factor),
+        }) => drive.set_replication_factor(factor)?,
         Command::Account(command) => account(&mut drive, command)?,
         Command::Put { source, path } => {
             if source == Path::new("-") {

@@ -17,7 +17,7 @@ fn init_put_ls_get_mv_rm_end_to_end() {
     std::fs::write(tmp.path().join("hello.txt"), "hello from disk").unwrap();
     let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
 
-    ok(&["init"]);
+    ok(&["init", "--replication-factor", "1"]);
     ok(&["account", "add", "disk", "local-dir", "--path", "blobs"]);
     ok(&["put", "hello.txt", "/docs/hello.txt"]);
     ok(&["ls", "/"]).stdout(contains("docs/"));
@@ -36,7 +36,10 @@ fn init_put_ls_get_mv_rm_end_to_end() {
 #[test]
 fn wrong_passphrase_fails_with_a_clear_message() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "right").args(["init"]).assert().success();
+    zenkumo(&tmp, "right")
+        .args(["init", "--replication-factor", "1"])
+        .assert()
+        .success();
 
     zenkumo(&tmp, "wrong")
         .args(["ls", "/"])
@@ -48,7 +51,10 @@ fn wrong_passphrase_fails_with_a_clear_message() {
 #[test]
 fn getting_a_missing_file_fails_without_creating_the_output() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "pw").args(["init"]).assert().success();
+    zenkumo(&tmp, "pw")
+        .args(["init", "--replication-factor", "1"])
+        .assert()
+        .success();
 
     zenkumo(&tmp, "pw")
         .args(["get", "/nope", "out.txt"])
@@ -65,8 +71,8 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
     let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
     let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
 
-    ok(&["init"]);
-    fails(&["put", "hello.txt", "/hello.txt"]).stderr(contains("no Storage Account has Room"));
+    ok(&["init", "--replication-factor", "1"]);
+    fails(&["put", "hello.txt", "/hello.txt"]).stderr(contains("0 Storage Account(s) have Room"));
     ok(&[
         "account",
         "add",
@@ -135,9 +141,15 @@ fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
         cmd
     };
     let add = ["account", "add", "disk", "local-dir", "--path", "shared"];
-    as_home("one").arg("init").assert().success();
+    as_home("one")
+        .args(["init", "--replication-factor", "1"])
+        .assert()
+        .success();
     as_home("one").args(add).assert().success();
-    as_home("two").arg("init").assert().success();
+    as_home("two")
+        .args(["init", "--replication-factor", "1"])
+        .assert()
+        .success();
 
     as_home("two")
         .args(add)
@@ -155,4 +167,23 @@ fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
         .assert()
         .success()
         .stdout(contains("taken over"));
+}
+
+#[test]
+fn the_replication_factor_defaults_to_two_and_can_be_changed() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), "replicated").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
+
+    ok(&["init"]);
+    ok(&["config", "replication-factor"]).stdout("2\n");
+    ok(&["account", "add", "a", "local-dir", "--path", "a"]);
+    fails(&["put", "f.txt", "/f"]).stderr(contains("but 1 Storage Account(s) have Room"));
+    fails(&["config", "replication-factor", "0"]).stderr(contains("at least 1"));
+
+    ok(&["config", "replication-factor", "1"]);
+    ok(&["config", "replication-factor"]).stdout("1\n");
+    ok(&["put", "f.txt", "/f"]);
+    ok(&["get", "/f", "-"]).stdout("replicated");
 }

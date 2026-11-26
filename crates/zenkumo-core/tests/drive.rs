@@ -28,6 +28,7 @@ fn init(f: &Fixture) -> Drive {
         &InitOptions {
             passphrase: "correct horse".into(),
             kdf: KdfCost::Testing,
+            replication_factor: 1,
         },
     )
     .unwrap();
@@ -386,6 +387,7 @@ fn initialising_twice_in_the_same_home_is_refused() {
         &InitOptions {
             passphrase: "x".into(),
             kdf: KdfCost::Testing,
+            replication_factor: 1,
         },
     )
     .err()
@@ -463,7 +465,7 @@ fn a_missing_local_directory_makes_its_account_unavailable_without_recreating_it
     let err = drive.get("/a", Vec::new()).unwrap_err();
     assert!(matches!(err, Error::ChunkUnavailable { .. }), "{err:?}");
     let err = drive.put("/b", &b"data"[..]).unwrap_err();
-    assert!(matches!(err, Error::NoRoom), "{err:?}");
+    assert!(matches!(err, Error::NoRoom { .. }), "{err:?}");
     assert!(!f.blobs.exists());
 }
 
@@ -475,6 +477,7 @@ fn an_empty_passphrase_is_refused() {
         &InitOptions {
             passphrase: String::new(),
             kdf: KdfCost::Testing,
+            replication_factor: 1,
         },
     )
     .err()

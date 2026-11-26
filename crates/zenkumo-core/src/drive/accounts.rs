@@ -135,6 +135,11 @@ pub(super) enum Ownership {
 }
 
 impl StorageAccount {
+    /// The name of the Provider this account is on.
+    pub(super) fn provider_name(&self) -> &'static str {
+        self.settings.login.provider()
+    }
+
     pub(super) fn provider(&self) -> Result<&dyn Provider, ProviderError> {
         self.provider
             .as_deref()

@@ -16,6 +16,20 @@ pub type BlobId = str;
 pub enum Login {
     /// A folder on this machine; a test/dev Provider.
     LocalDir { path: PathBuf },
+    /// A local folder that reports itself as another Provider, so tests can
+    /// tell Providers apart.
+    #[cfg(feature = "test-providers")]
+    #[doc(hidden)]
+    Fake { path: PathBuf, kind: FakeKind },
+}
+
+/// The pretend Provider a [`Login::Fake`] reports.
+#[cfg(feature = "test-providers")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FakeKind {
+    Alpha,
+    Beta,
 }
 
 impl Login {
@@ -24,6 +38,11 @@ impl Login {
     pub fn provider(&self) -> &'static str {
         match self {
             Login::LocalDir { .. } => "local-dir",
+            #[cfg(feature = "test-providers")]
+            Login::Fake { kind, .. } => match kind {
+                FakeKind::Alpha => "fake-alpha",
+                FakeKind::Beta => "fake-beta",
+            },
         }
     }
 
@@ -33,6 +52,11 @@ impl Login {
         Ok(match self {
             Login::LocalDir { path } => Login::LocalDir {
                 path: std::path::absolute(path)?,
+            },
+            #[cfg(feature = "test-providers")]
+            Login::Fake { path, kind } => Login::Fake {
+                path: std::path::absolute(path)?,
+                kind,
             },
         })
     }
@@ -48,6 +72,8 @@ pub(crate) enum Connect {
 /// Connects to the Storage Account a login describes.
 pub(crate) fn connect(login: &Login, mode: Connect) -> io::Result<Box<dyn Provider>> {
     match login {
+        #[cfg(feature = "test-providers")]
+        Login::Fake { path, .. } => connect(&Login::LocalDir { path: path.clone() }, mode),
         Login::LocalDir { path } => Ok(Box::new(match mode {
             Connect::CreateIfMissing => LocalDirProvider::create(path)?,
             Connect::ExistingOnly => LocalDirProvider::open(path)?,

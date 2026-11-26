@@ -86,8 +86,9 @@ pub struct FileRecord {
 /// A Chunk just stored, ready to be recorded in the Catalog.
 pub struct NewChunk {
     pub id: String,
-    pub storage_account_id: i64,
-    /// Bytes the blob occupies on the Storage Account.
+    /// The Storage Accounts now holding a Replica.
+    pub storage_account_ids: Vec<i64>,
+    /// Bytes the blob occupies on each Storage Account.
     pub stored_size: u64,
 }
 
@@ -97,7 +98,12 @@ pub struct Garbage {
 }
 
 impl Catalog {
-    pub fn create(file: &Path, locked: &LockedMasterKey, instance_id: &str) -> Result<Catalog> {
+    pub fn create(
+        file: &Path,
+        locked: &LockedMasterKey,
+        instance_id: &str,
+        replication_factor: u32,
+    ) -> Result<Catalog> {
         let conn = Connection::open(file)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.execute_batch(SCHEMA)?;
@@ -115,6 +121,7 @@ impl Catalog {
         put("kdf_p_cost", &locked.p_cost)?;
         put("master_key", &locked.sealed)?;
         put("instance_id", &instance_id)?;
+        put("replication_factor", &replication_factor)?;
         Ok(catalog)
     }
 
@@ -173,6 +180,25 @@ impl Catalog {
             )
             .optional()?
             .ok_or_else(|| Error::CorruptCatalog("missing instance_id".into()))
+    }
+
+    pub fn replication_factor(&self) -> Result<u32> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'replication_factor'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CorruptCatalog("missing replication_factor".into()))
+    }
+
+    pub fn set_replication_factor(&self, factor: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'replication_factor'",
+            params![factor],
+        )?;
+        Ok(())
     }
 
     pub fn add_storage_account(&self, account: &StorageAccountRecord) -> Result<i64> {
@@ -270,17 +296,19 @@ impl Catalog {
         let file_id = tx.last_insert_rowid();
         for (idx, chunk) in chunks.iter().enumerate() {
             tx.execute(
-                "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
-                params![chunk.id, chunk.storage_account_id],
-            )?;
-            tx.execute(
                 "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
                 params![chunk.id, file_id, idx],
             )?;
-            tx.execute(
-                "INSERT INTO replicas (chunk_id, account_id, size) VALUES (?1, ?2, ?3)",
-                params![chunk.id, chunk.storage_account_id, chunk.stored_size],
-            )?;
+            for account_id in &chunk.storage_account_ids {
+                tx.execute(
+                    "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
+                    params![chunk.id, account_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO replicas (chunk_id, account_id, size) VALUES (?1, ?2, ?3)",
+                    params![chunk.id, account_id, chunk.stored_size],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())

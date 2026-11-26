@@ -15,4 +15,6 @@ pub use drive::accounts::{
 };
 pub use drive::{CHUNK_SIZE, Drive, Entry, InitOptions};
 pub use error::{Error, Result};
+#[cfg(feature = "test-providers")]
+pub use provider::FakeKind;
 pub use provider::Login;

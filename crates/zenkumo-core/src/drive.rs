@@ -2,7 +2,7 @@
 
 pub mod accounts;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -25,6 +25,8 @@ const CATALOG_FILE: &str = "catalog.db";
 pub struct InitOptions {
     pub passphrase: String,
     pub kdf: KdfCost,
+    /// How many Replicas every Chunk gets; 2 is the usual choice.
+    pub replication_factor: u32,
 }
 
 /// One entry in a folder listing.
@@ -47,6 +49,49 @@ pub struct Drive {
 struct PlacementTarget<'a> {
     account: &'a StorageAccount,
     room: Option<u64>,
+    /// Set once its Owner Marker no longer names us; never written to again.
+    taken_over: bool,
+}
+
+/// Picks `factor` distinct Storage Accounts for one Chunk's Replicas, in the
+/// order given, preferring Providers this Chunk has no Replica on yet. Each
+/// pick's Owner Marker is checked, so a takeover mid-Put stops writes at once.
+fn choose_replica_targets(
+    targets: &mut [PlacementTarget<'_>],
+    factor: u32,
+    instance_id: &str,
+) -> Result<Vec<usize>> {
+    let needed = factor as usize;
+    let mut chosen: Vec<usize> = Vec::with_capacity(needed);
+    let mut providers: HashSet<&str> = HashSet::new();
+    for distinct_providers_only in [true, false] {
+        for (i, target) in targets.iter_mut().enumerate() {
+            if chosen.len() == needed {
+                break;
+            }
+            let provider = target.account.provider_name();
+            if target.taken_over
+                || is_full(target.room)
+                || chosen.contains(&i)
+                || (distinct_providers_only && providers.contains(provider))
+            {
+                continue;
+            }
+            if !target.account.is_ours(instance_id) {
+                target.taken_over = true;
+                continue;
+            }
+            providers.insert(provider);
+            chosen.push(i);
+        }
+    }
+    if chosen.len() < needed {
+        return Err(Error::NoRoom {
+            needed: factor,
+            found: u32::try_from(chosen.len()).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(chosen)
 }
 
 impl Drive {
@@ -60,10 +105,18 @@ impl Drive {
         if catalog_file.exists() {
             return Err(Error::AlreadyInitialised(home.display().to_string()));
         }
+        if options.replication_factor == 0 {
+            return Err(Error::InvalidReplicationFactor);
+        }
         fs::create_dir_all(home)?;
         let (key, locked) = MasterKey::generate(&options.passphrase, options.kdf)?;
         let instance_id = random_id();
-        let catalog = Catalog::create(&catalog_file, &locked, &instance_id)?;
+        let catalog = Catalog::create(
+            &catalog_file,
+            &locked,
+            &instance_id,
+            options.replication_factor,
+        )?;
         Ok(Drive {
             catalog,
             key,
@@ -89,12 +142,25 @@ impl Drive {
         })
     }
 
+    /// How many Replicas every Chunk is meant to have.
+    pub fn replication_factor(&self) -> Result<u32> {
+        self.catalog.replication_factor()
+    }
+
+    /// Changes the Replication Factor for new Puts. Existing Chunks keep the
+    /// Replicas they have until Repair runs.
+    pub fn set_replication_factor(&mut self, factor: u32) -> Result<()> {
+        if factor == 0 {
+            return Err(Error::InvalidReplicationFactor);
+        }
+        self.catalog.set_replication_factor(factor)
+    }
+
     /// Stores a whole file at `path`, replacing any file already there.
     pub fn put(&mut self, path: &str, mut content: impl Read) -> Result<()> {
         let path = normalise(path)?;
         self.catalog.check_can_hold_file(&path)?;
-        // Replication Factor is 1 for now: each Chunk goes to the first
-        // Storage Account that is ours and not Full.
+        let factor = self.catalog.replication_factor()?;
         let mut targets = self.placement_targets()?;
 
         let mut stored: Vec<NewChunk> = Vec::new();
@@ -109,26 +175,20 @@ impl Drive {
                 let id = random_id();
                 let blob = self.key.seal_chunk(&id, &buf[..n]);
                 let blob_size = blob.len() as u64;
-                // The Owner Marker is checked before every Chunk, so a
-                // takeover mid-Put stops this Instance writing at once.
-                let target = loop {
-                    let i = targets
-                        .iter()
-                        .position(|t| !is_full(t.room))
-                        .ok_or(Error::NoRoom)?;
-                    if targets[i].account.is_ours(&self.instance_id) {
-                        break &mut targets[i];
+                let chosen = choose_replica_targets(&mut targets, factor, &self.instance_id)?;
+                let mut storage_account_ids = Vec::with_capacity(chosen.len());
+                for i in chosen {
+                    let target = &mut targets[i];
+                    self.catalog.expect_blob(&id, target.account.id)?;
+                    target.account.provider()?.put_blob(&id, &blob)?;
+                    if let Some(room) = &mut target.room {
+                        *room -= blob_size;
                     }
-                    targets.remove(i);
-                };
-                self.catalog.expect_blob(&id, target.account.id)?;
-                target.account.provider()?.put_blob(&id, &blob)?;
-                if let Some(room) = &mut target.room {
-                    *room -= blob_size;
+                    storage_account_ids.push(target.account.id);
                 }
                 stored.push(NewChunk {
                     id,
-                    storage_account_id: target.account.id,
+                    storage_account_ids,
                     stored_size: blob_size,
                 });
                 size += n as u64;
@@ -160,19 +220,18 @@ impl Drive {
         let mut written = 0u64;
         for (index, (chunk_id, holders)) in file.chunks.iter().enumerate() {
             let index = index as u64;
-            let blob = self
-                .fetch(chunk_id, holders)
-                .map_err(|source| Error::ChunkUnavailable {
-                    path: path.clone(),
-                    index,
-                    source,
-                })?;
             let plain = self
-                .key
-                .open_chunk(chunk_id, &blob)
-                .ok_or_else(|| Error::Integrity {
-                    path: path.clone(),
-                    index,
+                .read_chunk(chunk_id, holders)
+                .map_err(|failure| match failure {
+                    ChunkFailure::Corrupt => Error::Integrity {
+                        path: path.clone(),
+                        index,
+                    },
+                    ChunkFailure::Unavailable(source) => Error::ChunkUnavailable {
+                        path: path.clone(),
+                        index,
+                        source,
+                    },
                 })?;
             out.write_all(&plain)?;
             written += plain.len() as u64;
@@ -248,22 +307,31 @@ impl Drive {
                 Ok(PlacementTarget {
                     account,
                     room: account.room(used),
+                    taken_over: false,
                 })
             })
             .collect()
     }
 
-    /// Reads a Chunk's blob from the first Replica that can be read. Taken
-    /// Over accounts are still read from: their Replicas still count.
-    fn fetch(&self, chunk_id: &str, holders: &[i64]) -> Result<Vec<u8>, ProviderError> {
-        let mut last_error = None;
+    /// Reads a Chunk from the first Replica that can be fetched and passes
+    /// its integrity check. Taken Over accounts are still read from: their
+    /// Replicas still count.
+    fn read_chunk(&self, chunk_id: &str, holders: &[i64]) -> Result<Vec<u8>, ChunkFailure> {
+        let mut failure = None;
         for account in holders.iter().filter_map(|id| self.storage_account(*id)) {
             match account.provider().and_then(|p| p.get_blob(chunk_id)) {
-                Ok(blob) => return Ok(blob),
-                Err(e) => last_error = Some(e),
+                Ok(blob) => match self.key.open_chunk(chunk_id, &blob) {
+                    Some(plain) => return Ok(plain),
+                    None => failure = Some(ChunkFailure::Corrupt),
+                },
+                // A corrupt Replica says more about the Chunk than a missing one.
+                Err(e) if !matches!(failure, Some(ChunkFailure::Corrupt)) => {
+                    failure = Some(ChunkFailure::Unavailable(e));
+                }
+                Err(_) => {}
             }
         }
-        Err(last_error.expect("every Chunk has a Replica on a known Storage Account"))
+        Err(failure.expect("every Chunk has a Replica on a known Storage Account"))
     }
 
     fn storage_account(&self, id: i64) -> Option<&StorageAccount> {
@@ -292,6 +360,14 @@ impl Drive {
             }
         }
     }
+}
+
+/// Why no Replica of a Chunk could be read.
+enum ChunkFailure {
+    /// At least one Replica was fetched, but none passed its integrity check.
+    Corrupt,
+    /// No Replica could be fetched; holds the last error.
+    Unavailable(ProviderError),
 }
 
 /// Reads until `buf` is full or the input ends.
