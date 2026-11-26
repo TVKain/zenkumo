@@ -6,6 +6,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::crypto::LockedMasterKey;
+use crate::drive::ReplicationFactor;
 use crate::path::{ancestors, folder_prefix};
 use crate::{Error, Result};
 
@@ -102,7 +103,7 @@ impl Catalog {
         file: &Path,
         locked: &LockedMasterKey,
         instance_id: &str,
-        replication_factor: u32,
+        replication_factor: ReplicationFactor,
     ) -> Result<Catalog> {
         let conn = Connection::open(file)?;
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -121,7 +122,7 @@ impl Catalog {
         put("kdf_p_cost", &locked.p_cost)?;
         put("master_key", &locked.sealed)?;
         put("instance_id", &instance_id)?;
-        put("replication_factor", &replication_factor)?;
+        put("replication_factor", &replication_factor.get())?;
         Ok(catalog)
     }
 
@@ -172,31 +173,26 @@ impl Catalog {
     }
 
     pub fn instance_id(&self) -> Result<String> {
-        self.conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'instance_id'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::CorruptCatalog("missing instance_id".into()))
+        self.meta("instance_id")
     }
 
-    pub fn replication_factor(&self) -> Result<u32> {
-        self.conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'replication_factor'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::CorruptCatalog("missing replication_factor".into()))
+    pub fn replication_factor(&self) -> Result<ReplicationFactor> {
+        ReplicationFactor::new(self.meta("replication_factor")?)
+            .ok_or_else(|| Error::CorruptCatalog("replication_factor is 0".into()))
     }
 
-    pub fn set_replication_factor(&self, factor: u32) -> Result<()> {
+    /// One value from the `meta` table, which every Catalog must have.
+    fn meta<T: rusqlite::types::FromSql>(&self, key: &str) -> Result<T> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::CorruptCatalog(format!("missing {key}")))
+    }
+
+    pub fn set_replication_factor(&self, factor: ReplicationFactor) -> Result<()> {
         self.conn.execute(
             "UPDATE meta SET value = ?1 WHERE key = 'replication_factor'",
-            params![factor],
+            params![factor.get()],
         )?;
         Ok(())
     }

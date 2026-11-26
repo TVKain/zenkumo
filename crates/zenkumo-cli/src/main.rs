@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
-    Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountEdit,
-    StorageAccountState, Takeover,
+    Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor,
+    StorageAccountEdit, StorageAccountState, Takeover,
 };
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
@@ -27,8 +27,8 @@ enum Command {
     /// Create a new, empty Virtual Drive, protected by a Passphrase.
     Init {
         /// How many Replicas, on distinct Storage Accounts, every Chunk gets.
-        #[arg(long, default_value_t = 2)]
-        replication_factor: u32,
+        #[arg(long, default_value_t = ReplicationFactor::DEFAULT)]
+        replication_factor: ReplicationFactor,
     },
     /// Show or change the drive's settings.
     #[command(subcommand)]
@@ -55,7 +55,7 @@ enum Command {
 enum ConfigCommand {
     /// Show the Replication Factor, or set it for new uploads. Existing
     /// files keep their Replicas until Repair runs.
-    ReplicationFactor { factor: Option<u32> },
+    ReplicationFactor { factor: Option<ReplicationFactor> },
 }
 
 #[derive(Subcommand)]

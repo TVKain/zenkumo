@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 use zenkumo_core::{
-    Drive, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountState, Takeover,
+    Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, StorageAccountState,
+    Takeover,
 };
 
 struct Fixture {
@@ -28,7 +29,7 @@ fn init(f: &Fixture) -> Drive {
         &InitOptions {
             passphrase: "correct horse".into(),
             kdf: KdfCost::Testing,
-            replication_factor: 1,
+            replication_factor: ReplicationFactor::new(1).unwrap(),
         },
     )
     .unwrap();
@@ -387,7 +388,7 @@ fn initialising_twice_in_the_same_home_is_refused() {
         &InitOptions {
             passphrase: "x".into(),
             kdf: KdfCost::Testing,
-            replication_factor: 1,
+            replication_factor: ReplicationFactor::new(1).unwrap(),
         },
     )
     .err()
@@ -477,7 +478,7 @@ fn an_empty_passphrase_is_refused() {
         &InitOptions {
             passphrase: String::new(),
             kdf: KdfCost::Testing,
-            replication_factor: 1,
+            replication_factor: ReplicationFactor::new(1).unwrap(),
         },
     )
     .err()

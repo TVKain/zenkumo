@@ -3,9 +3,12 @@
 pub mod accounts;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::catalog::{Catalog, NewChunk};
 use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
@@ -22,11 +25,53 @@ const MAX_BLOB_SIZE: u64 = (CHUNK_SIZE + BLOB_OVERHEAD) as u64;
 
 const CATALOG_FILE: &str = "catalog.db";
 
+/// How many Replicas, on distinct Storage Accounts, every Chunk is meant to
+/// have; always at least 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicationFactor(NonZeroU32);
+
+impl ReplicationFactor {
+    /// The usual choice: one Storage Account can be lost without losing data.
+    pub const DEFAULT: ReplicationFactor = ReplicationFactor(NonZeroU32::new(2).unwrap());
+
+    /// `None` for 0.
+    #[must_use]
+    pub fn new(factor: u32) -> Option<ReplicationFactor> {
+        NonZeroU32::new(factor).map(ReplicationFactor)
+    }
+
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for ReplicationFactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A Replication Factor that is not a whole number of at least 1.
+#[derive(Debug, thiserror::Error)]
+#[error("the Replication Factor must be a whole number of at least 1")]
+pub struct InvalidReplicationFactor;
+
+impl FromStr for ReplicationFactor {
+    type Err = InvalidReplicationFactor;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        s.parse()
+            .ok()
+            .and_then(ReplicationFactor::new)
+            .ok_or(InvalidReplicationFactor)
+    }
+}
+
 pub struct InitOptions {
     pub passphrase: String,
     pub kdf: KdfCost,
-    /// How many Replicas every Chunk gets; 2 is the usual choice.
-    pub replication_factor: u32,
+    pub replication_factor: ReplicationFactor,
 }
 
 /// One entry in a folder listing.
@@ -49,46 +94,72 @@ pub struct Drive {
 struct PlacementTarget<'a> {
     account: &'a StorageAccount,
     room: Option<u64>,
-    /// Set once its Owner Marker no longer names us; never written to again.
-    taken_over: bool,
+    /// Set once it is Taken Over or an upload to it fails; this Put places
+    /// nothing more on it.
+    excluded: bool,
 }
 
-/// Picks `factor` distinct Storage Accounts for one Chunk's Replicas, in the
-/// order given, preferring Providers this Chunk has no Replica on yet. Each
-/// pick's Owner Marker is checked, so a takeover mid-Put stops writes at once.
+impl PlacementTarget<'_> {
+    /// Whether it may take another Replica, before checking ownership.
+    fn has_room(&self) -> bool {
+        !self.excluded && !is_full(self.room)
+    }
+
+    /// Re-reads the Owner Marker, excluding the target if it is not ours.
+    fn still_ours(&mut self, instance_id: &str) -> bool {
+        if !self.account.is_ours(instance_id) {
+            self.excluded = true;
+        }
+        !self.excluded
+    }
+
+    fn uploaded(&mut self, blob_size: u64) {
+        if let Some(room) = &mut self.room {
+            *room -= blob_size;
+        }
+    }
+}
+
+/// Picks more Storage Accounts for one Chunk's Replicas, so that with the
+/// `placed` ones there are `factor`. Accounts are taken in order,
+/// preferring Providers this Chunk has no Replica on yet. Each pick's Owner
+/// Marker is checked, so a takeover mid-Put stops writes at once.
 fn choose_replica_targets(
     targets: &mut [PlacementTarget<'_>],
-    factor: u32,
+    factor: ReplicationFactor,
+    placed: &[usize],
     instance_id: &str,
 ) -> Result<Vec<usize>> {
-    let needed = factor as usize;
-    let mut chosen: Vec<usize> = Vec::with_capacity(needed);
-    let mut providers: HashSet<&str> = HashSet::new();
+    let needed = factor.get() as usize;
+    let mut used_providers: HashSet<&str> = placed
+        .iter()
+        .map(|&i| targets[i].account.provider_id())
+        .collect();
+    let mut chosen: Vec<usize> = Vec::new();
     for distinct_providers_only in [true, false] {
         for (i, target) in targets.iter_mut().enumerate() {
-            if chosen.len() == needed {
+            if placed.len() + chosen.len() == needed {
                 break;
             }
-            let provider = target.account.provider_name();
-            if target.taken_over
-                || is_full(target.room)
+            let provider = target.account.provider_id();
+            if !target.has_room()
+                || placed.contains(&i)
                 || chosen.contains(&i)
-                || (distinct_providers_only && providers.contains(provider))
+                || (distinct_providers_only && used_providers.contains(provider))
             {
                 continue;
             }
-            if !target.account.is_ours(instance_id) {
-                target.taken_over = true;
-                continue;
+            if target.still_ours(instance_id) {
+                used_providers.insert(provider);
+                chosen.push(i);
             }
-            providers.insert(provider);
-            chosen.push(i);
         }
     }
-    if chosen.len() < needed {
+    let found = placed.len() + chosen.len();
+    if found < needed {
         return Err(Error::NoRoom {
-            needed: factor,
-            found: u32::try_from(chosen.len()).unwrap_or(u32::MAX),
+            needed: factor.get(),
+            found: u32::try_from(found).unwrap_or(u32::MAX),
         });
     }
     Ok(chosen)
@@ -104,9 +175,6 @@ impl Drive {
         let catalog_file = home.join(CATALOG_FILE);
         if catalog_file.exists() {
             return Err(Error::AlreadyInitialised(home.display().to_string()));
-        }
-        if options.replication_factor == 0 {
-            return Err(Error::InvalidReplicationFactor);
         }
         fs::create_dir_all(home)?;
         let (key, locked) = MasterKey::generate(&options.passphrase, options.kdf)?;
@@ -143,16 +211,13 @@ impl Drive {
     }
 
     /// How many Replicas every Chunk is meant to have.
-    pub fn replication_factor(&self) -> Result<u32> {
+    pub fn replication_factor(&self) -> Result<ReplicationFactor> {
         self.catalog.replication_factor()
     }
 
     /// Changes the Replication Factor for new Puts. Existing Chunks keep the
     /// Replicas they have until Repair runs.
-    pub fn set_replication_factor(&mut self, factor: u32) -> Result<()> {
-        if factor == 0 {
-            return Err(Error::InvalidReplicationFactor);
-        }
+    pub fn set_replication_factor(&mut self, factor: ReplicationFactor) -> Result<()> {
         self.catalog.set_replication_factor(factor)
     }
 
@@ -175,17 +240,7 @@ impl Drive {
                 let id = random_id();
                 let blob = self.key.seal_chunk(&id, &buf[..n]);
                 let blob_size = blob.len() as u64;
-                let chosen = choose_replica_targets(&mut targets, factor, &self.instance_id)?;
-                let mut storage_account_ids = Vec::with_capacity(chosen.len());
-                for i in chosen {
-                    let target = &mut targets[i];
-                    self.catalog.expect_blob(&id, target.account.id)?;
-                    target.account.provider()?.put_blob(&id, &blob)?;
-                    if let Some(room) = &mut target.room {
-                        *room -= blob_size;
-                    }
-                    storage_account_ids.push(target.account.id);
-                }
+                let storage_account_ids = self.place_replicas(&mut targets, factor, &id, &blob)?;
                 stored.push(NewChunk {
                     id,
                     storage_account_ids,
@@ -297,6 +352,41 @@ impl Drive {
         Ok(())
     }
 
+    /// Uploads one Chunk's blob to `factor` distinct Storage Accounts. An
+    /// account whose upload fails is skipped for the rest of the Put and
+    /// another is tried; returns the accounts now holding a Replica.
+    fn place_replicas(
+        &self,
+        targets: &mut [PlacementTarget<'_>],
+        factor: ReplicationFactor,
+        id: &str,
+        blob: &[u8],
+    ) -> Result<Vec<i64>> {
+        let mut placed: Vec<usize> = Vec::new();
+        let mut upload_error = None;
+        while placed.len() < factor.get() as usize {
+            let more = choose_replica_targets(targets, factor, &placed, &self.instance_id)
+                // Running out because uploads failed is reported as that failure.
+                .map_err(|no_room| upload_error.take().unwrap_or(no_room))?;
+            for i in more {
+                let target = &mut targets[i];
+                // Recorded first, so a partly written blob is cleaned up.
+                self.catalog.expect_blob(id, target.account.id)?;
+                match target.account.provider().and_then(|p| p.put_blob(id, blob)) {
+                    Ok(()) => {
+                        target.uploaded(blob.len() as u64);
+                        placed.push(i);
+                    }
+                    Err(e) => {
+                        target.excluded = true;
+                        upload_error = Some(Error::from(e));
+                    }
+                }
+            }
+        }
+        Ok(placed.iter().map(|&i| targets[i].account.id).collect())
+    }
+
     /// Every Storage Account with the Room it has left. Ownership is
     /// checked as each Chunk is placed.
     fn placement_targets(&self) -> Result<Vec<PlacementTarget<'_>>> {
@@ -307,7 +397,7 @@ impl Drive {
                 Ok(PlacementTarget {
                     account,
                     room: account.room(used),
-                    taken_over: false,
+                    excluded: false,
                 })
             })
             .collect()
