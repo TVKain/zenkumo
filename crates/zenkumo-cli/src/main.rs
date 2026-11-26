@@ -248,14 +248,19 @@ fn remove_account(drive: &mut Drive, name: &str, force: bool) -> Result<()> {
         .remove_storage_account(name, removal)
         .map_err(|e| match e {
             Error::NoRoomToDrain { .. } | Error::StorageAccountHasGarbage { .. } => {
-                anyhow!("{e}. Pass --force to remove it anyway")
+                anyhow!("{e}, or pass --force to remove it anyway")
             }
             e => e.into(),
         })?;
-    if report.replicas_moved > 0 {
-        println!("Moved {} Replica(s) off {name}.", report.replicas_moved);
+    if report.replicas_added > 0 {
+        println!("Moved {} Replica(s) off {name}.", report.replicas_added);
     }
     println!("Storage Account {name} removed.");
+    if report.owner_marker_left {
+        println!(
+            "Its Owner Marker could not be deleted; another Zenkumo Instance will need --take-over to add it."
+        );
+    }
     if report.blobs_left > 0 {
         println!(
             "{} blob(s) were left on its storage; delete them there by hand if you no longer need them.",

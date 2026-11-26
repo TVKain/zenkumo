@@ -52,9 +52,22 @@ pub enum Error {
     #[error("the new location does not hold Storage Account {0}")]
     NotThisStorageAccount(String),
     #[error(
-        "Storage Account {name} cannot be Drained: the other Storage Accounts lack the Room for {chunks} of its Chunk(s); nothing was moved"
+        "Storage Account {name} cannot be Drained: the other Storage Accounts lack the Room for {chunks} of its Chunk(s); nothing was moved. Add Storage Accounts or free up Room"
     )]
     NoRoomToDrain { name: String, chunks: u64 },
+    #[error(
+        "Draining Storage Account {name} stopped after adding {replicas_added} Replica(s); it was not removed, and removing it again resumes the Drain"
+    )]
+    DrainInterrupted {
+        name: String,
+        replicas_added: u64,
+        #[source]
+        source: Box<Error>,
+    },
+    #[error(
+        "removing Storage Account {name} without Draining it would destroy the last Replica of {files} file(s); Drain it, delete those files first, or mark it Lost if it is gone for good"
+    )]
+    RemovalWouldLoseFiles { name: String, files: u64 },
     #[error(
         "Storage Account {name} still has {blobs} unused blob(s) that could not be deleted yet; try again once it is Available"
     )]

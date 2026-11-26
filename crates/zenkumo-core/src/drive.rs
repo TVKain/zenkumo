@@ -550,12 +550,7 @@ impl Drive {
             let Ok(FetchedChunk { blob, .. }) = self.read_chunk(&chunk.id, &chunk.holders) else {
                 continue;
             };
-            let placed = targets
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| chunk.holders.contains(&t.account.id))
-                .map(|(i, _)| i)
-                .collect();
+            let placed = held_by(&targets, &chunk.holders);
             // Whatever cannot be placed now, the next Repair tries again.
             let added = self.place_replicas(
                 &mut targets,
@@ -565,14 +560,7 @@ impl Drive {
                 placed,
                 Shortfall::Accept,
             )?;
-            for account_id in added {
-                let replica = ReplicaRef {
-                    chunk_id: &chunk.id,
-                    account_id,
-                };
-                self.catalog.add_replica(replica, blob.len() as u64)?;
-                report.replicas_added += 1;
-            }
+            report.replicas_added += self.record_replicas(&chunk.id, &added, &blob)?;
         }
         drop(targets);
         // Uploads that were not recorded are garbage.
@@ -585,8 +573,8 @@ impl Drive {
     /// meets the Replication Factor without it. Every move is planned
     /// against live Room first, and nothing moves unless all of them fit.
     /// Each Chunk is read from any good Replica, the draining account's
-    /// first. Stops at the first failure; Replicas already moved stay moved.
-    /// Returns how many new Replicas were made.
+    /// first. Stops at the first failure; Replicas already added stay.
+    /// Returns how many new Replicas were added.
     fn drain(&self, account_id: i64, name: &str) -> Result<u64> {
         let factor = self.catalog.replication_factor()?;
         let mut holders: HashMap<String, Vec<i64>> = self
@@ -595,90 +583,145 @@ impl Drive {
             .into_iter()
             .map(|c| (c.id, c.holders))
             .collect();
-        let moves: Vec<(HeldReplica, Vec<i64>)> = self
+        let drained: Vec<DrainedReplica> = self
             .catalog
             .replicas_on(account_id)?
             .into_iter()
-            .map(|held| {
-                let mut others = holders.remove(&held.chunk_id).unwrap_or_default();
-                others.retain(|&h| h != account_id);
-                (held, others)
+            .map(|replica| {
+                let mut other_holders = holders.remove(&replica.chunk_id).unwrap_or_default();
+                other_holders.retain(|&h| h != account_id);
+                DrainedReplica {
+                    replica,
+                    other_holders,
+                }
             })
             .collect();
-        let homeless = self.plan_drain(account_id, factor, &moves)?;
-        if homeless > 0 {
+        let chunks_without_room = self.plan_drain(account_id, factor, &drained)?;
+        if chunks_without_room > 0 {
             return Err(Error::NoRoomToDrain {
                 name: name.to_owned(),
-                chunks: homeless,
+                chunks: chunks_without_room,
             });
         }
 
         let mut targets = self.drain_targets(account_id)?;
-        let mut replicas_made = 0;
-        for (held, others) in moves {
-            if others.len() < factor.get() as usize {
-                let sources: Vec<i64> = std::iter::once(account_id)
-                    .chain(others.iter().copied())
-                    .collect();
-                let FetchedChunk { blob, .. } = self
-                    .read_chunk(&held.chunk_id, &sources)
-                    .map_err(|failure| failure.for_chunk(held.path.clone(), held.index))?;
-                let placed = held_by(&targets, &others);
-                let added = self.place_replicas(
-                    &mut targets,
-                    factor,
-                    &held.chunk_id,
-                    &blob,
-                    placed,
-                    Shortfall::Fail,
-                )?;
-                for new_holder in added {
-                    let replica = ReplicaRef {
-                        chunk_id: &held.chunk_id,
-                        account_id: new_holder,
-                    };
-                    self.catalog.add_replica(replica, blob.len() as u64)?;
-                    replicas_made += 1;
+        let mut replicas_added = 0;
+        for DrainedReplica {
+            replica,
+            other_holders,
+        } in drained
+        {
+            let moved =
+                self.move_replica(&mut targets, factor, account_id, &replica, &other_holders);
+            match moved {
+                Ok(added) => replicas_added += added,
+                Err(source) => {
+                    return Err(Error::DrainInterrupted {
+                        name: name.to_owned(),
+                        replicas_added,
+                        source: Box::new(source),
+                    });
                 }
             }
-            self.catalog.discard_replica(ReplicaRef {
-                chunk_id: &held.chunk_id,
-                account_id,
-            })?;
         }
-        Ok(replicas_made)
+        Ok(replicas_added)
     }
 
-    /// How many of a Drain's `moves` would find no home, placing each
-    /// Chunk's missing Replicas against live Room without uploading.
+    /// Gives a drained Replica's Chunk the Replicas it lacks without
+    /// `account_id`, then discards the drained one. Returns how many were
+    /// added.
+    fn move_replica(
+        &self,
+        targets: &mut [PlacementTarget<'_>],
+        factor: ReplicationFactor,
+        account_id: i64,
+        replica: &HeldReplica,
+        other_holders: &[i64],
+    ) -> Result<u64> {
+        let mut added = 0;
+        if other_holders.len() < factor.get() as usize {
+            let sources: Vec<i64> = std::iter::once(account_id)
+                .chain(other_holders.iter().copied())
+                .collect();
+            let FetchedChunk { blob, .. } = self
+                .read_chunk(&replica.chunk_id, &sources)
+                .map_err(|failure| failure.for_chunk(replica.path.clone(), replica.index))?;
+            let placed = held_by(targets, other_holders);
+            let new_holders = self.place_replicas(
+                targets,
+                factor,
+                &replica.chunk_id,
+                &blob,
+                placed,
+                Shortfall::Fail,
+            )?;
+            added = self.record_replicas(&replica.chunk_id, &new_holders, &blob)?;
+        }
+        self.catalog.discard_replica(ReplicaRef {
+            chunk_id: &replica.chunk_id,
+            account_id,
+        })?;
+        Ok(added)
+    }
+
+    /// Records the Replicas of a Chunk just uploaded to `new_holders`.
+    /// Returns how many there were.
+    fn record_replicas(&self, chunk_id: &str, new_holders: &[i64], blob: &[u8]) -> Result<u64> {
+        for &account_id in new_holders {
+            let replica = ReplicaRef {
+                chunk_id,
+                account_id,
+            };
+            self.catalog.add_replica(replica, blob.len() as u64)?;
+        }
+        Ok(new_holders.len() as u64)
+    }
+
+    /// How many of a Drain's Chunks would find no Room, choosing each one's
+    /// missing Replicas exactly as the Drain will but without uploading.
+    /// An account that cannot report its free space is reported as that
+    /// failure rather than as a lack of Room.
     fn plan_drain(
         &self,
         account_id: i64,
         factor: ReplicationFactor,
-        moves: &[(HeldReplica, Vec<i64>)],
+        drained: &[DrainedReplica],
     ) -> Result<u64> {
         let needed = factor.get() as usize;
         let mut targets = self.drain_targets(account_id)?;
-        let mut homeless = 0;
-        for (held, others) in moves {
-            let placed = held_by(&targets, others);
+        let mut chunks_without_room = 0;
+        for DrainedReplica {
+            replica,
+            other_holders,
+        } in drained
+        {
+            let placed = held_by(&targets, other_holders);
             let more = choose_replica_targets(&mut targets, needed, &placed, &self.instance_id);
             if placed.len() + more.len() < needed {
-                homeless += 1;
+                chunks_without_room += 1;
                 continue;
             }
             for i in more {
-                targets[i].uploaded(held.size);
+                targets[i].uploaded(replica.size);
             }
         }
-        Ok(homeless)
+        if chunks_without_room > 0
+            && let Some(failure) = targets.iter_mut().find_map(|t| t.failure.take())
+        {
+            return Err(failure.into());
+        }
+        Ok(chunks_without_room)
     }
 
     /// Placement targets for Draining `account_id`, which takes nothing.
     fn drain_targets(&self, account_id: i64) -> Result<Vec<PlacementTarget<'_>>> {
         let mut targets = self.placement_targets()?;
         for target in &mut targets {
-            target.excluded |= target.account.id == account_id;
+            if target.account.id == account_id {
+                target.excluded = true;
+                // Being unreachable is no reason the others lack Room.
+                target.failure = None;
+            }
         }
         Ok(targets)
     }
@@ -780,12 +823,15 @@ pub enum Removal {
 /// What removing a Storage Account did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemovalReport {
-    /// New Replicas made on other accounts in place of the ones it held.
-    pub replicas_moved: u64,
+    /// New Replicas added on other accounts in place of the ones it held.
+    pub replicas_added: u64,
     /// Files Under-replicated afterwards.
     pub under_replicated_files: u64,
     /// Blobs left behind on the account's storage, not deleted.
     pub blobs_left: u64,
+    /// Whether our Owner Marker was left on its storage, which could not be
+    /// reached to delete it.
+    pub owner_marker_left: bool,
 }
 
 /// What Repair did.
@@ -827,6 +873,13 @@ impl ChunkFailure {
             ChunkFailure::NoReplicas => Error::ChunkHasNoReplicas { path, index },
         }
     }
+}
+
+/// A Replica on a Storage Account being Drained, and which other accounts
+/// hold its Chunk.
+struct DrainedReplica {
+    replica: HeldReplica,
+    other_holders: Vec<i64>,
 }
 
 /// The indexes of the `targets` that are among `accounts`.

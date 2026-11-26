@@ -111,6 +111,8 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
 
     fails(&["account", "rm", "disk"])
         .stderr(contains("lack the Room for 1 of its Chunk(s)").and(contains("--force")));
+    fails(&["account", "rm", "disk", "--force"])
+        .stderr(contains("would destroy the last Replica of 1 file(s)"));
     ok(&[
         "account",
         "edit",
