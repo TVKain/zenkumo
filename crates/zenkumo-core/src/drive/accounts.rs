@@ -162,11 +162,38 @@ impl StorageAccount {
         matches!(self.ownership(instance_id), Ownership::Ours)
     }
 
-    /// How many more bytes may be placed here; `None` means unlimited.
-    pub(super) fn room(&self, used: u64) -> Option<u64> {
-        self.settings
-            .capacity_cap
-            .map(|cap| cap.saturating_sub(used))
+    /// Room right now: the Provider's free space is read live, never cached.
+    pub(super) fn live_room(&self, used: u64) -> Result<Option<u64>, ProviderError> {
+        let free_space = self.provider()?.free_space()?;
+        Ok(self.room(used, free_space))
+    }
+
+    /// How many more bytes may be placed here, given what Zenkumo already
+    /// stores and the Provider's free space; `None` means unlimited.
+    pub(super) fn room(&self, used: u64, free_space: Option<u64>) -> Option<u64> {
+        room(
+            self.settings.capacity_cap,
+            used,
+            free_space,
+            self.settings.reserve,
+        )
+    }
+}
+
+/// Room: the lesser of what the Capacity Cap still allows and the Provider's
+/// free space minus the Reserve. A missing term is ignored; with neither,
+/// the account is unlimited (`None`).
+fn room(
+    capacity_cap: Option<u64>,
+    used: u64,
+    free_space: Option<u64>,
+    reserve: u64,
+) -> Option<u64> {
+    let under_cap = capacity_cap.map(|cap| cap.saturating_sub(used));
+    let above_reserve = free_space.map(|free| free.saturating_sub(reserve));
+    match (under_cap, above_reserve) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -276,13 +303,15 @@ impl Drive {
             .iter()
             .map(|a| {
                 let usage = self.catalog.storage_account_usage(a.id)?;
-                let room = a.room(usage.bytes);
-                let state = match a.ownership(&self.instance_id) {
-                    Ownership::Unavailable => StorageAccountState::Unavailable,
-                    Ownership::TakenOver => StorageAccountState::TakenOver,
-                    Ownership::Ours if is_full(room) => StorageAccountState::Full,
-                    Ownership::Ours => StorageAccountState::Available,
+                let live_room = a.live_room(usage.bytes);
+                let state = match (a.ownership(&self.instance_id), &live_room) {
+                    (Ownership::Unavailable, _) | (_, Err(_)) => StorageAccountState::Unavailable,
+                    (Ownership::TakenOver, _) => StorageAccountState::TakenOver,
+                    (Ownership::Ours, Ok(room)) if is_full(*room) => StorageAccountState::Full,
+                    (Ownership::Ours, Ok(_)) => StorageAccountState::Available,
                 };
+                // An account whose free space cannot be read takes nothing.
+                let room = live_room.unwrap_or(Some(0));
                 Ok(StorageAccountInfo {
                     name: a.settings.name.clone(),
                     provider: a.settings.login.provider(),
@@ -379,5 +408,43 @@ impl Drive {
     fn storage_account_index(&self, name: &str) -> Result<usize> {
         self.storage_account_named(name)
             .ok_or_else(|| Error::UnknownStorageAccount(name.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::room;
+
+    const NONE: Option<u64> = None;
+
+    #[test]
+    fn room_for_every_combination_of_cap_quota_and_reserve() {
+        // (capacity cap, used by Zenkumo, Provider free space, reserve) -> Room
+        let cases = [
+            // Neither a cap nor a quota: unlimited, whatever the Reserve.
+            ((NONE, 500, NONE, 0), NONE),
+            ((NONE, 500, NONE, 100), NONE),
+            // Only a cap: cap minus usage; the Reserve has nothing to apply to.
+            ((Some(1000), 300, NONE, 0), Some(700)),
+            ((Some(1000), 300, NONE, 100), Some(700)),
+            ((Some(1000), 1300, NONE, 0), Some(0)),
+            // Only a quota: free space minus Reserve.
+            ((NONE, 300, Some(2000), 0), Some(2000)),
+            ((NONE, 300, Some(2000), 500), Some(1500)),
+            ((NONE, 300, Some(400), 500), Some(0)),
+            // Both: the lesser.
+            ((Some(1000), 300, Some(2000), 500), Some(700)),
+            ((Some(1000), 300, Some(900), 500), Some(400)),
+            ((Some(1000), 300, Some(1000), 0), Some(700)),
+            ((Some(5000), 0, Some(1000), 0), Some(1000)),
+            ((Some(1000), 1300, Some(9000), 0), Some(0)),
+        ];
+        for ((cap, used, free, reserve), expected) in cases {
+            assert_eq!(
+                room(cap, used, free, reserve),
+                expected,
+                "cap {cap:?}, used {used}, free {free:?}, reserve {reserve}"
+            );
+        }
     }
 }

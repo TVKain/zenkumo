@@ -80,11 +80,15 @@ pub(crate) enum Connect {
 pub(crate) fn connect(login: &Login, mode: Connect) -> io::Result<Box<dyn Provider>> {
     match login {
         #[cfg(feature = "test-providers")]
-        Login::Fake { path, .. } => connect(&Login::LocalDir { path: path.clone() }, mode),
-        Login::LocalDir { path } => Ok(Box::new(match mode {
-            Connect::CreateIfMissing => LocalDirProvider::create(path)?,
-            Connect::ExistingOnly => LocalDirProvider::open(path)?,
-        })),
+        Login::Fake { path, .. } => {
+            let mut free_space_file = path.as_os_str().to_owned();
+            free_space_file.push(".free-space");
+            Ok(Box::new(FakeProvider {
+                inner: LocalDirProvider::connect(path, mode)?,
+                free_space_file: free_space_file.into(),
+            }))
+        }
+        Login::LocalDir { path } => Ok(Box::new(LocalDirProvider::connect(path, mode)?)),
     }
 }
 
@@ -94,6 +98,8 @@ pub enum ProviderError {
     Unavailable(String),
     #[error("blob {0} not found")]
     NotFound(String),
+    #[error("Storage Account is out of space")]
+    OutOfSpace,
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -114,6 +120,13 @@ pub struct LocalDirProvider {
 }
 
 impl LocalDirProvider {
+    fn connect(root: &std::path::Path, mode: Connect) -> io::Result<Self> {
+        match mode {
+            Connect::CreateIfMissing => Self::create(root),
+            Connect::ExistingOnly => Self::open(root),
+        }
+    }
+
     /// Uses `root`, creating it if needed.
     pub fn create(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
@@ -176,5 +189,48 @@ impl Provider for LocalDirProvider {
 
     fn free_space(&self) -> Result<Option<u64>, ProviderError> {
         Ok(None)
+    }
+}
+
+/// A local folder posing as another Provider, for tests. Its free space is
+/// whatever number is in `<folder>.free-space` (unlimited if there is none),
+/// and uploads larger than that fail as out of space.
+#[cfg(feature = "test-providers")]
+struct FakeProvider {
+    inner: LocalDirProvider,
+    free_space_file: PathBuf,
+}
+
+#[cfg(feature = "test-providers")]
+impl Provider for FakeProvider {
+    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<(), ProviderError> {
+        if let Some(free) = self.free_space()? {
+            let size = data.len() as u64;
+            if size > free {
+                return Err(ProviderError::OutOfSpace);
+            }
+            fs::write(&self.free_space_file, (free - size).to_string())?;
+        }
+        self.inner.put_blob(id, data)
+    }
+
+    fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, ProviderError> {
+        self.inner.get_blob(id)
+    }
+
+    fn delete_blob(&self, id: &BlobId) -> Result<(), ProviderError> {
+        self.inner.delete_blob(id)
+    }
+
+    fn free_space(&self) -> Result<Option<u64>, ProviderError> {
+        match fs::read_to_string(&self.free_space_file) {
+            Ok(text) => text
+                .trim()
+                .parse()
+                .map(Some)
+                .map_err(|_| ProviderError::Unavailable("bad free-space file".into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 }

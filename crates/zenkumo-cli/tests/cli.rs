@@ -188,3 +188,29 @@ fn the_replication_factor_defaults_to_two_and_can_be_changed() {
     ok(&["put", "f.txt", "/f"]);
     ok(&["get", "/f", "-"]).stdout("replicated");
 }
+
+#[test]
+fn a_full_account_shows_as_full_and_gets_no_new_replicas() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+
+    ok(&["init", "--replication-factor", "1"]);
+    // A cap smaller than one Chunk: Full from the start.
+    ok(&[
+        "account",
+        "add",
+        "small",
+        "local-dir",
+        "--path",
+        "small",
+        "--cap",
+        "1MB",
+    ]);
+    ok(&["account", "add", "big", "local-dir", "--path", "big"]);
+    ok(&["account", "ls"]).stdout(contains("small\tlocal-dir\tfull\t"));
+    ok(&["put", "f.txt", "/f"]);
+    ok(&["account", "ls"])
+        .stdout(contains("small\tlocal-dir\tfull\t0 B\t"))
+        .stdout(contains("big\tlocal-dir\tavailable\t46 B\t"));
+}
