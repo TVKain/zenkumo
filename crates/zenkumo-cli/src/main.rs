@@ -49,6 +49,9 @@ enum Command {
     Mv { from: String, to: String },
     /// Delete a file, or a folder and everything in it.
     Rm { path: String },
+    /// Show the drive's health: the Replication Factor and how many files
+    /// are Under-replicated.
+    Status,
     /// Check that every Replica still exists and is intact. Missing or
     /// corrupt ones are dropped; run `repair` afterwards.
     Scrub,
@@ -194,6 +197,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Mv { from, to } => drive.mv(&from, &to)?,
         Command::Rm { path } => drive.rm(&path)?,
+        Command::Status => {
+            println!("Replication Factor: {}", drive.replication_factor()?);
+            println!(
+                "Under-replicated files: {}",
+                drive.under_replicated_files()?
+            );
+        }
         Command::Scrub => {
             let report = drive.scrub()?;
             println!(

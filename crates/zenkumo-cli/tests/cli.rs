@@ -232,9 +232,11 @@ fn lost_accounts_scrub_and_repair_report_under_replicated_files() {
     ok(&["account", "lost", "a", "--yes"])
         .stdout(contains("1 file(s) Under-replicated; run `zenkumo repair`"));
     ok(&["account", "ls"]).stdout(contains("a\tlocal-dir\tlost\t"));
+    ok(&["status"]).stdout("Replication Factor: 2\nUnder-replicated files: 1\n");
     ok(&["repair"]).stdout(contains(
         "Added 1 Replica(s), removed 0.\nEvery file meets the Replication Factor.",
     ));
+    ok(&["status"]).stdout(contains("Under-replicated files: 0\n"));
     ok(&["scrub"]).stdout(contains(
         "Checked 2 Replica(s): 0 missing, 0 corrupt, 0 skipped (Storage Account Unavailable).",
     ));

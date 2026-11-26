@@ -97,7 +97,7 @@ A Chunk with fewer counted Replicas than the Replication Factor; a file is under
 _Avoid_: Degraded, at risk
 
 **Repair**:
-Creating new Replicas so that every Chunk again meets the Replication Factor.
+Creating new Replicas so that every Chunk again meets the Replication Factor, and removing any beyond it.
 _Avoid_: Rebuild, resync, heal
 
 **Scrub**:
