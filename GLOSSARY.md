@@ -52,6 +52,8 @@ _Avoid_: Encryption key, data key
 The secret the user chooses to unlock the Master Key; it can be changed, but if forgotten there is no way to recover it.
 _Avoid_: Password, master password
 
+### Capacity
+
 **Capacity Cap**:
 An optional user-set limit on how many bytes Zenkumo may store on a Storage Account; without one, a Storage Account on an unmetered Provider (Discord) is treated as unlimited.
 _Avoid_: Quota, limit (unqualified)
@@ -65,6 +67,10 @@ How many more bytes Zenkumo may place on a Storage Account right now: the lesser
 _Avoid_: Free space, available space, quota
 
 ### Health
+
+**Available Storage Account**:
+A Storage Account that is responding and has Room; the normal state.
+_Avoid_: Healthy, online, active
 
 **Full Storage Account**:
 A Storage Account with no Room; its Replicas still count and stay readable, but no new Replicas are placed on it.
