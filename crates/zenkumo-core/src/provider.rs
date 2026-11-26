@@ -32,6 +32,16 @@ pub enum FakeKind {
     Beta,
 }
 
+#[cfg(feature = "test-providers")]
+impl FakeKind {
+    fn provider_id(self) -> &'static str {
+        match self {
+            FakeKind::Alpha => "fake-alpha",
+            FakeKind::Beta => "fake-beta",
+        }
+    }
+}
+
 impl Login {
     /// The Provider's name, as shown to the user.
     #[must_use]
@@ -39,10 +49,7 @@ impl Login {
         match self {
             Login::LocalDir { .. } => "local-dir",
             #[cfg(feature = "test-providers")]
-            Login::Fake { kind, .. } => match kind {
-                FakeKind::Alpha => "fake-alpha",
-                FakeKind::Beta => "fake-beta",
-            },
+            Login::Fake { kind, .. } => kind.provider_id(),
         }
     }
 

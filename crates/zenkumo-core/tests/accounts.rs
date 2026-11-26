@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zenkumo_core::{
-    CHUNK_SIZE, Drive, Error, InitOptions, KdfCost, Login, NewStorageAccount, StorageAccountEdit,
-    StorageAccountState, Takeover,
+    CHUNK_SIZE, Drive, Error, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor,
+    StorageAccountEdit, StorageAccountState, Takeover,
 };
 
 const PASSPHRASE: &str = "correct horse";
@@ -15,7 +15,7 @@ fn new_drive(home: &Path) -> Drive {
         &InitOptions {
             passphrase: PASSPHRASE.into(),
             kdf: KdfCost::Testing,
-            replication_factor: 1,
+            replication_factor: ReplicationFactor::new(1).unwrap(),
         },
     )
     .unwrap()

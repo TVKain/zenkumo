@@ -58,11 +58,9 @@ pub enum Error {
     #[error("this Catalog has schema version {found}, but this Zenkumo reads version {expected}")]
     UnsupportedCatalog { found: i64, expected: i64 },
     #[error(
-        "each Chunk needs {needed} Replica(s) on distinct Storage Accounts, but {found} Storage Account(s) have Room; add Storage Accounts or lower the Replication Factor"
+        "each Chunk needs {needed} Replica(s) on distinct Storage Accounts, but only {found} Storage Account(s) can take one; add Storage Accounts or lower the Replication Factor"
     )]
     NoRoom { needed: u32, found: u32 },
-    #[error("the Replication Factor must be at least 1")]
-    InvalidReplicationFactor,
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error("catalog error: {0}")]

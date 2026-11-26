@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zenkumo_core::{
     CHUNK_SIZE, Drive, Error, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount,
+    ReplicationFactor,
 };
 
 /// Bytes a full Chunk occupies once encrypted.
@@ -26,7 +27,7 @@ impl Fixture {
             &InitOptions {
                 passphrase: "correct horse".into(),
                 kdf: KdfCost::Testing,
-                replication_factor,
+                replication_factor: ReplicationFactor::new(replication_factor).unwrap(),
             },
         )
         .unwrap();
@@ -217,15 +218,36 @@ fn get_reads_another_replica_when_one_is_corrupted() {
 fn changing_the_replication_factor_applies_to_new_puts_only() {
     let mut f = Fixture::new(2);
     replicated_file(&mut f);
-    assert!(matches!(
-        f.drive.set_replication_factor(0),
-        Err(Error::InvalidReplicationFactor)
-    ));
-    f.drive.set_replication_factor(1).unwrap();
+    f.drive
+        .set_replication_factor(ReplicationFactor::new(1).unwrap())
+        .unwrap();
 
     let mut drive = Drive::open(&f.tmp.path().join("home"), "correct horse").unwrap();
-    assert_eq!(drive.replication_factor().unwrap(), 1);
+    assert_eq!(drive.replication_factor().unwrap().get(), 1);
     drive.put("/g", &content(1)[..]).unwrap();
     // /f keeps its 2 Chunks on both accounts; /g's one Chunk is on one.
     assert_eq!(f.blobs("a").len() + f.blobs("b").len(), 2 + 2 + 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_upload_moves_the_replica_to_another_account() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new(2);
+    f.add_local("a");
+    f.add_local("broken");
+    f.add_local("c");
+    f.add_local("spare");
+    // The Owner Marker stays readable, but nothing new can be written.
+    fs::set_permissions(f.dir("broken"), fs::Permissions::from_mode(0o555)).unwrap();
+    let data = content(2);
+    f.drive.put("/f", &data[..]).unwrap();
+
+    fs::set_permissions(f.dir("broken"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(f.blobs("broken").len(), 0);
+    assert_eq!(f.blobs("a").len(), 2);
+    assert_eq!(f.blobs("c"), f.blobs("a"));
+    // Exactly one replacement per failed upload, not a whole new set.
+    assert_eq!(f.blobs("spare").len(), 0);
+    assert_eq!(f.get("/f").unwrap(), data);
 }

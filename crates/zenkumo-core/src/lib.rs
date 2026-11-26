@@ -13,7 +13,9 @@ pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
-pub use drive::{CHUNK_SIZE, Drive, Entry, InitOptions};
+pub use drive::{
+    CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, ReplicationFactor,
+};
 pub use error::{Error, Result};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;

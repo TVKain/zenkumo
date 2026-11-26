@@ -135,8 +135,8 @@ pub(super) enum Ownership {
 }
 
 impl StorageAccount {
-    /// The name of the Provider this account is on.
-    pub(super) fn provider_name(&self) -> &'static str {
+    /// Which Provider this account is on, such as `local-dir`.
+    pub(super) fn provider_id(&self) -> &'static str {
         self.settings.login.provider()
     }
 

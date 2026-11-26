@@ -72,7 +72,8 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
     let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
 
     ok(&["init", "--replication-factor", "1"]);
-    fails(&["put", "hello.txt", "/hello.txt"]).stderr(contains("0 Storage Account(s) have Room"));
+    fails(&["put", "hello.txt", "/hello.txt"])
+        .stderr(contains("only 0 Storage Account(s) can take one"));
     ok(&[
         "account",
         "add",
@@ -179,7 +180,7 @@ fn the_replication_factor_defaults_to_two_and_can_be_changed() {
     ok(&["init"]);
     ok(&["config", "replication-factor"]).stdout("2\n");
     ok(&["account", "add", "a", "local-dir", "--path", "a"]);
-    fails(&["put", "f.txt", "/f"]).stderr(contains("but 1 Storage Account(s) have Room"));
+    fails(&["put", "f.txt", "/f"]).stderr(contains("only 1 Storage Account(s) can take one"));
     fails(&["config", "replication-factor", "0"]).stderr(contains("at least 1"));
 
     ok(&["config", "replication-factor", "1"]);
