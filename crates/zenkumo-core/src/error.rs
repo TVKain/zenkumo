@@ -35,6 +35,24 @@ pub enum Error {
         #[source]
         source: ProviderError,
     },
+    #[error("a Storage Account named {0} already exists")]
+    StorageAccountExists(String),
+    #[error("no Storage Account named {0}")]
+    UnknownStorageAccount(String),
+    #[error("cannot add {name}: that storage is already Storage Account {existing}")]
+    StorageAccountAlreadyAdded { name: String, existing: String },
+    #[error(
+        "Storage Account {0} belongs to another Zenkumo Instance; taking it over locks that Instance out of it"
+    )]
+    OwnedByAnotherInstance(String),
+    #[error("the new location does not hold Storage Account {0}")]
+    NotThisStorageAccount(String),
+    #[error(
+        "Storage Account {name} still holds {replicas} Replica(s); it can only be removed once it holds none"
+    )]
+    StorageAccountHoldsReplicas { name: String, replicas: u64 },
+    #[error("no Storage Account has Room for more data; add one first")]
+    NoRoom,
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error("catalog error: {0}")]

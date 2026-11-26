@@ -15,10 +15,15 @@ CREATE TABLE meta (
     value BLOB NOT NULL
 );
 CREATE TABLE storage_accounts (
-    id       INTEGER PRIMARY KEY,
-    name     TEXT NOT NULL UNIQUE,
-    provider TEXT NOT NULL,
-    config   TEXT NOT NULL
+    id           INTEGER PRIMARY KEY,
+    -- Stable random identity, recorded in the account's Owner Marker.
+    uid          TEXT NOT NULL UNIQUE,
+    name         TEXT NOT NULL UNIQUE,
+    provider     TEXT NOT NULL,
+    -- The Provider login, encrypted under the Master Key (ADR 0003).
+    login        BLOB NOT NULL,
+    capacity_cap INTEGER,
+    reserve      INTEGER NOT NULL
 );
 CREATE TABLE files (
     id   INTEGER PRIMARY KEY,
@@ -34,6 +39,8 @@ CREATE TABLE chunks (
 CREATE TABLE replicas (
     chunk_id   TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
+    -- Bytes the Replica's blob occupies on the Storage Account.
+    size       INTEGER NOT NULL,
     PRIMARY KEY (chunk_id, account_id)
 );
 -- Blobs no Chunk refers to, waiting to be deleted from their Storage Account.
@@ -53,8 +60,18 @@ pub struct Catalog {
 
 pub struct StorageAccountRecord {
     pub id: i64,
+    pub uid: String,
+    pub name: String,
     pub provider: String,
-    pub config: String,
+    pub sealed_login: Vec<u8>,
+    pub capacity_cap: Option<u64>,
+    pub reserve: u64,
+}
+
+/// How much of a Storage Account the Virtual Drive uses.
+pub struct StorageAccountUsage {
+    pub bytes: u64,
+    pub replicas: u64,
 }
 
 pub struct FileRecord {
@@ -67,6 +84,8 @@ pub struct FileRecord {
 pub struct NewChunk {
     pub id: String,
     pub storage_account_id: i64,
+    /// Bytes the blob occupies on the Storage Account.
+    pub stored_size: u64,
 }
 
 pub struct Garbage {
@@ -75,7 +94,7 @@ pub struct Garbage {
 }
 
 impl Catalog {
-    pub fn create(file: &Path, locked: &LockedMasterKey) -> Result<Catalog> {
+    pub fn create(file: &Path, locked: &LockedMasterKey, instance_id: &str) -> Result<Catalog> {
         let conn = Connection::open(file)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.execute_batch(SCHEMA)?;
@@ -92,6 +111,7 @@ impl Catalog {
         put("kdf_t_cost", &locked.t_cost)?;
         put("kdf_p_cost", &locked.p_cost)?;
         put("master_key", &locked.sealed)?;
+        put("instance_id", &instance_id)?;
         Ok(catalog)
     }
 
@@ -127,26 +147,89 @@ impl Catalog {
         })
     }
 
-    pub fn add_storage_account(&self, name: &str, provider: &str, config: &str) -> Result<i64> {
+    pub fn instance_id(&self) -> Result<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'instance_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CorruptCatalog("missing instance_id".into()))
+    }
+
+    pub fn add_storage_account(&self, account: &StorageAccountRecord) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO storage_accounts (name, provider, config) VALUES (?1, ?2, ?3)",
-            params![name, provider, config],
+            "INSERT INTO storage_accounts (uid, name, provider, login, capacity_cap, reserve)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account.uid,
+                account.name,
+                account.provider,
+                account.sealed_login,
+                account.capacity_cap,
+                account.reserve
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Overwrites every setting of the Storage Account with `account.id`.
+    pub fn update_storage_account(&self, account: &StorageAccountRecord) -> Result<()> {
+        self.conn.execute(
+            "UPDATE storage_accounts
+             SET name = ?2, login = ?3, capacity_cap = ?4, reserve = ?5 WHERE id = ?1",
+            params![
+                account.id,
+                account.name,
+                account.sealed_login,
+                account.capacity_cap,
+                account.reserve
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a Storage Account that holds no Replicas, along with any
+    /// garbage still recorded against it.
+    pub fn remove_storage_account(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM garbage WHERE account_id = ?1", [id])?;
+        tx.execute("DELETE FROM storage_accounts WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn storage_accounts(&self) -> Result<Vec<StorageAccountRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, provider, config FROM storage_accounts ORDER BY id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, uid, name, provider, login, capacity_cap, reserve
+             FROM storage_accounts ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(StorageAccountRecord {
                 id: r.get(0)?,
-                provider: r.get(1)?,
-                config: r.get(2)?,
+                uid: r.get(1)?,
+                name: r.get(2)?,
+                provider: r.get(3)?,
+                sealed_login: r.get(4)?,
+                capacity_cap: r.get(5)?,
+                reserve: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn storage_account_usage(&self, id: i64) -> Result<StorageAccountUsage> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(sum(size), 0), count(*) FROM replicas WHERE account_id = ?1",
+            [id],
+            |r| {
+                Ok(StorageAccountUsage {
+                    bytes: r.get(0)?,
+                    replicas: r.get(1)?,
+                })
+            },
+        )?)
     }
 
     pub fn file(&self, path: &str) -> Result<Option<FileRecord>> {
@@ -178,8 +261,8 @@ impl Catalog {
                 params![chunk.id, file_id, idx],
             )?;
             tx.execute(
-                "INSERT INTO replicas (chunk_id, account_id) VALUES (?1, ?2)",
-                params![chunk.id, chunk.storage_account_id],
+                "INSERT INTO replicas (chunk_id, account_id, size) VALUES (?1, ?2, ?3)",
+                params![chunk.id, chunk.storage_account_id, chunk.stored_size],
             )?;
         }
         tx.commit()?;

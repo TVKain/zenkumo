@@ -16,6 +16,7 @@ const SALT_LEN: usize = 16;
 const BLOB_VERSION: u8 = 1;
 const CHUNK_AAD: &[u8] = b"zenkumo/chunk/v1/";
 const MASTER_KEY_AAD: &[u8] = b"zenkumo/master-key/v1";
+const LOGIN_AAD: &[u8] = b"zenkumo/login/v1/";
 
 /// How expensive deriving a key from the Passphrase is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +46,9 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     buf
 }
 
-/// A random Chunk ID: 128 bits, hex-encoded.
-pub fn random_chunk_id() -> String {
+/// A random identifier (Chunk ID, Storage Account uid, Instance ID): 128
+/// bits, hex-encoded.
+pub fn random_id() -> String {
     hex::encode(random_bytes::<16>())
 }
 
@@ -103,6 +105,19 @@ impl MasterKey {
     fn from_bytes(key: &[u8]) -> MasterKey {
         let cipher = XChaCha20Poly1305::new_from_slice(key).expect("key is 32 bytes");
         MasterKey { cipher }
+    }
+
+    /// Encrypts a Storage Account's login, bound to the account's uid.
+    pub fn seal_login(&self, account_uid: &str, login: &[u8]) -> Vec<u8> {
+        let aad = [LOGIN_AAD, account_uid.as_bytes()].concat();
+        seal_with(&self.cipher, login, &aad)
+    }
+
+    pub fn open_login(&self, account_uid: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        let aad = [LOGIN_AAD, account_uid.as_bytes()].concat();
+        open_with(&self.cipher, sealed, &aad).ok_or_else(|| {
+            Error::CorruptCatalog("a Storage Account login failed to decrypt".into())
+        })
     }
 
     /// Encrypts one Chunk into an opaque blob, bound to its Chunk ID.

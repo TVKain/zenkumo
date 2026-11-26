@@ -1,26 +1,26 @@
 //! The Virtual Drive: Put, Get, List, Move and Delete over Storage Accounts.
 
-use std::collections::BTreeMap;
+pub mod accounts;
+
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::catalog::{Catalog, NewChunk};
-use crate::crypto::{KdfCost, MasterKey, random_chunk_id};
+use crate::crypto::{KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
-use crate::provider::{LocalDirProvider, Provider};
+use crate::provider::ProviderError;
 use crate::{Error, Result};
+use accounts::{Ownership, StorageAccount};
 
 /// Every Chunk holds this many bytes of file content, except a file's last.
 pub const CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 const CATALOG_FILE: &str = "catalog.db";
-const LOCAL_DIR_PROVIDER: &str = "local-dir";
 
 pub struct InitOptions {
     pub passphrase: String,
-    /// Folder for the local-directory Provider's blobs.
-    pub local_dir: PathBuf,
     pub kdf: KdfCost,
 }
 
@@ -31,19 +31,24 @@ pub enum Entry {
     Folder { name: String },
 }
 
-struct StorageAccount {
-    id: i64,
-    provider: Box<dyn Provider>,
-}
-
 pub struct Drive {
     catalog: Catalog,
     key: MasterKey,
+    /// This Zenkumo Instance's identity, as written in Owner Markers.
+    instance_id: String,
     accounts: Vec<StorageAccount>,
 }
 
+/// A Storage Account Put may place Replicas on, and how much more it may
+/// take.
+struct Target<'a> {
+    account: &'a StorageAccount,
+    room: Option<u64>,
+}
+
 impl Drive {
-    /// Creates a new Virtual Drive whose Zenkumo Instance lives in `home`.
+    /// Creates a new, empty Virtual Drive whose Zenkumo Instance lives in
+    /// `home`. It has no Storage Accounts until some are added.
     pub fn init(home: &Path, options: &InitOptions) -> Result<Drive> {
         if options.passphrase.is_empty() {
             return Err(Error::EmptyPassphrase);
@@ -53,21 +58,14 @@ impl Drive {
             return Err(Error::AlreadyInitialised(home.display().to_string()));
         }
         fs::create_dir_all(home)?;
-        let local_dir = std::path::absolute(&options.local_dir)?;
-        let provider = LocalDirProvider::create(&local_dir)?;
         let (key, locked) = MasterKey::generate(&options.passphrase, options.kdf)?;
-        let catalog = Catalog::create(&catalog_file, &locked)?;
-        let config = local_dir.to_str().ok_or_else(|| {
-            Error::InvalidPath(format!("{}: not valid UTF-8", local_dir.display()))
-        })?;
-        let id = catalog.add_storage_account("local", LOCAL_DIR_PROVIDER, config)?;
+        let instance_id = random_id();
+        let catalog = Catalog::create(&catalog_file, &locked, &instance_id)?;
         Ok(Drive {
             catalog,
             key,
-            accounts: vec![StorageAccount {
-                id,
-                provider: Box::new(provider),
-            }],
+            instance_id,
+            accounts: Vec::new(),
         })
     }
 
@@ -79,18 +77,9 @@ impl Drive {
         }
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
-        let mut accounts = Vec::new();
-        for record in catalog.storage_accounts()? {
-            let provider: Box<dyn Provider> = match record.provider.as_str() {
-                LOCAL_DIR_PROVIDER => Box::new(LocalDirProvider::open(&record.config)?),
-                other => return Err(Error::CorruptCatalog(format!("unknown Provider {other}"))),
-            };
-            accounts.push(StorageAccount {
-                id: record.id,
-                provider,
-            });
-        }
+        let accounts = accounts::load(&catalog, &key)?;
         Ok(Drive {
+            instance_id: catalog.instance_id()?,
             catalog,
             key,
             accounts,
@@ -101,10 +90,9 @@ impl Drive {
     pub fn put(&mut self, path: &str, mut content: impl Read) -> Result<()> {
         let path = normalise(path)?;
         self.catalog.check_can_hold_file(&path)?;
-        // Replication Factor is 1 for now: every Chunk goes to one account.
-        let account = self.accounts.first().ok_or_else(|| {
-            Error::CorruptCatalog("the Virtual Drive has no Storage Accounts".into())
-        })?;
+        // Replication Factor is 1 for now: each Chunk goes to the first
+        // account with Room for it.
+        let mut targets = self.placement_targets()?;
 
         let mut stored: Vec<NewChunk> = Vec::new();
         let mut size = 0u64;
@@ -115,22 +103,32 @@ impl Drive {
                 if n == 0 {
                     break;
                 }
-                let id = random_chunk_id();
-                self.catalog.expect_blob(&id, account.id)?;
-                account
-                    .provider
-                    .put_blob(&id, &self.key.seal_chunk(&id, &buf[..n]))?;
+                let id = random_id();
+                let blob = self.key.seal_chunk(&id, &buf[..n]);
+                let blob_size = blob.len() as u64;
+                let target = targets
+                    .iter_mut()
+                    .find(|t| t.room.is_none_or(|room| room >= blob_size))
+                    .ok_or(Error::NoRoom)?;
+                self.catalog.expect_blob(&id, target.account.id)?;
+                target.account.provider()?.put_blob(&id, &blob)?;
+                if let Some(room) = &mut target.room {
+                    *room -= blob_size;
+                }
                 stored.push(NewChunk {
                     id,
-                    storage_account_id: account.id,
+                    storage_account_id: target.account.id,
+                    stored_size: blob_size,
                 });
                 size += n as u64;
                 if n < CHUNK_SIZE {
                     break;
                 }
             }
-            self.catalog.put_file(&path, size, &stored)
+            Ok(())
         })();
+        drop(targets);
+        let result = result.and_then(|()| self.catalog.put_file(&path, size, &stored));
         // On failure the uploaded Chunks are still garbage, so this also
         // cleans them up.
         self.collect_garbage();
@@ -229,33 +227,56 @@ impl Drive {
         Ok(())
     }
 
-    fn fetch(
-        &self,
-        chunk_id: &str,
-        holders: &[i64],
-    ) -> Result<Vec<u8>, crate::provider::ProviderError> {
-        let account = holders
-            .iter()
-            .find_map(|id| self.storage_account(*id))
-            .expect("every Replica's Storage Account is in the Catalog");
-        account.provider.get_blob(chunk_id)
+    /// Storage Accounts this Instance owns, with the Room each has left.
+    fn placement_targets(&self) -> Result<Vec<Target<'_>>> {
+        let mut targets = Vec::new();
+        for account in &self.accounts {
+            if let Ownership::Ours = account.ownership(&self.instance_id) {
+                let used = self.catalog.storage_account_usage(account.id)?.bytes;
+                targets.push(Target {
+                    account,
+                    room: account.room(used),
+                });
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Reads a Chunk's blob from the first Replica that can be read. Taken
+    /// Over accounts are still read from: their Replicas still count.
+    fn fetch(&self, chunk_id: &str, holders: &[i64]) -> Result<Vec<u8>, ProviderError> {
+        let mut last_error = None;
+        for account in holders.iter().filter_map(|id| self.storage_account(*id)) {
+            match account.provider().and_then(|p| p.get_blob(chunk_id)) {
+                Ok(blob) => return Ok(blob),
+                Err(e) => last_error = Some(e),
+            }
+        }
+        Err(last_error.expect("every Chunk has a Replica on a known Storage Account"))
     }
 
     fn storage_account(&self, id: i64) -> Option<&StorageAccount> {
         self.accounts.iter().find(|a| a.id == id)
     }
 
-    /// Deletes blobs no file refers to any more. Failures are left for the
-    /// next attempt.
+    /// Deletes blobs no file refers to any more, only from Storage Accounts
+    /// this Instance still owns. Failures are left for the next attempt.
     fn collect_garbage(&self) {
         let Ok(garbage) = self.catalog.garbage() else {
             return;
         };
+        let mut ours = HashMap::new();
         for g in garbage {
             let Some(account) = self.storage_account(g.account_id) else {
                 continue;
             };
-            if account.provider.delete_blob(&g.blob_id).is_ok() {
+            let owned = *ours
+                .entry(account.id)
+                .or_insert_with(|| matches!(account.ownership(&self.instance_id), Ownership::Ours));
+            if owned
+                && let Ok(provider) = account.provider()
+                && provider.delete_blob(&g.blob_id).is_ok()
+            {
                 let _ = self.catalog.forget_garbage(&g);
             }
         }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use zenkumo_core::{Drive, InitOptions, KdfCost};
+use zenkumo_core::{AccountState, Drive, InitOptions, KdfCost, Login, NewStorageAccount, Takeover};
 
 struct Fixture {
     _tmp: TempDir,
@@ -21,15 +21,26 @@ fn fixture() -> Fixture {
 }
 
 fn init(f: &Fixture) -> Drive {
-    Drive::init(
+    let mut drive = Drive::init(
         &f.home,
         &InitOptions {
             passphrase: "correct horse".into(),
-            local_dir: f.blobs.clone(),
             kdf: KdfCost::Testing,
         },
     )
-    .unwrap()
+    .unwrap();
+    drive
+        .add_storage_account(
+            NewStorageAccount::new(
+                "main",
+                Login::LocalDir {
+                    path: f.blobs.clone(),
+                },
+            ),
+            Takeover::Refuse,
+        )
+        .unwrap();
+    drive
 }
 
 fn get(drive: &Drive, path: &str) -> Vec<u8> {
@@ -91,7 +102,7 @@ fn blob_files(f: &Fixture) -> Vec<PathBuf> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, out);
-            } else {
+            } else if path.file_name().unwrap() != "zenkumo-owner" {
                 out.push(path);
             }
         }
@@ -372,7 +383,6 @@ fn initialising_twice_in_the_same_home_is_refused() {
         &f.home,
         &InitOptions {
             passphrase: "x".into(),
-            local_dir: f.blobs.clone(),
             kdf: KdfCost::Testing,
         },
     )
@@ -437,12 +447,21 @@ fn a_failed_put_leaves_no_file_and_no_chunks_behind() {
 }
 
 #[test]
-fn opening_fails_if_the_local_directory_has_gone_missing() {
+fn a_missing_local_directory_makes_its_account_unavailable_without_recreating_it() {
     let f = fixture();
-    drop(init(&f));
+    let mut drive = init(&f);
+    drive.put("/a", &b"data"[..]).unwrap();
+    drop(drive);
     std::fs::remove_dir_all(&f.blobs).unwrap();
 
-    assert!(Drive::open(&f.home, "correct horse").is_err());
+    let mut drive = Drive::open(&f.home, "correct horse").unwrap();
+
+    let accounts = drive.storage_accounts().unwrap();
+    assert_eq!(accounts[0].state, AccountState::Unavailable);
+    let err = drive.get("/a", Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::ChunkUnavailable { .. }), "{err:?}");
+    let err = drive.put("/b", &b"data"[..]).unwrap_err();
+    assert!(matches!(err, Error::NoRoom), "{err:?}");
     assert!(!f.blobs.exists());
 }
 
@@ -453,7 +472,6 @@ fn an_empty_passphrase_is_refused() {
         &f.home,
         &InitOptions {
             passphrase: String::new(),
-            local_dir: f.blobs.clone(),
             kdf: KdfCost::Testing,
         },
     )
