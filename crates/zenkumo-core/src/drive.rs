@@ -44,7 +44,7 @@ pub struct Drive {
 
 impl Drive {
     /// Creates a new Virtual Drive whose Zenkumo Instance lives in `home`.
-    pub fn init(home: &Path, options: InitOptions) -> Result<Drive> {
+    pub fn init(home: &Path, options: &InitOptions) -> Result<Drive> {
         if options.passphrase.is_empty() {
             return Err(Error::EmptyPassphrase);
         }

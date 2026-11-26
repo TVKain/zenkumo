@@ -1,0 +1,38 @@
+# cargo-deny: supply-chain checks on every dependency.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# Fail on any RustSec advisory (vulnerable, unmaintained, unsound, yanked).
+yanked = "deny"
+
+[licenses]
+# Permissive licenses only. Add to this list deliberately.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+# MPL-2.0 is file-level copyleft: fine to depend on unmodified.
+exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]
+
+[licenses.private]
+# Our own unpublished crates have no license field.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies are not wildcards in any meaningful sense.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

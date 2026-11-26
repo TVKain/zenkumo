@@ -2,6 +2,10 @@
 name = "zenkumo-cli"
 edition.workspace = true
 version.workspace = true
+publish = false
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "zenkumo"
