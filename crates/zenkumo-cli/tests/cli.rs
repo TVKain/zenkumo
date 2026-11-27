@@ -332,3 +332,42 @@ fn passphrase_change_relocks_the_drive_and_its_snapshots() {
         .assert()
         .success();
 }
+
+#[test]
+fn a_discord_storage_account_stores_files_and_restores_the_drive() {
+    use zenkumo_core::testing::{CHANNEL, FakeDiscord, TOKEN};
+    let discord = FakeDiscord::start();
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw")
+            .env("ZENKUMO_DISCORD_TOKEN", TOKEN)
+            .env("ZENKUMO_DISCORD_API", discord.api())
+            .args(args)
+            .assert()
+            .success()
+    };
+
+    ok(&["init", "--replication-factor", "1"]);
+    ok(&["account", "add", "d", "discord", "--channel", CHANNEL]);
+    ok(&["put", "hello.txt", "/hello.txt"]);
+    ok(&["account", "ls"]).stdout(contains("discord").and(contains("unlimited")));
+    discord.expire_links();
+    ok(&["get", "/hello.txt", "-"]).stdout("hello");
+    std::fs::remove_dir_all(tmp.path().join("home")).unwrap();
+    ok(&["restore", "discord", "--channel", CHANNEL]);
+    ok(&["get", "/hello.txt", "-"]).stdout("hello");
+}
+
+#[test]
+fn a_discord_account_needs_a_channel() {
+    let tmp = TempDir::new().unwrap();
+    zenkumo(&tmp, "pw").args(["init"]).assert().success();
+
+    zenkumo(&tmp, "pw")
+        .env("ZENKUMO_DISCORD_TOKEN", "t")
+        .args(["account", "add", "d", "discord"])
+        .assert()
+        .failure()
+        .stderr(contains("discord needs --channel"));
+}

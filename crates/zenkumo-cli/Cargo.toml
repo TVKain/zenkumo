@@ -22,3 +22,4 @@ zenkumo-core = { path = "../zenkumo-core" }
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
 tempfile = "3.27.0"
+zenkumo-core = { path = "../zenkumo-core", features = ["test-providers"] }

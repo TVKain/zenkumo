@@ -97,7 +97,7 @@ impl Sealed {
             index += 1;
         }
         for stale in index..old_parts {
-            provider.delete_blob(&part_blob(slot, stale))?;
+            provider.delete_blob(&part_blob(slot, stale), None)?;
         }
         provider.put_blob(&header_blob(slot), &self.header.encode())?;
         relock_kept(provider, slot, &self.header.locked_master_key)
@@ -127,9 +127,9 @@ fn relock_kept(
 pub fn remove_all(provider: &dyn Provider) -> Result<(), ProviderError> {
     for slot in 0..KEPT {
         let parts = read_header(provider, slot)?.parts();
-        provider.delete_blob(&header_blob(slot))?;
+        provider.delete_blob(&header_blob(slot), None)?;
         for index in 0..parts {
-            provider.delete_blob(&part_blob(slot, index))?;
+            provider.delete_blob(&part_blob(slot, index), None)?;
         }
     }
     Ok(())
@@ -182,7 +182,7 @@ pub fn download(
     let slot = header.seq % KEPT;
     let mut catalog = Vec::new();
     for index in 0..header.parts {
-        let sealed = match provider.get_blob(&part_blob(slot, index)) {
+        let sealed = match provider.get_blob(&part_blob(slot, index), None) {
             Ok(sealed) => sealed,
             Err(ProviderError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -219,7 +219,7 @@ impl Slot {
 }
 
 fn read_header(provider: &dyn Provider, slot: u64) -> Result<Slot, ProviderError> {
-    let bytes = match provider.get_blob(&header_blob(slot)) {
+    let bytes = match provider.get_blob(&header_blob(slot), None) {
         Ok(bytes) => bytes,
         Err(ProviderError::NotFound(_)) => return Ok(Slot::Empty),
         Err(e) => return Err(e),

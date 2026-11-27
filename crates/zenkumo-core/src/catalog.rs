@@ -8,10 +8,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::crypto::{KdfParams, LockedMasterKey};
 use crate::drive::ReplicationFactor;
 use crate::path::{ancestors, folder_prefix};
+use crate::provider::Locator;
 use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -47,6 +48,9 @@ CREATE TABLE replicas (
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
     -- Bytes the Replica's blob occupies on the Storage Account.
     size       INTEGER NOT NULL,
+    -- Where the Provider put the blob, in its own terms (a Discord message
+    -- ID); NULL if it finds blobs by their ID alone.
+    locator    TEXT,
     PRIMARY KEY (chunk_id, account_id)
 );
 -- Blobs no Chunk refers to, waiting to be deleted from their Storage Account.
@@ -56,6 +60,8 @@ CREATE TABLE replicas (
 CREATE TABLE garbage (
     blob_id    TEXT NOT NULL,
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
+    -- As for replicas; NULL too until the upload says where it went.
+    locator    TEXT,
     PRIMARY KEY (blob_id, account_id)
 );
 -- Storage Accounts whose Owner Marker still names the Instance this one was
@@ -137,6 +143,7 @@ pub struct ReplicaRef<'a> {
 pub struct Garbage {
     pub blob_id: String,
     pub account_id: i64,
+    pub locator: Option<Locator>,
 }
 
 impl Catalog {
@@ -425,15 +432,12 @@ impl Catalog {
                 "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
                 params![chunk.id, file_id, idx],
             )?;
-            for account_id in &chunk.storage_account_ids {
-                tx.execute(
-                    "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
-                    params![chunk.id, account_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO replicas (chunk_id, account_id, size) VALUES (?1, ?2, ?3)",
-                    params![chunk.id, account_id, chunk.stored_size],
-                )?;
+            for &account_id in &chunk.storage_account_ids {
+                let replica = ReplicaRef {
+                    chunk_id: &chunk.id,
+                    account_id,
+                };
+                claim_blob(&tx, replica, chunk.stored_size)?;
             }
         }
         tx.commit()?;
@@ -541,19 +545,24 @@ impl Catalog {
     /// Records a new Replica of an existing Chunk, claiming its blob from
     /// garbage.
     pub fn add_replica(&self, replica: ReplicaRef<'_>, size: u64) -> Result<()> {
-        let ReplicaRef {
-            chunk_id,
-            account_id,
-        } = replica;
-        self.conn.execute(
-            "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
-            params![chunk_id, account_id],
-        )?;
-        self.conn.execute(
-            "INSERT INTO replicas (chunk_id, account_id, size) VALUES (?1, ?2, ?3)",
-            params![chunk_id, account_id, size],
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        claim_blob(&tx, replica, size)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Where the Replica's blob is, if its Provider said.
+    pub fn replica_locator(&self, replica: ReplicaRef<'_>) -> Result<Option<Locator>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT locator FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
+                params![replica.chunk_id, replica.account_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(Locator))
     }
 
     /// Forgets a Replica whose blob is gone from its Storage Account.
@@ -565,11 +574,13 @@ impl Catalog {
     /// the blob as garbage so it is deleted.
     pub fn discard_replica(&self, replica: ReplicaRef<'_>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        delete_replica(&tx, replica)?;
         tx.execute(
-            "INSERT OR IGNORE INTO garbage (blob_id, account_id) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
+             SELECT chunk_id, account_id, locator FROM replicas
+             WHERE chunk_id = ?1 AND account_id = ?2",
             params![replica.chunk_id, replica.account_id],
         )?;
+        delete_replica(&tx, replica)?;
         tx.commit()?;
         Ok(())
     }
@@ -590,8 +601,8 @@ impl Catalog {
     pub fn discard_replicas_on(&mut self, account_id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO garbage (blob_id, account_id)
-             SELECT chunk_id, account_id FROM replicas WHERE account_id = ?1",
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
+             SELECT chunk_id, account_id, locator FROM replicas WHERE account_id = ?1",
             [account_id],
         )?;
         tx.execute("DELETE FROM replicas WHERE account_id = ?1", [account_id])?;
@@ -619,6 +630,21 @@ impl Catalog {
         Ok(())
     }
 
+    /// Notes where an expected blob was uploaded to, so it can be deleted
+    /// even if nothing claims it.
+    pub fn blob_uploaded(
+        &self,
+        blob_id: &str,
+        account_id: i64,
+        locator: Option<&Locator>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE garbage SET locator = ?3 WHERE blob_id = ?1 AND account_id = ?2",
+            params![blob_id, account_id, locator.map(|l| &l.0)],
+        )?;
+        Ok(())
+    }
+
     /// How many blobs on the Storage Account are still waiting to be deleted.
     pub fn garbage_count(&self, account_id: i64) -> Result<u64> {
         Ok(self.conn.query_row(
@@ -631,11 +657,12 @@ impl Catalog {
     pub fn garbage(&self) -> Result<Vec<Garbage>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT blob_id, account_id FROM garbage")?;
+            .prepare("SELECT blob_id, account_id, locator FROM garbage")?;
         let rows = stmt.query_map([], |r| {
             Ok(Garbage {
                 blob_id: r.get(0)?,
                 account_id: r.get(1)?,
+                locator: r.get::<_, Option<String>>(2)?.map(Locator),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -722,6 +749,26 @@ fn chunks_with_holders(conn: &Connection, file_id: Option<i64>) -> Result<Vec<Ch
     Ok(chunks)
 }
 
+/// Records a Replica whose blob was expected, taking over where it was
+/// uploaded to.
+fn claim_blob(conn: &Connection, replica: ReplicaRef<'_>, size: u64) -> Result<()> {
+    let ReplicaRef {
+        chunk_id,
+        account_id,
+    } = replica;
+    conn.execute(
+        "INSERT INTO replicas (chunk_id, account_id, size, locator)
+         VALUES (?1, ?2, ?3,
+                 (SELECT locator FROM garbage WHERE blob_id = ?1 AND account_id = ?2))",
+        params![chunk_id, account_id, size],
+    )?;
+    conn.execute(
+        "DELETE FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
+        params![chunk_id, account_id],
+    )?;
+    Ok(())
+}
+
 fn delete_replica(conn: &Connection, replica: ReplicaRef<'_>) -> Result<()> {
     conn.execute(
         "DELETE FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
@@ -741,8 +788,8 @@ fn remove_file_in(tx: &Transaction, path: &str) -> Result<bool> {
         return Ok(false);
     };
     tx.execute(
-        "INSERT OR IGNORE INTO garbage (blob_id, account_id)
-         SELECT r.chunk_id, r.account_id FROM chunks c JOIN replicas r ON r.chunk_id = c.id
+        "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
+         SELECT r.chunk_id, r.account_id, r.locator FROM chunks c JOIN replicas r ON r.chunk_id = c.id
          WHERE c.file_id = ?1",
         [file_id],
     )?;

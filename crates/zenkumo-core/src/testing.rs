@@ -1,0 +1,528 @@
+//! A fake Discord API, served in-process for tests: one channel, messages
+//! with one attachment each, pins, download links that expire on demand,
+//! and rate limits on demand.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::provider::{BotToken, Login};
+
+pub const TOKEN: &str = "fake-bot-token";
+pub const CHANNEL: &str = "4242";
+
+/// Discord's attachment limit without Nitro.
+const UPLOAD_LIMIT: usize = 10 * 1024 * 1024;
+
+/// How long a rate-limited request is told to wait.
+const RETRY_AFTER: Duration = Duration::from_millis(30);
+
+pub struct FakeDiscord {
+    server: Arc<Server>,
+    state: Arc<Mutex<State>>,
+    thread: Option<JoinHandle<()>>,
+    base: String,
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    messages: BTreeMap<u64, Stored>,
+    /// Bumped to expire every download link handed out so far.
+    links_issued: u64,
+    /// The next this many API requests are rate limited.
+    rate_limit_next: u32,
+    rate_limited: u32,
+    /// Requests left in the current bucket, if buckets are on.
+    bucket: Option<Bucket>,
+    /// Requests made while the bucket was empty.
+    ignored_limits: u32,
+    pins_page: Option<usize>,
+    next_pin: u64,
+    /// Store the next upload, then answer it with a server error.
+    lose_next_upload_reply: bool,
+    /// Until when the last 429 asked for no requests.
+    retry_after: Option<Instant>,
+    deny_pins: bool,
+    undeletable: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    size: u32,
+    left: u32,
+    refills: Instant,
+}
+
+struct Stored {
+    filename: String,
+    data: Vec<u8>,
+    /// Order it was pinned in, if pinned.
+    pinned: Option<u64>,
+}
+
+/// A stored message as a test sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeMessage {
+    pub id: String,
+    pub filename: String,
+    pub pinned: bool,
+}
+
+impl FakeDiscord {
+    /// Starts serving on a free local port, until dropped.
+    ///
+    /// # Panics
+    /// If no local port is free.
+    #[must_use]
+    pub fn start() -> FakeDiscord {
+        let server = Arc::new(Server::http("127.0.0.1:0").expect("a free local port"));
+        let base = format!("http://{}", server.server_addr());
+        let state = Arc::new(Mutex::new(State {
+            next_id: 1_000_000_000_000_000_000,
+            ..State::default()
+        }));
+        let thread = {
+            let (server, state, base) = (server.clone(), state.clone(), base.clone());
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    handle(&state, &base, request);
+                }
+            })
+        };
+        FakeDiscord {
+            server,
+            state,
+            thread: Some(thread),
+            base,
+        }
+    }
+
+    /// A login for the fake's channel.
+    #[must_use]
+    pub fn login(&self) -> Login {
+        self.login_to(CHANNEL, TOKEN)
+    }
+
+    #[must_use]
+    pub fn login_to(&self, channel: &str, token: &str) -> Login {
+        Login::Discord {
+            token: BotToken(token.to_owned()),
+            channel: channel.to_owned(),
+            api: Some(self.api()),
+        }
+    }
+
+    /// The fake's API base URL.
+    #[must_use]
+    pub fn api(&self) -> String {
+        format!("{}/api", self.base)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// Expires every download link handed out so far, as a day passing
+    /// does on Discord.
+    pub fn expire_links(&self) {
+        self.state().links_issued += 1;
+    }
+
+    /// Rate limits the next `n` API requests.
+    pub fn rate_limit_next(&self, n: u32) {
+        self.state().rate_limit_next = n;
+    }
+
+    /// How many requests were answered 429.
+    #[must_use]
+    pub fn rate_limited(&self) -> u32 {
+        self.state().rate_limited
+    }
+
+    /// Lets `size` requests through per bucket, announcing when one is
+    /// spent.
+    ///
+    /// Requests made before a spent bucket refills, or before a 429's
+    /// `retry_after` passes, are counted by [`FakeDiscord::ignored_limits`].
+    pub fn use_buckets(&self, size: u32) {
+        self.state().bucket = Some(Bucket {
+            size,
+            left: size,
+            refills: Instant::now(),
+        });
+    }
+
+    #[must_use]
+    pub fn ignored_limits(&self) -> u32 {
+        self.state().ignored_limits
+    }
+
+    /// Stores the next upload but answers it with a server error, as when
+    /// a reply is lost on the way back.
+    pub fn lose_next_upload_reply(&self) {
+        self.state().lose_next_upload_reply = true;
+    }
+
+    /// Answers requests to pin with 403, as for a bot without the
+    /// permission.
+    pub fn deny_pins(&self) {
+        self.state().deny_pins = true;
+    }
+
+    /// Answers requests to delete message `id` with a server error,
+    /// deleting nothing.
+    pub fn refuse_to_delete(&self, id: &str) {
+        self.state().undeletable = Some(id.parse().expect("a message ID"));
+    }
+
+    /// Posts `n` messages from someone else into the channel.
+    pub fn chat(&self, n: usize) {
+        let mut state = self.state();
+        for _ in 0..n {
+            state.next_id += 1;
+            let id = state.next_id;
+            state.messages.insert(
+                id,
+                Stored {
+                    filename: "cat.png".into(),
+                    data: b"meow".to_vec(),
+                    pinned: None,
+                },
+            );
+        }
+    }
+
+    /// Lists pins `n` to a page instead of 50.
+    pub fn set_pins_page(&self, n: usize) {
+        self.state().pins_page = Some(n);
+    }
+
+    /// Every message in the channel, oldest first.
+    #[must_use]
+    pub fn messages(&self) -> Vec<FakeMessage> {
+        self.state()
+            .messages
+            .iter()
+            .map(|(id, m)| FakeMessage {
+                id: id.to_string(),
+                filename: m.filename.clone(),
+                pinned: m.pinned.is_some(),
+            })
+            .collect()
+    }
+
+    /// Deletes a message behind Zenkumo's back.
+    pub fn delete(&self, id: &str) {
+        let id: u64 = id.parse().expect("a message ID");
+        self.state().messages.remove(&id);
+    }
+}
+
+impl Drop for FakeDiscord {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Reply = Response<Cursor<Vec<u8>>>;
+
+fn handle(state: &Mutex<State>, base: &str, mut request: Request) {
+    let reply = answer(&mut lock(state), base, &mut request);
+    let _ = request.respond(reply);
+}
+
+fn json(status: u16, value: &serde_json::Value) -> Reply {
+    Response::from_data(value.to_string())
+        .with_status_code(status)
+        .with_header(header("Content-Type", "application/json"))
+}
+
+fn error(status: u16, code: u32) -> Reply {
+    json(
+        status,
+        &serde_json::json!({ "message": format!("{status}"), "code": code }),
+    )
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("a valid header")
+}
+
+fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str())
+}
+
+fn answer(state: &mut State, base: &str, request: &mut Request) -> Reply {
+    let url = request.url().to_owned();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    if let Some(link) = path.strip_prefix("/cdn/") {
+        return download(state, link);
+    }
+    if request_header(request, "Authorization") != Some(&format!("Bot {TOKEN}")) {
+        return error(401, 0);
+    }
+    let now = Instant::now();
+    if state.retry_after.is_some_and(|until| now < until) {
+        state.ignored_limits += 1;
+    }
+    if state.rate_limit_next > 0 {
+        state.rate_limit_next -= 1;
+        state.rate_limited += 1;
+        state.retry_after = Some(now + RETRY_AFTER);
+        return json(
+            429,
+            &serde_json::json!({
+                "message": "You are being rate limited.",
+                "retry_after": RETRY_AFTER.as_secs_f64(),
+                "global": false,
+            }),
+        );
+    }
+    let bucket = spend_bucket(state);
+    let Some(route) = path.strip_prefix(&format!("/api/channels/{CHANNEL}/")) else {
+        return error(404, 10003);
+    };
+    let route: Vec<&str> = route.split('/').collect();
+    let method = request.method().clone();
+    let reply = match (method, route.as_slice()) {
+        (Method::Post, ["messages"]) => post(state, base, request),
+        (Method::Get, ["messages"]) => {
+            let newest: Vec<_> = state
+                .messages
+                .iter()
+                .rev()
+                .take(100)
+                .map(|(id, m)| message_json(state, base, *id, m))
+                .collect();
+            json(200, &serde_json::Value::Array(newest))
+        }
+        (Method::Get, ["messages", "pins"]) => pins(state, base, query),
+        (Method::Put, ["messages", "pins", _]) if state.deny_pins => error(403, 50013),
+        (Method::Delete, ["messages", id]) if state.undeletable == id.parse().ok() => error(500, 0),
+        (Method::Put, ["messages", "pins", id]) => match find(state, id) {
+            Some(id) => {
+                state.next_pin += 1;
+                let order = state.next_pin;
+                if let Some(m) = state.messages.get_mut(&id) {
+                    m.pinned.get_or_insert(order);
+                }
+                Response::from_data(Vec::new()).with_status_code(204)
+            }
+            None => error(404, 10008),
+        },
+        (Method::Get, ["messages", id]) => match find(state, id) {
+            Some(id) => json(200, &message_json(state, base, id, &state.messages[&id])),
+            None => error(404, 10008),
+        },
+        (Method::Delete, ["messages", id]) => match find(state, id) {
+            Some(id) => {
+                state.messages.remove(&id);
+                Response::from_data(Vec::new()).with_status_code(204)
+            }
+            None => error(404, 10008),
+        },
+        _ => error(404, 0),
+    };
+    match bucket {
+        Some(b) => reply
+            .with_header(header("X-RateLimit-Remaining", &b.left.to_string()))
+            .with_header(header("X-RateLimit-Reset-After", "0.05")),
+        None => reply,
+    }
+}
+
+/// Spends one request from the bucket, if buckets are on.
+fn spend_bucket(state: &mut State) -> Option<Bucket> {
+    let mut bucket = state.bucket?;
+    let now = Instant::now();
+    if bucket.left == 0 && now >= bucket.refills {
+        bucket.left = bucket.size;
+    }
+    if bucket.left == 0 {
+        state.ignored_limits += 1;
+    } else {
+        bucket.left -= 1;
+        if bucket.left == 0 {
+            bucket.refills = now + Duration::from_millis(50);
+        }
+    }
+    state.bucket = Some(bucket);
+    Some(bucket)
+}
+
+fn find(state: &State, id: &str) -> Option<u64> {
+    id.parse().ok().filter(|id| state.messages.contains_key(id))
+}
+
+fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::Value {
+    let links = state.links_issued;
+    serde_json::json!({
+        "id": id.to_string(),
+        "channel_id": CHANNEL,
+        "pinned": m.pinned.is_some(),
+        "attachments": [{
+            "id": id.to_string(),
+            "filename": m.filename,
+            "size": m.data.len(),
+            "url": format!("{base}/cdn/{links}/{id}/{}?ex=signed", m.filename),
+        }],
+    })
+}
+
+fn download(state: &State, link: &str) -> Reply {
+    let mut parts = link.split('/');
+    let (Some(issued), Some(id)) = (parts.next(), parts.next()) else {
+        return error(404, 0);
+    };
+    if issued != state.links_issued.to_string() {
+        return Response::from_data(&b"This content is no longer available."[..])
+            .with_status_code(404);
+    }
+    match id.parse().ok().and_then(|id: u64| state.messages.get(&id)) {
+        Some(m) => Response::from_data(m.data.clone()),
+        None => error(404, 0),
+    }
+}
+
+fn post(state: &mut State, base: &str, request: &mut Request) -> Reply {
+    let Some(boundary) = request_header(request, "Content-Type")
+        .and_then(|t| t.split_once("boundary="))
+        .map(|(_, b)| b.to_owned())
+    else {
+        return error(400, 50035);
+    };
+    let mut body = Vec::new();
+    if request.as_reader().read_to_end(&mut body).is_err() {
+        return error(400, 50035);
+    }
+    let Some((filename, data)) = attachment(&body, &boundary) else {
+        return error(400, 50035);
+    };
+    if data.len() > UPLOAD_LIMIT {
+        return error(413, 40005);
+    }
+    state.next_id += 1;
+    let id = state.next_id;
+    let stored = Stored {
+        filename,
+        data,
+        pinned: None,
+    };
+    let reply = if std::mem::take(&mut state.lose_next_upload_reply) {
+        error(500, 0)
+    } else {
+        json(200, &message_json(state, base, id, &stored))
+    };
+    state.messages.insert(id, stored);
+    reply
+}
+
+/// The file in a `multipart/form-data` body.
+fn attachment(body: &[u8], boundary: &str) -> Option<(String, Vec<u8>)> {
+    let delimiter = format!("\r\n--{boundary}");
+    let mut body = body.to_vec();
+    body.splice(0..0, *b"\r\n");
+    let mut rest = &body[..];
+    loop {
+        let start = position(rest, delimiter.as_bytes())? + delimiter.len();
+        rest = &rest[start..];
+        if rest.starts_with(b"--") {
+            return None;
+        }
+        let headers_end = position(rest, b"\r\n\r\n")?;
+        let headers = String::from_utf8_lossy(&rest[..headers_end]).into_owned();
+        let content = &rest[headers_end + 4..];
+        let end = position(content, delimiter.as_bytes())?;
+        if headers.contains("name=\"files[0]\"") {
+            let filename = headers.split("filename=\"").nth(1)?.split('"').next()?;
+            return Some((filename.to_owned(), content[..end].to_vec()));
+        }
+        rest = &content[end..];
+    }
+}
+
+fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+const PIN_STAMP: &str = "2026-01-01T00:00:00.";
+
+/// Decodes a query value: `%XX` escapes, and `+` for a space.
+fn decode(value: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex: String = bytes.by_ref().take(2).map(char::from).collect();
+                out.push(u8::from_str_radix(&hex, 16).unwrap_or(b'?'));
+            }
+            b => out.push(b),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn pins(state: &State, base: &str, query: &str) -> Reply {
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+    };
+    let limit = param("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(50)
+        .min(state.pins_page.unwrap_or(50));
+    // Discord stamps pins with a timestamp such as
+    // `2026-01-01T00:00:00.000007+00:00`; the order is the fraction.
+    let before = match param("before").map(decode) {
+        None => None,
+        Some(stamp) => match stamp
+            .strip_prefix(PIN_STAMP)
+            .and_then(|s| s.strip_suffix("+00:00"))
+            .and_then(|order| order.parse::<u64>().ok())
+        {
+            Some(order) => Some(order),
+            None => return json(400, &serde_json::json!({ "message": "bad before" })),
+        },
+    };
+    let mut pinned: Vec<_> = state
+        .messages
+        .iter()
+        .filter_map(|(id, m)| m.pinned.map(|order| (order, *id, m)))
+        .filter(|(order, ..)| before.is_none_or(|b| *order < b))
+        .collect();
+    pinned.sort_by_key(|(order, ..)| std::cmp::Reverse(*order));
+    let has_more = pinned.len() > limit;
+    let items: Vec<_> = pinned
+        .into_iter()
+        .take(limit)
+        .map(|(order, id, m)| {
+            serde_json::json!({
+                "pinned_at": format!("{PIN_STAMP}{order:06}+00:00"),
+                "message": message_json(state, base, id, m),
+            })
+        })
+        .collect();
+    json(
+        200,
+        &serde_json::json!({ "items": items, "has_more": has_more }),
+    )
+}

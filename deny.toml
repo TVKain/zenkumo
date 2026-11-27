@@ -20,8 +20,12 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.9
-# MPL-2.0 is file-level copyleft: fine to depend on unmodified.
-exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]
+exceptions = [
+  # MPL-2.0 is file-level copyleft: fine to depend on unmodified.
+  { crate = "option-ext", allow = ["MPL-2.0"] },
+  # Mozilla's CA root list, as data; a permissive licence.
+  { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [licenses.private]
 # Our own unpublished crates have no license field.
