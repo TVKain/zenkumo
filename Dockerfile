@@ -10,10 +10,21 @@
 # Instance serves plain HTTP: publish the port only to this machine or a
 # private network, or put a TLS reverse proxy in front of it.
 
+# Where the binary comes from: `build`, from source, or `prebuilt`, the
+# release binaries in dist/<arch>/zenkumo (see .github/workflows/release.yml).
+ARG BINARY=build
+
 FROM rust:1.99-slim-trixie AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked --bin zenkumo
+RUN cargo build --release --locked --bin zenkumo \
+    && cp target/release/zenkumo /zenkumo
+
+FROM scratch AS prebuilt
+ARG TARGETARCH
+COPY --chmod=755 dist/${TARGETARCH}/zenkumo /zenkumo
+
+FROM ${BINARY} AS binary
 
 FROM debian:trixie-slim
 # Root certificates, to reach Providers such as Discord over HTTPS.
@@ -23,7 +34,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --home-dir /data --no-create-home zenkumo \
     && mkdir /data \
     && chown zenkumo:zenkumo /data
-COPY --from=build /src/target/release/zenkumo /usr/local/bin/zenkumo
+COPY --from=binary /zenkumo /usr/local/bin/zenkumo
 USER zenkumo
 ENV ZENKUMO_HOME=/data
 VOLUME /data

@@ -1,0 +1,174 @@
+name: Release
+
+# Pushing a v* tag publishes that version (#45): binaries for each target on
+# a GitHub Release, and the container image on GHCR. Nothing is published
+# unless the version matches Cargo.toml and the whole CI gate and the live
+# Discord round trip pass.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: version matches the tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "zenkumo-cli") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Cargo.toml says $version, but the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: gate
+    uses: ./.github/workflows/ci.yml
+
+  discord:
+    name: gate
+    uses: ./.github/workflows/discord-live.yml
+    secrets: inherit
+
+  binaries:
+    name: binary (${{ matrix.target }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # Static, so they run on any Linux. Zig cross-compiles ring's C.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true, runs: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true, runs: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, zig: false, runs: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, zig: false, runs: true }
+    env:
+      NAME: zenkumo-${{ needs.version.outputs.version }}-${{ matrix.target }}${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+      EXE: target/${{ matrix.target }}/release/zenkumo${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.zig
+        uses: mlugg/setup-zig@v2
+      - if: matrix.zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build
+        run: cargo ${{ matrix.zig && 'zigbuild' || 'build' }} --release --locked --bin zenkumo --target ${{ matrix.target }}
+      - name: It runs and is this version
+        if: matrix.runs
+        run: test "$("$EXE" --version)" = "zenkumo ${{ needs.version.outputs.version }}"
+      - run: mkdir dist && cp "$EXE" "dist/$NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ env.NAME }}
+          if-no-files-found: error
+
+  image:
+    name: container image
+    needs: [version, ci, discord, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      # The image uses the static release binaries rather than building again.
+      - run: |
+          mkdir -p dist/amd64 dist/arm64
+          cp artifacts/x86_64-unknown-linux-musl/* dist/amd64/zenkumo
+          cp artifacts/aarch64-unknown-linux-musl/* dist/arm64/zenkumo
+          owner=${{ github.repository_owner }}
+          echo "IMAGE=ghcr.io/${owner,,}/zenkumo" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build for this machine
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: BINARY=prebuilt
+          platforms: linux/amd64
+          load: true
+          tags: zenkumo:release
+      - name: It starts a locked Instance
+        run: |
+          test "$(docker run --rm zenkumo:release --version)" = "zenkumo ${{ needs.version.outputs.version }}"
+          docker run --rm -e ZENKUMO_PASSPHRASE=pw -v zk:/data zenkumo:release init
+          docker run -d --name zk -p 127.0.0.1:7878:7878 -v zk:/data zenkumo:release
+          sleep 2
+          docker logs zk | grep -q "Listening on"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7878/api/status)" = 401
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: BINARY=prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+            ${{ env.IMAGE }}:latest
+
+  release:
+    name: GitHub Release
+    needs: [version, ci, discord, binaries, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum zenkumo-* > SHA256SUMS
+      - name: Notes, from the commits since the previous tag
+        run: |
+          if previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null); then
+            range="$previous..$GITHUB_REF_NAME"
+            echo "Changes since $previous:" > notes.md
+          else
+            range="$GITHUB_REF_NAME"
+            echo "Changes:" > notes.md
+          fi
+          echo >> notes.md
+          git log --no-merges --format='- %s' "$range" >> notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Zenkumo $GITHUB_REF_NAME" --notes-file notes.md dist/*

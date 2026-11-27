@@ -4,6 +4,8 @@ name: Discord live
 # CI so a Discord outage never turns it red.
 
 on:
+  # The release workflow runs the round trip as part of its gate.
+  workflow_call:
   push:
     branches: [main]
     paths:
