@@ -493,3 +493,77 @@ fn an_empty_passphrase_is_refused() {
 
     assert!(matches!(err, Error::EmptyPassphrase), "{err:?}");
 }
+
+#[test]
+fn an_empty_folder_stays_until_it_is_removed() {
+    let f = fixture();
+    let mut drive = init(&f);
+
+    drive.mkdir("/empty").unwrap();
+    drive.mkdir("/empty/inner").unwrap();
+
+    assert_eq!(drive.list("/").unwrap(), vec![folder("empty")]);
+    assert_eq!(drive.list("/empty").unwrap(), vec![folder("inner")]);
+    assert_eq!(drive.list("/empty/inner").unwrap(), vec![]);
+
+    drive.mv("/empty", "/moved").unwrap();
+    assert_eq!(drive.list("/moved").unwrap(), vec![folder("inner")]);
+
+    drive.rm("/moved").unwrap();
+    assert_eq!(drive.list("/").unwrap(), vec![]);
+}
+
+#[test]
+fn removing_the_last_file_in_a_folder_keeps_the_folder() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a/only", &b"1"[..]).unwrap();
+
+    drive.rm("/a/only").unwrap();
+
+    assert_eq!(drive.list("/").unwrap(), vec![folder("a")]);
+    assert_eq!(drive.list("/a").unwrap(), vec![]);
+}
+
+#[test]
+fn a_folder_is_made_only_inside_an_existing_folder_and_where_nothing_is() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a/file", &b"x"[..]).unwrap();
+
+    assert!(matches!(drive.mkdir("/a"), Err(Error::AlreadyExists(_))));
+    assert!(matches!(
+        drive.mkdir("/a/file"),
+        Err(Error::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        drive.mkdir("/a/file/sub"),
+        Err(Error::NotAFolder(_))
+    ));
+    assert!(matches!(
+        drive.mkdir("/missing/sub"),
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(drive.mkdir("/"), Err(Error::AlreadyExists(_))));
+}
+
+#[test]
+fn stat_tells_a_file_from_a_folder_and_when_it_last_changed() {
+    use std::time::{Duration, SystemTime};
+    use zenkumo_core::Stat;
+
+    let f = fixture();
+    let mut drive = init(&f);
+    let before = SystemTime::now() - Duration::from_secs(1);
+    drive.put("/docs/note", &b"hello"[..]).unwrap();
+    let after = SystemTime::now() + Duration::from_secs(1);
+
+    let Stat::File { size, modified } = drive.stat("/docs/note").unwrap() else {
+        panic!("not a file");
+    };
+    assert_eq!(size, 5);
+    assert!(before <= modified && modified <= after, "{modified:?}");
+    assert!(matches!(drive.stat("/docs").unwrap(), Stat::Folder { .. }));
+    assert!(matches!(drive.stat("/").unwrap(), Stat::Folder { .. }));
+    assert!(matches!(drive.stat("/nope"), Err(Error::NotFound(_))));
+}

@@ -2,6 +2,7 @@
 //! Replica lives, and the Storage Accounts.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -12,7 +13,7 @@ use crate::provider::Locator;
 use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -33,9 +34,18 @@ CREATE TABLE storage_accounts (
     lost         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE files (
-    id   INTEGER PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
-    size INTEGER NOT NULL
+    id       INTEGER PRIMARY KEY,
+    path     TEXT NOT NULL UNIQUE,
+    size     INTEGER NOT NULL,
+    -- When the file was last Put, in milliseconds since the Unix epoch.
+    modified INTEGER NOT NULL
+);
+-- Every folder but the root, empty or not: each ancestor of a file or
+-- folder has a row.
+CREATE TABLE folders (
+    path     TEXT PRIMARY KEY,
+    -- When the folder was made, in milliseconds since the Unix epoch.
+    modified INTEGER NOT NULL
 );
 CREATE TABLE chunks (
     id      TEXT PRIMARY KEY,
@@ -446,15 +456,69 @@ impl Catalog {
         is_folder_in(&self.conn, path)
     }
 
+    /// A file's size and when it was last Put.
+    pub fn file_stat(&self, path: &str) -> Result<Option<(u64, SystemTime)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT size, modified FROM files WHERE path = ?1",
+                [path],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(size, ms)| (size, from_millis(ms))))
+    }
+
+    /// When a folder was made; the root is as old as time.
+    pub fn folder_stat(&self, path: &str) -> Result<Option<SystemTime>> {
+        if path == "/" {
+            return Ok(Some(UNIX_EPOCH));
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT modified FROM folders WHERE path = ?1",
+                [path],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(from_millis))
+    }
+
+    /// Makes an empty folder inside an existing one.
+    pub fn make_folder(&mut self, path: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if path == "/" || file_exists(&tx, path)? || is_folder_in(&tx, path)? {
+            return Err(Error::AlreadyExists(path.to_owned()));
+        }
+        for a in ancestors(path) {
+            if file_exists(&tx, a)? {
+                return Err(Error::NotAFolder(a.to_owned()));
+            }
+        }
+        if let Some(parent) = ancestors(path).last()
+            && !is_folder_in(&tx, parent)?
+        {
+            return Err(Error::NotFound(parent.to_owned()));
+        }
+        tx.execute(
+            "INSERT INTO folders (path, modified) VALUES (?1, ?2)",
+            params![path, now_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Records `path` as consisting of `chunks`, replacing any existing file
     /// there; the replaced file's blobs become garbage.
     pub fn put_file(&mut self, path: &str, size: u64, chunks: &[NewChunk]) -> Result<()> {
         let tx = self.conn.transaction()?;
         check_can_hold_file(&tx, path)?;
         remove_file_in(&tx, path)?;
+        make_ancestors(&tx, path)?;
         tx.execute(
-            "INSERT INTO files (path, size) VALUES (?1, ?2)",
-            params![path, size],
+            "INSERT INTO files (path, size, modified) VALUES (?1, ?2, ?3)",
+            params![path, size, now_millis()],
         )?;
         let file_id = tx.last_insert_rowid();
         for (idx, chunk) in chunks.iter().enumerate() {
@@ -483,6 +547,9 @@ impl Catalog {
     pub fn remove(&mut self, path: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         if !remove_file_in(&tx, path)? {
+            if !is_folder_in(&tx, path)? {
+                return Err(Error::NotFound(path.to_owned()));
+            }
             let prefix = folder_prefix(path);
             let ids: Vec<String> = {
                 let mut stmt =
@@ -490,12 +557,13 @@ impl Catalog {
                 stmt.query_map([&prefix], |r| r.get(0))?
                     .collect::<Result<_, _>>()?
             };
-            if ids.is_empty() {
-                return Err(Error::NotFound(path.to_owned()));
-            }
             for p in ids {
                 remove_file_in(&tx, &p)?;
             }
+            tx.execute(
+                "DELETE FROM folders WHERE path = ?1 OR substr(path, 1, length(?2)) = ?2",
+                params![path, prefix],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -520,6 +588,7 @@ impl Catalog {
                 "UPDATE files SET path = ?2 WHERE path = ?1",
                 params![from, to],
             )?;
+            make_ancestors(&tx, to)?;
         } else if is_folder_in(&tx, from)? {
             if to.starts_with(&folder_prefix(from)) {
                 return Err(Error::MoveIntoSelf {
@@ -527,11 +596,20 @@ impl Catalog {
                     to: to.to_owned(),
                 });
             }
+            for table in ["files", "folders"] {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET path = ?2 || substr(path, length(?1) + 1)
+                         WHERE substr(path, 1, length(?1)) = ?1"
+                    ),
+                    params![folder_prefix(from), folder_prefix(to)],
+                )?;
+            }
             tx.execute(
-                "UPDATE files SET path = ?2 || substr(path, length(?1) + 1)
-                 WHERE substr(path, 1, length(?1)) = ?1",
-                params![folder_prefix(from), folder_prefix(to)],
+                "UPDATE folders SET path = ?2 WHERE path = ?1",
+                params![from, to],
             )?;
+            make_ancestors(&tx, to)?;
         } else {
             return Err(Error::NotFound(from.to_owned()));
         }
@@ -545,6 +623,15 @@ impl Catalog {
             "SELECT path, size FROM files WHERE substr(path, 1, length(?1)) = ?1 ORDER BY path",
         )?;
         let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get::<_, u64>(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every folder whose path starts with `prefix`.
+    pub fn folders_under(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM folders WHERE substr(path, 1, length(?1)) = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([prefix], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -719,13 +806,31 @@ fn is_folder_in(conn: &Connection, path: &str) -> Result<bool> {
         return Ok(true);
     }
     Ok(conn
-        .query_row(
-            "SELECT 1 FROM files WHERE substr(path, 1, length(?1)) = ?1 LIMIT 1",
-            [folder_prefix(path)],
-            |_| Ok(()),
-        )
+        .query_row("SELECT 1 FROM folders WHERE path = ?1", [path], |_| Ok(()))
         .optional()?
         .is_some())
+}
+
+/// Makes every missing ancestor folder of `path`.
+fn make_ancestors(tx: &Transaction, path: &str) -> Result<()> {
+    let now = now_millis();
+    for a in ancestors(path) {
+        tx.execute(
+            "INSERT OR IGNORE INTO folders (path, modified) VALUES (?1, ?2)",
+            params![a, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn from_millis(ms: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
 fn check_can_hold_file(conn: &Connection, path: &str) -> Result<()> {

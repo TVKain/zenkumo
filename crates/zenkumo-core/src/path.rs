@@ -1,5 +1,5 @@
-//! Virtual Drive paths. Folders are only path prefixes, so a path is just a
-//! normalised string like `/photos/2024/cat.jpg`; `/` is the root folder.
+//! Virtual Drive paths: a path is a normalised string like
+//! `/photos/2024/cat.jpg`; `/` is the root folder.
 
 use crate::{Error, Result};
 

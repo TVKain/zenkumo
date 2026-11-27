@@ -1,0 +1,415 @@
+//! The Virtual Drive as a WebDAV filesystem, so a Device's file manager can
+//! reach it (ADR 0007).
+//!
+//! A Put is written to an unnamed temporary file as it arrives, and stored
+//! in the Virtual Drive only when the upload ends: it completes once every
+//! Chunk is fully replicated, or fails and leaves no file. A Get is read
+//! out to a temporary file the same way before it is sent.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use bytes::{Buf, Bytes};
+use dav_server::davpath::DavPath;
+use dav_server::fs::{
+    DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream,
+    OpenOptions, ReadDirMeta,
+};
+use futures_util::{FutureExt, stream};
+use zenkumo_core::{Drive, Error, Stat};
+
+use crate::server::{Instance, Phase};
+
+/// The Instance's Virtual Drive, seen as a filesystem.
+#[derive(Clone)]
+pub(crate) struct DriveFs {
+    instance: Arc<Instance>,
+}
+
+impl DriveFs {
+    pub(crate) fn new(instance: Arc<Instance>) -> DriveFs {
+        DriveFs { instance }
+    }
+
+    /// Runs `work` on the unlocked Drive, on a blocking thread.
+    fn with_drive<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Drive) -> zenkumo_core::Result<T> + Send + 'static,
+    ) -> FsFuture<'static, T> {
+        let instance = Arc::clone(&self.instance);
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut phase = instance.phase();
+                let Phase::Unlocked(drive) = &mut *phase else {
+                    return Err(FsError::Forbidden);
+                };
+                work(drive).map_err(fs_error)
+            })
+            .await
+            .unwrap_or(Err(FsError::GeneralFailure))
+        }
+        .boxed()
+    }
+}
+
+/// The Virtual Drive path a WebDAV path names.
+fn drive_path(path: &DavPath) -> FsResult<String> {
+    let path = std::str::from_utf8(path.as_bytes()).map_err(|_| FsError::Forbidden)?;
+    Ok(if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    })
+}
+
+fn parent_of(path: &str) -> &str {
+    match path.trim_end_matches('/').rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((parent, _)) => parent,
+    }
+}
+
+fn fs_error(e: Error) -> FsError {
+    match e {
+        Error::NotFound(_) | Error::NotAFolder(_) => FsError::NotFound,
+        Error::AlreadyExists(_) => FsError::Exists,
+        Error::IsAFolder(_) | Error::InvalidPath(_) | Error::MoveIntoSelf { .. } => {
+            FsError::Forbidden
+        }
+        Error::NoRoom { .. } => FsError::InsufficientStorage,
+        e => {
+            eprintln!("zenkumo: {e}");
+            FsError::GeneralFailure
+        }
+    }
+}
+
+fn io_error(e: &io::Error) -> FsError {
+    eprintln!("zenkumo: temporary file: {e}");
+    FsError::GeneralFailure
+}
+
+impl DavFileSystem for DriveFs {
+    fn open<'a>(
+        &'a self,
+        path: &'a DavPath,
+        options: OpenOptions,
+    ) -> FsFuture<'a, Box<dyn DavFile>> {
+        async move {
+            let path = drive_path(path)?;
+            if options.write {
+                self.open_for_put(path, &options).await
+            } else {
+                self.open_for_get(path).await
+            }
+        }
+        .boxed()
+    }
+
+    fn read_dir<'a>(
+        &'a self,
+        path: &'a DavPath,
+        _meta: ReadDirMeta,
+    ) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
+        async move {
+            let folder = drive_path(path)?;
+            let entries = self
+                .with_drive(move |drive| {
+                    let prefix = format!("{}/", folder.trim_end_matches('/'));
+                    drive
+                        .list(&folder)?
+                        .into_iter()
+                        .map(|entry| {
+                            let name = match entry {
+                                zenkumo_core::Entry::File { name, .. }
+                                | zenkumo_core::Entry::Folder { name } => name,
+                            };
+                            let stat = drive.stat(&format!("{prefix}{name}"))?;
+                            Ok(Child {
+                                name,
+                                meta: Meta(stat),
+                            })
+                        })
+                        .collect::<zenkumo_core::Result<Vec<_>>>()
+                })
+                .await?;
+            let entries = entries
+                .into_iter()
+                .map(|child| Ok(Box::new(child) as Box<dyn DavDirEntry>));
+            Ok(Box::pin(stream::iter(entries)) as FsStream<_>)
+        }
+        .boxed()
+    }
+
+    fn metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        async move {
+            let path = drive_path(path)?;
+            let stat = self.with_drive(move |drive| drive.stat(&path)).await?;
+            Ok(Box::new(Meta(stat)) as Box<dyn DavMetaData>)
+        }
+        .boxed()
+    }
+
+    fn symlink_metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        self.metadata(path)
+    }
+
+    fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        async move {
+            let path = drive_path(path)?;
+            self.with_drive(move |drive| drive.mkdir(&path)).await
+        }
+        .boxed()
+    }
+
+    fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        self.remove(path)
+    }
+
+    fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        self.remove(path)
+    }
+
+    fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        async move {
+            let (from, to) = (drive_path(from)?, drive_path(to)?);
+            self.with_drive(move |drive| drive.mv(&from, &to)).await
+        }
+        .boxed()
+    }
+}
+
+impl DriveFs {
+    fn remove<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        async move {
+            let path = drive_path(path)?;
+            self.with_drive(move |drive| drive.rm(&path)).await
+        }
+        .boxed()
+    }
+
+    async fn open_for_put(
+        &self,
+        path: String,
+        options: &OpenOptions,
+    ) -> FsResult<Box<dyn DavFile>> {
+        // A Put replaces the whole file; writing part of one is not offered.
+        if options.append || !options.truncate {
+            return Err(FsError::NotImplemented);
+        }
+        let target = path.clone();
+        let (in_a_folder, existing) = self
+            .with_drive(move |drive| {
+                let in_a_folder = matches!(drive.stat(parent_of(&target)), Ok(Stat::Folder { .. }));
+                let existing = match drive.stat(&target) {
+                    Ok(stat) => Some(stat),
+                    Err(Error::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                Ok((in_a_folder, existing))
+            })
+            .await?;
+        match existing {
+            Some(Stat::Folder { .. }) => return Err(FsError::Forbidden),
+            Some(Stat::File { .. }) if options.create_new => return Err(FsError::Exists),
+            None if !options.create || !in_a_folder => return Err(FsError::NotFound),
+            _ => {}
+        }
+        let spool = tempfile::tempfile().map_err(|e| io_error(&e))?;
+        Ok(Box::new(Upload {
+            fs: self.clone(),
+            path,
+            spool: Some(spool),
+            written: 0,
+        }))
+    }
+
+    async fn open_for_get(&self, path: String) -> FsResult<Box<dyn DavFile>> {
+        let (file, stat) = self
+            .with_drive(move |drive| {
+                let stat = drive.stat(&path)?;
+                if let Stat::Folder { .. } = stat {
+                    return Err(Error::IsAFolder(path));
+                }
+                let mut spool = tempfile::tempfile()?;
+                drive.get(&path, &mut spool)?;
+                spool.rewind()?;
+                Ok((spool, stat))
+            })
+            .await?;
+        Ok(Box::new(Download {
+            file,
+            meta: Meta(stat),
+        }))
+    }
+}
+
+/// What is at a path, as WebDAV asks about it.
+#[derive(Debug, Clone)]
+struct Meta(Stat);
+
+impl DavMetaData for Meta {
+    fn len(&self) -> u64 {
+        match self.0 {
+            Stat::File { size, .. } => size,
+            Stat::Folder { .. } => 0,
+        }
+    }
+
+    fn modified(&self) -> FsResult<SystemTime> {
+        match self.0 {
+            Stat::File { modified, .. } | Stat::Folder { modified } => Ok(modified),
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(self.0, Stat::Folder { .. })
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+}
+
+/// One file or folder inside a listed folder.
+struct Child {
+    name: String,
+    meta: Meta,
+}
+
+impl DavDirEntry for Child {
+    fn name(&self) -> Vec<u8> {
+        self.name.clone().into_bytes()
+    }
+
+    fn metadata(&'_ self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        let meta: Box<dyn DavMetaData> = Box::new(self.meta.clone());
+        futures_util::future::ready(Ok(meta)).boxed()
+    }
+}
+
+/// A Put on its way in, stored in the Virtual Drive when it is flushed.
+struct Upload {
+    fs: DriveFs,
+    path: String,
+    /// Taken when the upload is stored.
+    spool: Option<File>,
+    written: u64,
+}
+
+impl fmt::Debug for Upload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upload")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Upload {
+    fn write(&mut self, data: &[u8]) -> FsResult<()> {
+        let spool = self.spool.as_mut().ok_or(FsError::GeneralFailure)?;
+        spool.write_all(data).map_err(|e| io_error(&e))?;
+        self.written += data.len() as u64;
+        Ok(())
+    }
+}
+
+impl DavFile for Upload {
+    fn metadata(&'_ mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        let meta: Box<dyn DavMetaData> = Box::new(Meta(Stat::File {
+            size: self.written,
+            modified: SystemTime::now(),
+        }));
+        futures_util::future::ready(Ok(meta)).boxed()
+    }
+
+    fn write_buf(&'_ mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
+        let mut result = Ok(());
+        while buf.has_remaining() && result.is_ok() {
+            let chunk = buf.chunk();
+            let n = chunk.len();
+            result = self.write(chunk);
+            buf.advance(n);
+        }
+        futures_util::future::ready(result).boxed()
+    }
+
+    fn write_bytes(&'_ mut self, buf: Bytes) -> FsFuture<'_, ()> {
+        futures_util::future::ready(self.write(&buf)).boxed()
+    }
+
+    fn read_bytes(&'_ mut self, _count: usize) -> FsFuture<'_, Bytes> {
+        futures_util::future::ready(Err(FsError::Forbidden)).boxed()
+    }
+
+    fn seek(&'_ mut self, _pos: SeekFrom) -> FsFuture<'_, u64> {
+        futures_util::future::ready(Err(FsError::NotImplemented)).boxed()
+    }
+
+    fn flush(&'_ mut self) -> FsFuture<'_, ()> {
+        async move {
+            let Some(mut spool) = self.spool.take() else {
+                return Ok(());
+            };
+            spool.rewind().map_err(|e| io_error(&e))?;
+            let path = self.path.clone();
+            self.fs
+                .with_drive(move |drive| drive.put(&path, spool))
+                .await
+        }
+        .boxed()
+    }
+}
+
+/// A Get on its way out.
+#[derive(Debug)]
+struct Download {
+    file: File,
+    meta: Meta,
+}
+
+impl DavFile for Download {
+    fn metadata(&'_ mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        let meta: Box<dyn DavMetaData> = Box::new(self.meta.clone());
+        futures_util::future::ready(Ok(meta)).boxed()
+    }
+
+    fn write_buf(&'_ mut self, _buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
+        futures_util::future::ready(Err(FsError::Forbidden)).boxed()
+    }
+
+    fn write_bytes(&'_ mut self, _buf: Bytes) -> FsFuture<'_, ()> {
+        futures_util::future::ready(Err(FsError::Forbidden)).boxed()
+    }
+
+    fn read_bytes(&'_ mut self, count: usize) -> FsFuture<'_, Bytes> {
+        let mut buf = vec![0u8; count];
+        let mut filled = 0;
+        let result = loop {
+            match self.file.read(&mut buf[filled..]) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    filled += n;
+                    if filled == count {
+                        break Ok(());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(io_error(&e)),
+            }
+        };
+        buf.truncate(filled);
+        futures_util::future::ready(result.map(|()| Bytes::from(buf))).boxed()
+    }
+
+    fn seek(&'_ mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
+        futures_util::future::ready(self.file.seek(pos).map_err(|e| io_error(&e))).boxed()
+    }
+
+    fn flush(&'_ mut self) -> FsFuture<'_, ()> {
+        futures_util::future::ready(Ok(())).boxed()
+    }
+}

@@ -6,14 +6,21 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use dav_server::DavHandler;
+use dav_server::fakels::FakeLs;
 use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive};
 
 use crate::api::{self, Refusal, Status, UnlockRequest};
+use crate::webdav::DriveFs;
+
+/// Where the Virtual Drive is served over WebDAV.
+const DAV: &str = "/dav";
 
 /// The longest a wrong Passphrase makes the next unlock attempt wait.
 const MAX_UNLOCK_DELAY: Duration = Duration::from_secs(60);
@@ -25,10 +32,20 @@ pub fn serve(home: &Path, listener: TcpListener) -> zenkumo_core::Result<()> {
         phase: Mutex::new(Phase::Locked(LockedDrive::open(home)?)),
         guard: Mutex::new(UnlockGuard::default()),
     });
+    // Locks are granted to keep clients happy, but not enforced: the last
+    // completed Put wins (ADR 0007).
+    let dav = DavHandler::builder()
+        .filesystem(Box::new(DriveFs::new(Arc::clone(&instance))))
+        .locksystem(FakeLs::new())
+        .strip_prefix(DAV)
+        .build_handler();
     let app = Router::new()
         .route(api::UNLOCK, post(unlock))
         .route(api::STATUS, get(status))
-        .with_state(instance);
+        .route(DAV, any(webdav))
+        .route(&format!("{DAV}/"), any(webdav))
+        .route(&format!("{DAV}/{{*path}}"), any(webdav))
+        .with_state(Arc::new(App { instance, dav }));
     listener.set_nonblocking(true)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -40,18 +57,23 @@ pub fn serve(home: &Path, listener: TcpListener) -> zenkumo_core::Result<()> {
     Ok(())
 }
 
-struct Instance {
+struct App {
+    instance: Arc<Instance>,
+    dav: DavHandler,
+}
+
+pub(crate) struct Instance {
     phase: Mutex<Phase>,
     guard: Mutex<UnlockGuard>,
 }
 
-enum Phase {
+pub(crate) enum Phase {
     Locked(LockedDrive),
     Unlocked(Drive),
 }
 
 impl Instance {
-    fn phase(&self) -> MutexGuard<'_, Phase> {
+    pub(crate) fn phase(&self) -> MutexGuard<'_, Phase> {
         // A request that panicked leaves the drive as it was; keep serving.
         self.phase
             .lock()
@@ -109,8 +131,36 @@ impl From<Error> for Refused {
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
-        (self.0, Json(Refusal { error: self.1 })).into_response()
+        let unauthorized = self.0 == StatusCode::UNAUTHORIZED;
+        let mut response = (self.0, Json(Refusal { error: self.1 })).into_response();
+        if unauthorized {
+            // WebDAV clients ask for a password only when told to; the
+            // Device Token is the password.
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"Zenkumo\""),
+            );
+        }
+        response
     }
+}
+
+/// The Device Token a request presents: as a bearer token, or as the
+/// password of Basic auth, which is what WebDAV clients send.
+fn presented_token(headers: &HeaderMap) -> Option<DeviceToken> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    if let Some(token) = value.strip_prefix("Bearer ") {
+        return Some(DeviceToken::new(token));
+    }
+    let encoded = value.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let (_user, password) = String::from_utf8(decoded)
+        .ok()?
+        .split_once(':')
+        .map(|(u, p)| (u.to_owned(), p.to_owned()))?;
+    Some(DeviceToken::new(password))
 }
 
 /// Runs `work` on a blocking thread, as the Device presenting `headers`,
@@ -120,11 +170,7 @@ async fn as_device<T: Send + 'static>(
     headers: &HeaderMap,
     work: impl FnOnce(&Instance, &mut Phase) -> Result<T, Refused> + Send + 'static,
 ) -> Result<T, Refused> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(DeviceToken::new);
+    let token = presented_token(headers);
     tokio::task::spawn_blocking(move || {
         let mut phase = instance.phase();
         let device = match (&token, &*phase) {
@@ -150,49 +196,50 @@ async fn as_device<T: Send + 'static>(
 }
 
 async fn unlock(
-    State(instance): State<Arc<Instance>>,
+    State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(request): Json<UnlockRequest>,
 ) -> Result<StatusCode, Refused> {
-    as_device(instance, &headers, move |instance, phase| {
-        let Phase::Locked(locked) = phase else {
-            return Ok(StatusCode::NO_CONTENT);
-        };
-        let mut guard = instance
-            .guard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(wait) = guard.wait() {
-            return Err(Refused(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "too many unlock attempts; try again in {}s",
-                    wait.as_secs() + 1
-                ),
-            ));
-        }
-        match locked.unlock(&request.passphrase) {
-            Ok(drive) => {
-                guard.succeeded();
-                *phase = Phase::Unlocked(drive);
-                Ok(StatusCode::NO_CONTENT)
+    as_device(
+        Arc::clone(&app.instance),
+        &headers,
+        move |instance, phase| {
+            let Phase::Locked(locked) = phase else {
+                return Ok(StatusCode::NO_CONTENT);
+            };
+            let mut guard = instance
+                .guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wait) = guard.wait() {
+                return Err(Refused(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "too many unlock attempts; try again in {}s",
+                        wait.as_secs() + 1
+                    ),
+                ));
             }
-            Err(e) => {
-                if matches!(e, Error::WrongPassphrase) {
-                    guard.failed();
+            match locked.unlock(&request.passphrase) {
+                Ok(drive) => {
+                    guard.succeeded();
+                    *phase = Phase::Unlocked(drive);
+                    Ok(StatusCode::NO_CONTENT)
                 }
-                Err(e.into())
+                Err(e) => {
+                    if matches!(e, Error::WrongPassphrase) {
+                        guard.failed();
+                    }
+                    Err(e.into())
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
-async fn status(
-    State(instance): State<Arc<Instance>>,
-    headers: HeaderMap,
-) -> Result<Json<Status>, Refused> {
-    as_device(instance, &headers, |_, phase| {
+async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {
+    as_device(Arc::clone(&app.instance), &headers, |_, phase| {
         let Phase::Unlocked(drive) = phase else {
             return Err(Refused::locked());
         };
@@ -202,4 +249,25 @@ async fn status(
         }))
     })
     .await
+}
+
+/// Serves the Virtual Drive over WebDAV to a Device, once it is unlocked.
+async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
+    let unlocked = as_device(
+        Arc::clone(&app.instance),
+        request.headers(),
+        |_, phase| match phase {
+            Phase::Unlocked(_) => Ok(()),
+            Phase::Locked(_) => Err(Refused::locked()),
+        },
+    )
+    .await;
+    if let Err(refused) = unlocked {
+        return refused.into_response();
+    }
+    app.dav
+        .handle(request)
+        .await
+        .map(axum::body::Body::new)
+        .into_response()
 }
