@@ -339,6 +339,25 @@ impl Catalog {
             .unwrap()
     }
 
+    /// The last Scrub, as [`Catalog::set_last_scrub`] stored it.
+    pub fn last_scrub(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'last_scrub'", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_last_scrub(&self, scrub: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('last_scrub', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![scrub],
+        )?;
+        Ok(())
+    }
+
     /// The whole Catalog as one SQLite database file.
     pub fn serialize(&mut self) -> Result<Vec<u8>> {
         Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec())

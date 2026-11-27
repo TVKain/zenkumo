@@ -95,6 +95,41 @@ fn an_unavailable_account_is_skipped_by_scrub_and_never_becomes_lost() {
 }
 
 #[test]
+fn an_account_unreachable_when_the_drive_opened_is_used_again_once_reconnected() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    let away = f.dir("a-away");
+    std::fs::rename(f.dir("a"), &away).unwrap();
+    f.reopen();
+    assert_eq!(f.state("a"), StorageAccountState::Unavailable);
+
+    std::fs::rename(&away, f.dir("a")).unwrap();
+    // Opening never retried it on its own.
+    assert_eq!(f.state("a"), StorageAccountState::Unavailable);
+    assert_eq!(f.drive.reconnect_unavailable(), 1);
+    assert_eq!(f.state("a"), StorageAccountState::Available);
+    f.drive.put("/f", &content(1)[..]).unwrap();
+    assert_eq!(f.drive.reconnect_unavailable(), 0, "nothing left to retry");
+}
+
+#[test]
+fn the_last_scrub_is_remembered_with_its_report() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/f", &content(1)[..]).unwrap();
+    assert!(f.drive.last_scrub().unwrap().is_none());
+
+    let before = std::time::SystemTime::now();
+    let report = f.drive.scrub().unwrap();
+    f.reopen();
+
+    let last = f.drive.last_scrub().unwrap().unwrap();
+    assert_eq!(last.report, report);
+    assert!(last.at >= before - std::time::Duration::from_secs(1));
+    assert!(last.at <= std::time::SystemTime::now());
+}
+
+#[test]
 fn lowering_the_replication_factor_then_repairing_removes_extra_replicas() {
     let mut f = Fixture::new(3);
     f.add_local("a");
