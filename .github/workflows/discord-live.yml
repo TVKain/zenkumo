@@ -1,0 +1,98 @@
+name: Discord live
+
+# The live Discord tests, against a real bot and channels (#39). Kept out of
+# CI so a Discord outage never turns it red.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/zenkumo-core/src/provider/**
+      - crates/zenkumo-core/src/testing.rs
+      - crates/zenkumo-core/tests/discord.rs
+      - .github/workflows/discord-live.yml
+      - .github/scripts/discord.py
+  pull_request:
+    paths:
+      - crates/zenkumo-core/src/provider/**
+      - crates/zenkumo-core/src/testing.rs
+      - crates/zenkumo-core/tests/discord.rs
+      - .github/workflows/discord-live.yml
+      - .github/scripts/discord.py
+  schedule:
+    # Daily, a day after the last upload: the day-later check, then the
+    # next upload.
+    - cron: "30 10 * * *"
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Day-later test: check yesterday's upload then upload again, or only upload (first run)"
+        type: choice
+        options: [check, start]
+        default: check
+
+permissions:
+  contents: read
+
+# Runs at once would refuse each other's Owner Marker.
+concurrency:
+  group: discord-live
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ZENKUMO_DISCORD_TOKEN: ${{ secrets.ZENKUMO_DISCORD_TOKEN }}
+
+jobs:
+  round-trip:
+    name: round trip
+    # Pull requests from forks get no secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: discord-live
+    env:
+      ZENKUMO_DISCORD_CHANNEL: ${{ vars.ZENKUMO_DISCORD_CHANNEL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p zenkumo-core --test discord --no-run
+      # A run that crashed may have left its Owner Marker behind.
+      - name: Clear the channel
+        run: python3 -I .github/scripts/discord.py clear "$ZENKUMO_DISCORD_CHANNEL"
+      - name: Round trip
+        run: cargo test --locked -p zenkumo-core --test discord live_discord_round_trip -- --exact --nocapture
+      - name: Clear the channel
+        if: ${{ !cancelled() }}
+        run: python3 -I .github/scripts/discord.py clear "$ZENKUMO_DISCORD_CHANNEL"
+
+  day-later:
+    name: day later
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: discord-live
+    env:
+      ZENKUMO_DISCORD_CHANNEL: ${{ vars.ZENKUMO_DISCORD_DAY_CHANNEL }}
+      TEST: live_discord_files_read_back_a_day_later
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p zenkumo-core --test discord --no-run
+      - name: Wait until the upload is a day old
+        if: inputs.day != 'start'
+        run: python3 -I .github/scripts/discord.py wait-day-old "$ZENKUMO_DISCORD_CHANNEL"
+      - name: Read back yesterday's upload
+        if: inputs.day != 'start'
+        run: cargo test --locked -p zenkumo-core --test discord "$TEST" -- --exact --nocapture
+        env:
+          ZENKUMO_DISCORD_LIVE_DAY: check
+      # Even after a failed check, so tomorrow has an upload to check.
+      - name: Clear the channel
+        if: ${{ !cancelled() }}
+        run: python3 -I .github/scripts/discord.py clear "$ZENKUMO_DISCORD_CHANNEL"
+      - name: Upload for tomorrow
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p zenkumo-core --test discord "$TEST" -- --exact --nocapture
+        env:
+          ZENKUMO_DISCORD_LIVE_DAY: start
