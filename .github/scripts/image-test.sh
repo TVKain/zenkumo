@@ -5,6 +5,8 @@
 #   - init, a Storage Account and a Device, in the volume, as uid 10001;
 #   - it starts locked, and refuses an unknown Device;
 #   - a Device unlocks it, and puts and gets a file over WebDAV;
+#   - an upload of several Chunks is kept in the volume while it arrives,
+#     since the container's own disk is read-only;
 #   - restarted, it is locked again, and still has the file once unlocked;
 #   - stopped, it leaves a Catalog Snapshot that restores the drive.
 #
@@ -33,7 +35,8 @@ on_a_device() {
 }
 dav() { curl -sS -u "laptop:$token" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }
 start() {
-  docker run -d --name "$name" -p "127.0.0.1:$port:7878" -v "$volume:/data" "$image" >/dev/null
+  # Read-only, so the Instance writes nothing outside the volume.
+  docker run -d --read-only --name "$name" -p "127.0.0.1:$port:7878" -v "$volume:/data" "$image" >/dev/null
   for _ in $(seq 50); do
     docker logs "$name" 2>&1 | grep -q "Listening on" && return
     sleep 0.2
@@ -59,6 +62,14 @@ on_a_device unlock >/dev/null
 got=$(curl -sS -u "laptop:$token" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "GET gave: $got"
 on_a_device status | grep -q "Under-replicated files: 0" || fail "status"
+
+step "an upload of several Chunks is kept in the volume while it arrives"
+big=$(mktemp)
+head -c 25M /dev/urandom > "$big"
+[ "$(dav -T "$big" "$url/dav/big.bin")" = 201 ] || fail "PUT of several Chunks"
+[ "$(out=$big.got dav "$url/dav/big.bin")" = 200 ] || fail "GET of several Chunks"
+cmp -s "$big" "$big.got" || fail "GET of several Chunks gave other bytes"
+rm "$big" "$big.got"
 
 step "restarted, it is locked again, and still has the file once unlocked"
 docker restart "$name" >/dev/null

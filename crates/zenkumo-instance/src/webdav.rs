@@ -1,8 +1,11 @@
 //! The Virtual Drive as a WebDAV filesystem, so a Device's file manager can
 //! reach it (ADR 0007).
 //!
-//! A Put is written to an unnamed temporary file as it arrives, and stored
-//! in the Virtual Drive only when the upload ends: it completes once every
+//! A Put is written to an unnamed temporary file in the Instance's home as
+//! it arrives (not the system temp folder, which in a container is not on
+//! the volume, #77), and stored
+//! in the Virtual Drive only when the upload ends. Being unnamed, it is gone
+//! once closed, even if the Instance crashes. The Put completes once every
 //! Chunk is fully replicated, or fails and leaves no file. A Get fetches
 //! one Chunk at a time, only those covering what the client reads, so a
 //! `Range` request touches just the Chunks it needs.
@@ -10,6 +13,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -28,11 +32,16 @@ use crate::server::{Instance, Phase};
 #[derive(Clone)]
 pub(crate) struct DriveFs {
     instance: Arc<Instance>,
+    /// Where uploads are kept until they end.
+    uploads: Arc<PathBuf>,
 }
 
 impl DriveFs {
-    pub(crate) fn new(instance: Arc<Instance>) -> DriveFs {
-        DriveFs { instance }
+    pub(crate) fn new(instance: Arc<Instance>, uploads: PathBuf) -> DriveFs {
+        DriveFs {
+            instance,
+            uploads: Arc::new(uploads),
+        }
     }
 
     /// Runs `work` on the unlocked Drive, on a blocking thread.
@@ -219,7 +228,7 @@ impl DriveFs {
             None if !options.create || !in_a_folder => return Err(FsError::NotFound),
             _ => {}
         }
-        let spool = tempfile::tempfile().map_err(|e| io_error(&e))?;
+        let spool = tempfile::tempfile_in(&*self.uploads).map_err(|e| io_error(&e))?;
         Ok(Box::new(Upload {
             fs: self.clone(),
             path,

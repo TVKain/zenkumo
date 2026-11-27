@@ -56,6 +56,8 @@ pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_c
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
+    let uploads = home.join("uploads");
+    std::fs::create_dir_all(&uploads)?;
     let phase = match &options.passphrase {
         Some(passphrase) => Phase::Unlocked(unlocked(locked.unlock(passphrase)?)),
         None => Phase::Locked(locked),
@@ -67,7 +69,7 @@ pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_c
     // Locks are granted to keep clients happy, but not enforced: the last
     // completed Put wins (ADR 0007).
     let dav = DavHandler::builder()
-        .filesystem(Box::new(DriveFs::new(Arc::clone(&instance))))
+        .filesystem(Box::new(DriveFs::new(Arc::clone(&instance), uploads)))
         .locksystem(FakeLs::new())
         .strip_prefix(DAV)
         .build_handler();

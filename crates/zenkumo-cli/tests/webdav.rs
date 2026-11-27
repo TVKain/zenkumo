@@ -204,6 +204,30 @@ fn a_get_with_a_range_answers_with_just_those_bytes() {
 }
 
 #[test]
+fn an_upload_is_buffered_in_the_zenkumo_home_not_the_system_temp_folder() {
+    let tmp = TempDir::new().unwrap();
+    let token = drive_with_a_device(&tmp);
+    on_the_box(&tmp)
+        .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
+        .assert()
+        .success();
+    // As in a container, where the system temp folder is on the
+    // container's own disk rather than the volume holding the home (#77).
+    let no_temp = tmp.path().join("no-system-temp-folder");
+    let instance =
+        Instance::start_with_env(&tmp, &["--listen", "127.0.0.1:0"], &[("TMPDIR", &no_temp)]);
+    on_a_device(&tmp, &instance.url, &token, "pw")
+        .arg("unlock")
+        .assert()
+        .success();
+    let dav = Dav::new(&instance, Some(&token));
+
+    let put = dav.put("/big.bin", b"buffered in the home");
+    assert_eq!(put.status, 201, "{}", put.text());
+    assert_eq!(dav.get("/big.bin").body, b"buffered in the home");
+}
+
+#[test]
 fn a_put_that_cannot_be_fully_replicated_fails_and_leaves_no_file() {
     let tmp = TempDir::new().unwrap();
     // No Storage Account to hold the one Replica each Chunk needs.
