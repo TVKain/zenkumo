@@ -6,10 +6,10 @@ use std::path::Path;
 
 use super::accounts::Ownership;
 use super::{CATALOG_FILE, Drive, accounts};
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, PendingTakeover};
 use crate::crypto::{MasterKey, random_id};
 use crate::owner_marker;
-use crate::provider::{Connect, Login, connect};
+use crate::provider::{Connect, Login, Provider, connect};
 use crate::snapshot;
 use crate::{Error, Result};
 
@@ -34,9 +34,9 @@ impl Drive {
     /// Instance owns. Fails, naming them, if any could not store it; those
     /// that did keep it.
     pub fn snapshot(&mut self) -> Result<()> {
-        self.reclaim_storage_accounts()?;
+        self.take_over_pending_storage_accounts()?;
         let seq = self.catalog.next_snapshot_seq()?;
-        let catalog = self.catalog.dump()?;
+        let catalog = self.catalog.serialize()?;
         let sealed = snapshot::seal(&self.key, &self.catalog.locked_master_key()?, seq, &catalog);
         let mut failed = Vec::new();
         for account in &self.accounts {
@@ -59,7 +59,7 @@ impl Drive {
     /// Records a change to the Catalog by uploading a fresh Catalog
     /// Snapshot. A failure does not undo the change; it is kept for
     /// [`Drive::snapshot_problem`].
-    pub(super) fn changed(&mut self) {
+    pub(super) fn snapshot_after_change(&mut self) {
         self.snapshot_problem = self.snapshot().err();
     }
 
@@ -71,8 +71,10 @@ impl Drive {
     }
 
     /// Rebuilds the Virtual Drive in `home` from the newest readable Catalog
-    /// Snapshot on one Storage Account, then takes over every Storage
-    /// Account as a new Zenkumo Instance.
+    /// Snapshot, then takes over every Storage Account as a new Zenkumo
+    /// Instance. The search starts on one Storage Account, then moves to any
+    /// other account the snapshot names that holds a newer one, so an
+    /// account that missed recent changes does not roll the drive back.
     pub fn restore(home: &Path, options: &RestoreOptions) -> Result<(Drive, RestoreReport)> {
         let catalog_file = home.join(CATALOG_FILE);
         if catalog_file.exists() {
@@ -80,70 +82,80 @@ impl Drive {
         }
         let login = options.login.clone().absolutise()?;
         let provider = connect(&login, Connect::ExistingOnly)?;
-        let found = snapshot::find(&*provider)?;
-        let mut report = RestoreReport {
-            snapshots_skipped: found.unreadable,
-            not_taken_over: Vec::new(),
+        let mut search = Search::new(&options.passphrase);
+        let Some(mut newest) = search.newest(&*provider, None)? else {
+            return Err(search.failure());
         };
-        let mut wrong_passphrase = false;
-        for header in found.headers {
-            let key = match MasterKey::unlock(&options.passphrase, &header.locked_master_key) {
-                Ok(key) => key,
-                Err(Error::WrongPassphrase) => {
-                    wrong_passphrase = true;
-                    report.snapshots_skipped += 1;
-                    continue;
+        // Already searched; known by the uid its Owner Marker records.
+        let searched = match owner_marker::read(&*provider) {
+            Ok(owner_marker::Owner::Instance { account_uid, .. }) => Some(account_uid),
+            _ => None,
+        };
+        fs::create_dir_all(home)?;
+        let partial = home.join(format!("{CATALOG_FILE}.restoring"));
+        // A snapshot that decrypts was written by Zenkumo, so a Catalog that
+        // will not open (one from a newer version, say) is an error to
+        // report, not corruption to skip.
+        let restored = (|| -> Result<Catalog> {
+            loop {
+                fs::write(&partial, &newest.catalog)?;
+                let catalog = Catalog::open(&partial)?;
+                let accounts = accounts::load(&catalog, &newest.key)?;
+                let mut newer = None;
+                for account in &accounts {
+                    if searched.as_deref() == Some(account.uid()) {
+                        continue;
+                    }
+                    let Ok(provider) = account.provider() else {
+                        continue;
+                    };
+                    if let Ok(Some(found)) = search.newest(provider, Some(&newest)) {
+                        newer = Some(found);
+                        break;
+                    }
                 }
-                Err(e) => return Err(e),
-            };
-            let Some(bytes) = snapshot::download(&*provider, &key, &header)? else {
-                report.snapshots_skipped += 1;
-                continue;
-            };
-            fs::create_dir_all(home)?;
-            let partial = home.join(format!("{CATALOG_FILE}.restoring"));
-            fs::write(&partial, bytes)?;
-            fs::rename(&partial, &catalog_file)?;
-            // A snapshot that decrypts was written by Zenkumo, so a Catalog
-            // that will not open (one from a newer version, say) is an
-            // error to report, not corruption to skip.
-            let restored = Self::take_over_restored(&catalog_file, key);
-            if restored.is_err() {
-                let _ = fs::remove_file(&catalog_file);
+                match newer {
+                    Some(found) => newest = found,
+                    None => return Ok(catalog),
+                }
             }
-            let drive = restored?;
-            report.not_taken_over = drive.pending_reclaim_names()?;
-            return Ok((drive, report));
+        })();
+        let restored = restored.and_then(|mut catalog| {
+            // Become a new Instance before the Catalog is in place, so it is
+            // never found still claiming to be the Instance it came from.
+            catalog.take_over(&random_id())?;
+            drop(catalog);
+            fs::rename(&partial, &catalog_file)?;
+            let mut drive = Drive::over(Catalog::open(&catalog_file)?, newest.key)?;
+            drive.snapshot_after_change();
+            Ok(drive)
+        });
+        let _ = fs::remove_file(&partial);
+        if restored.is_err() {
+            let _ = fs::remove_file(&catalog_file);
         }
-        Err(if wrong_passphrase {
-            Error::WrongPassphrase
-        } else {
-            Error::NoCatalogSnapshot
-        })
-    }
-
-    /// Opens a just-restored Catalog as a new Zenkumo Instance and takes
-    /// over every Storage Account it can reach.
-    fn take_over_restored(catalog_file: &Path, key: MasterKey) -> Result<Drive> {
-        let mut catalog = Catalog::open(catalog_file)?;
-        catalog.take_over(&random_id())?;
-        let accounts = accounts::load(&catalog, &key)?;
-        let mut drive = Drive {
-            instance_id: catalog.instance_id()?,
-            catalog,
-            key,
-            accounts,
-            snapshot_problem: None,
+        let drive = restored?;
+        let report = RestoreReport {
+            snapshots_skipped: search.skipped,
+            not_taken_over: drive.pending_takeover_names()?,
         };
-        drive.changed();
-        Ok(drive)
+        Ok((drive, report))
     }
 
     /// Takes over each Storage Account still waiting for it after a
     /// restore, if it is reachable and still names the Instance this one was
     /// restored from. One another Instance has taken since is left alone.
-    pub(super) fn reclaim_storage_accounts(&mut self) -> Result<()> {
-        for (account_id, from_instance) in self.catalog.pending_reclaims()? {
+    ///
+    /// The Catalog Snapshots the old Instance left there are removed, so a
+    /// later restore cannot mistake them for this drive's. Returns whether
+    /// any account was taken over.
+    pub(super) fn take_over_pending_storage_accounts(&mut self) -> Result<bool> {
+        let mut any = false;
+        for PendingTakeover {
+            account_id,
+            from_instance,
+        } in self.catalog.pending_takeovers()?
+        {
             let Some(account) = self.accounts.iter().find(|a| a.id == account_id) else {
                 continue;
             };
@@ -152,26 +164,109 @@ impl Drive {
             };
             match owner_marker::read(provider) {
                 Ok(owner) if owner.is(&from_instance, account.uid()) => {
-                    if owner_marker::write(provider, &self.instance_id, account.uid()).is_ok() {
-                        self.catalog.reclaimed(account_id)?;
+                    if owner_marker::write(provider, &self.instance_id, account.uid()).is_ok()
+                        && snapshot::remove_all(provider).is_ok()
+                    {
+                        self.catalog.taken_over(account_id)?;
+                        any = true;
                     }
                 }
                 // Someone else's now, or no one's: not ours to take.
-                Ok(_) => self.catalog.reclaimed(account_id)?,
+                Ok(_) => self.catalog.taken_over(account_id)?,
                 Err(_) => {}
             }
         }
-        Ok(())
+        Ok(any)
     }
 
-    fn pending_reclaim_names(&self) -> Result<Vec<String>> {
-        let pending = self.catalog.pending_reclaims()?;
+    fn pending_takeover_names(&self) -> Result<Vec<String>> {
+        let pending = self.catalog.pending_takeovers()?;
         Ok(self
             .accounts
             .iter()
-            .filter(|a| pending.iter().any(|(id, _)| *id == a.id))
+            .filter(|a| pending.iter().any(|p| p.account_id == a.id))
             .map(|a| a.name().to_owned())
             .collect())
+    }
+}
+
+/// A Catalog Snapshot that decrypted, with the Master Key that opened it.
+struct Restorable {
+    seq: u64,
+    key: MasterKey,
+    catalog: Vec<u8>,
+}
+
+/// The hunt for the newest readable Catalog Snapshot across Storage
+/// Accounts, counting what it has to pass over.
+struct Search<'a> {
+    passphrase: &'a str,
+    skipped: u64,
+    /// Every snapshot passed over so far failed only to unlock.
+    only_wrong_passphrase: bool,
+}
+
+impl<'a> Search<'a> {
+    fn new(passphrase: &'a str) -> Self {
+        Search {
+            passphrase,
+            skipped: 0,
+            only_wrong_passphrase: true,
+        }
+    }
+
+    /// The newest snapshot on `provider` that decrypts and, if `than` is
+    /// given, is newer than it. Those are opened with `than`'s Master Key,
+    /// since they belong to the same drive.
+    fn newest(
+        &mut self,
+        provider: &dyn Provider,
+        than: Option<&Restorable>,
+    ) -> Result<Option<Restorable>> {
+        let found = snapshot::find(provider)?;
+        self.pass_over(found.unreadable_slots, false);
+        for header in found.headers {
+            if than.is_some_and(|t| header.seq <= t.seq) {
+                break;
+            }
+            let key = match than {
+                Some(t) => t.key.clone(),
+                None => match MasterKey::unlock(self.passphrase, &header.locked_master_key) {
+                    Ok(key) => key,
+                    Err(e) => {
+                        self.pass_over(1, matches!(e, Error::WrongPassphrase));
+                        continue;
+                    }
+                },
+            };
+            match snapshot::download(provider, &key, &header)? {
+                Some(catalog) => {
+                    return Ok(Some(Restorable {
+                        seq: header.seq,
+                        key,
+                        catalog,
+                    }));
+                }
+                None => self.pass_over(1, false),
+            }
+        }
+        Ok(None)
+    }
+
+    fn pass_over(&mut self, snapshots: u64, wrong_passphrase: bool) {
+        self.skipped += snapshots;
+        if snapshots > 0 && !wrong_passphrase {
+            self.only_wrong_passphrase = false;
+        }
+    }
+
+    /// Why nothing could be restored.
+    fn failure(&self) -> Error {
+        if self.skipped > 0 && self.only_wrong_passphrase {
+            Error::WrongPassphrase
+        } else {
+            Error::NoCatalogSnapshot
+        }
     }
 }
 

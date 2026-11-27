@@ -331,7 +331,7 @@ impl Drive {
             lost: false,
             provider: Ok(provider),
         });
-        self.changed();
+        self.snapshot_after_change();
         Ok(())
     }
 
@@ -411,7 +411,7 @@ impl Drive {
         if let Some(provider) = provider {
             account.provider = Ok(provider);
         }
-        self.changed();
+        self.snapshot_after_change();
         Ok(())
     }
 
@@ -467,7 +467,7 @@ impl Drive {
         report.owner_marker_left = matches!(ownership, Ownership::Unavailable);
         self.catalog.remove_storage_account(id)?;
         self.accounts.remove(index);
-        self.changed();
+        self.snapshot_after_change();
         report.under_replicated_files = self.under_replicated_files()?;
         Ok(report)
     }
@@ -479,7 +479,7 @@ impl Drive {
         let index = self.storage_account_index(name)?;
         self.catalog.mark_lost(self.accounts[index].id)?;
         self.accounts[index].lost = true;
-        self.changed();
+        self.snapshot_after_change();
         Ok(())
     }
 

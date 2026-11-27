@@ -60,11 +60,18 @@ CREATE TABLE garbage (
 );
 -- Storage Accounts whose Owner Marker still names the Instance this one was
 -- restored from (ADR 0003); each is taken over the next time it is reachable.
-CREATE TABLE pending_reclaims (
+CREATE TABLE pending_takeovers (
     account_id    INTEGER PRIMARY KEY REFERENCES storage_accounts(id) ON DELETE CASCADE,
     from_instance TEXT NOT NULL
 );
 ";
+
+/// A Storage Account still to be taken over after a restore, from the
+/// Instance the Catalog was restored from.
+pub struct PendingTakeover {
+    pub account_id: i64,
+    pub from_instance: String,
+}
 
 pub struct Catalog {
     conn: Connection,
@@ -235,7 +242,7 @@ impl Catalog {
     }
 
     /// The whole Catalog as one SQLite database file.
-    pub fn dump(&mut self) -> Result<Vec<u8>> {
+    pub fn serialize(&mut self) -> Result<Vec<u8>> {
         Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec())
     }
 
@@ -245,7 +252,7 @@ impl Catalog {
     pub fn take_over(&mut self, instance_id: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO pending_reclaims (account_id, from_instance)
+            "INSERT OR REPLACE INTO pending_takeovers (account_id, from_instance)
              SELECT a.id, m.value FROM storage_accounts a, meta m
              WHERE m.key = 'instance_id' AND a.lost = 0",
             [],
@@ -260,17 +267,22 @@ impl Catalog {
 
     /// Storage Accounts still to be taken over, with the Instance each is
     /// to be taken from.
-    pub fn pending_reclaims(&self) -> Result<Vec<(i64, String)>> {
+    pub fn pending_takeovers(&self) -> Result<Vec<PendingTakeover>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT account_id, from_instance FROM pending_reclaims")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            .prepare("SELECT account_id, from_instance FROM pending_takeovers")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingTakeover {
+                account_id: r.get(0)?,
+                from_instance: r.get(1)?,
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn reclaimed(&self, account_id: i64) -> Result<()> {
+    pub fn taken_over(&self, account_id: i64) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM pending_reclaims WHERE account_id = ?1",
+            "DELETE FROM pending_takeovers WHERE account_id = ?1",
             [account_id],
         )?;
         Ok(())
@@ -331,7 +343,7 @@ impl Catalog {
     pub fn mark_lost(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("UPDATE storage_accounts SET lost = 1 WHERE id = ?1", [id])?;
-        tx.execute("DELETE FROM pending_reclaims WHERE account_id = ?1", [id])?;
+        tx.execute("DELETE FROM pending_takeovers WHERE account_id = ?1", [id])?;
         tx.execute("DELETE FROM replicas WHERE account_id = ?1", [id])?;
         tx.execute("DELETE FROM garbage WHERE account_id = ?1", [id])?;
         tx.commit()?;

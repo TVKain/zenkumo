@@ -191,9 +191,7 @@ fn run(cli: Cli) -> Result<()> {
 
     let mut drive = Drive::open(&home, &passphrase("Passphrase: ")?)?;
     let result = command(&mut drive, cli.command);
-    if let Some(problem) = drive.snapshot_problem() {
-        eprintln!("zenkumo: warning: {problem}");
-    }
+    warn_of_snapshot_problem(&drive);
     result
 }
 
@@ -216,10 +214,14 @@ fn restore(home: &Path, provider: ProviderKind, login: LoginArgs) -> Result<()> 
             report.not_taken_over.join(", ")
         );
     }
+    warn_of_snapshot_problem(&drive);
+    Ok(())
+}
+
+fn warn_of_snapshot_problem(drive: &Drive) {
     if let Some(problem) = drive.snapshot_problem() {
         eprintln!("zenkumo: warning: {problem}");
     }
-    Ok(())
 }
 
 fn command(drive: &mut Drive, command: Command) -> Result<()> {

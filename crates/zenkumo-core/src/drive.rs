@@ -210,13 +210,7 @@ impl Drive {
             &instance_id,
             options.replication_factor,
         )?;
-        Ok(Drive {
-            catalog,
-            key,
-            instance_id,
-            accounts: Vec::new(),
-            snapshot_problem: None,
-        })
+        Drive::over(catalog, key)
     }
 
     /// Opens an existing Virtual Drive; a wrong Passphrase is rejected.
@@ -227,16 +221,23 @@ impl Drive {
         }
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
-        let accounts = accounts::load(&catalog, &key)?;
-        let mut drive = Drive {
+        let mut drive = Drive::over(catalog, key)?;
+        if drive.take_over_pending_storage_accounts()? {
+            // Their old Instance's snapshots are gone; give them this one's.
+            drive.snapshot_after_change();
+        }
+        Ok(drive)
+    }
+
+    /// The Virtual Drive kept by `catalog`, unlocked with `key`.
+    fn over(catalog: Catalog, key: MasterKey) -> Result<Drive> {
+        Ok(Drive {
             instance_id: catalog.instance_id()?,
+            accounts: accounts::load(&catalog, &key)?,
             catalog,
             key,
-            accounts,
             snapshot_problem: None,
-        };
-        drive.reclaim_storage_accounts()?;
-        Ok(drive)
+        })
     }
 
     /// How many Replicas every Chunk is meant to have.
@@ -248,7 +249,7 @@ impl Drive {
     /// Replicas they have until Repair runs.
     pub fn set_replication_factor(&mut self, factor: ReplicationFactor) -> Result<()> {
         self.catalog.set_replication_factor(factor)?;
-        self.changed();
+        self.snapshot_after_change();
         Ok(())
     }
 
@@ -296,9 +297,10 @@ impl Drive {
         // On failure the uploaded Chunks are still garbage, so this also
         // cleans them up.
         self.collect_garbage();
-        result?;
-        self.changed();
-        Ok(())
+        // Even a failed Put changes the Catalog, through the garbage it
+        // leaves behind.
+        self.snapshot_after_change();
+        result
     }
 
     /// Streams the file at `path` into `out`, one Chunk at a time, checking
@@ -370,7 +372,7 @@ impl Drive {
     /// Moves a file or folder. The destination must not exist.
     pub fn mv(&mut self, from: &str, to: &str) -> Result<()> {
         self.catalog.rename(&normalise(from)?, &normalise(to)?)?;
-        self.changed();
+        self.snapshot_after_change();
         Ok(())
     }
 
@@ -382,7 +384,7 @@ impl Drive {
         }
         self.catalog.remove(&path)?;
         self.collect_garbage();
-        self.changed();
+        self.snapshot_after_change();
         Ok(())
     }
 
@@ -531,7 +533,7 @@ impl Drive {
             }
         }
         self.collect_garbage();
-        self.changed();
+        self.snapshot_after_change();
         report.under_replicated_files = self.under_replicated_files()?;
         Ok(report)
     }
@@ -580,7 +582,7 @@ impl Drive {
         drop(targets);
         // Uploads that were not recorded are garbage.
         self.collect_garbage();
-        self.changed();
+        self.snapshot_after_change();
         report.under_replicated_files = self.under_replicated_files()?;
         Ok(report)
     }
