@@ -610,9 +610,27 @@ impl Drive {
             }
         }
         self.collect_garbage();
-        self.snapshot_after_change();
         report.under_replicated_files = self.under_replicated_files()?;
+        let last = LastScrub {
+            at: SystemTime::now(),
+            report: report.clone(),
+        };
+        let last = serde_json::to_vec(&last)
+            .map_err(|e| Error::CorruptCatalog(format!("the last Scrub: {e}")))?;
+        self.catalog.set_last_scrub(&last)?;
+        self.snapshot_after_change();
         Ok(report)
+    }
+
+    /// When Scrub last ran, and what it found; `None` if it never has.
+    pub fn last_scrub(&self) -> Result<Option<LastScrub>> {
+        self.catalog
+            .last_scrub()?
+            .map(|json| {
+                serde_json::from_slice(&json)
+                    .map_err(|e| Error::CorruptCatalog(format!("the last Scrub: {e}")))
+            })
+            .transpose()
     }
 
     /// Makes new Replicas, following the usual placement rules and Room,
@@ -903,6 +921,13 @@ pub struct ScrubReport {
     pub skipped: u64,
     /// Files Under-replicated afterwards.
     pub under_replicated_files: u64,
+}
+
+/// A Scrub that ran: when, and what it found.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LastScrub {
+    pub at: SystemTime,
+    pub report: ScrubReport,
 }
 
 /// How to remove a Storage Account that still holds Replicas.

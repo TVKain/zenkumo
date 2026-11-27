@@ -27,18 +27,36 @@ const DAV: &str = "/dav";
 /// The longest a wrong Passphrase makes the next unlock attempt wait.
 const MAX_UNLOCK_DELAY: Duration = Duration::from_secs(60);
 
+/// How an Instance is run.
+pub struct Options {
+    /// Unlock at startup with this, unattended, instead of waiting for a
+    /// Device to.
+    pub passphrase: Option<String>,
+    /// How often Scrub runs while unlocked.
+    pub scrub_every: Duration,
+    /// How often the Instance retries Unavailable Storage Accounts, checks
+    /// whether Scrub is due, and Repairs what is Under-replicated.
+    pub check_every: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            passphrase: None,
+            scrub_every: Duration::from_hours(7 * 24),
+            check_every: Duration::from_mins(5),
+        }
+    }
+}
+
 /// Serves the Virtual Drive in `home` on `listener` until the process
-/// stops. It starts locked, whatever state it was last left in, unless it
-/// is given the `passphrase` to unlock with unattended.
-pub fn serve(
-    home: &Path,
-    listener: TcpListener,
-    passphrase: Option<&str>,
-) -> zenkumo_core::Result<()> {
+/// stops. It starts locked, whatever state it was last left in, unless
+/// `options` give the Passphrase to unlock with unattended.
+pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_core::Result<()> {
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
-    let phase = match passphrase {
+    let phase = match &options.passphrase {
         Some(passphrase) => Phase::Unlocked(unlocked(locked.unlock(passphrase)?)),
         None => Phase::Locked(locked),
     };
@@ -74,6 +92,11 @@ pub fn serve(
         .block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener)?;
             tokio::spawn(snapshot_when_due(Arc::clone(&instance)));
+            tokio::spawn(look_after(
+                Arc::clone(&instance),
+                options.scrub_every,
+                options.check_every,
+            ));
             axum::serve(listener, app)
                 .with_graceful_shutdown(stop_requested())
                 .await?;
@@ -107,6 +130,64 @@ async fn snapshot_when_due(instance: Arc<Instance>) {
             });
         })
         .await;
+    }
+}
+
+/// Looks after the drive while it is unlocked: every `check_every`, uses
+/// Storage Accounts that are reachable again, runs Scrub once it has not
+/// for `scrub_every`, and Repairs whatever is Under-replicated.
+async fn look_after(instance: Arc<Instance>, scrub_every: Duration, check_every: Duration) {
+    let mut ticks = tokio::time::interval(check_every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let instance = Arc::clone(&instance);
+        let _ = tokio::task::spawn_blocking(move || {
+            on_unlocked(&instance, |drive| {
+                check(drive, scrub_every);
+                true
+            });
+        })
+        .await;
+    }
+}
+
+/// One round of [`look_after`]. Problems are reported, and tried again
+/// next round.
+fn check(drive: &mut Drive, scrub_every: Duration) {
+    let back = drive.reconnect_unavailable();
+    if back > 0 {
+        eprintln!("zenkumo: {back} Unavailable Storage Account(s) can be reached again");
+    }
+    let scrub_due = match drive.last_scrub() {
+        Ok(None) => true,
+        // A last Scrub in the future means the clock moved back: scrub.
+        Ok(Some(last)) => last.at.elapsed().map_or(true, |since| since >= scrub_every),
+        Err(e) => {
+            eprintln!("zenkumo: warning: {e}");
+            false
+        }
+    };
+    if scrub_due {
+        match drive.scrub() {
+            Ok(r) => eprintln!(
+                "zenkumo: Scrub checked {} Replica(s): {} missing, {} corrupt, {} skipped",
+                r.checked, r.missing, r.corrupt, r.skipped
+            ),
+            Err(e) => eprintln!("zenkumo: warning: Scrub failed: {e}"),
+        }
+    }
+    match drive.under_replicated_files() {
+        Ok(0) => {}
+        Ok(_) => match drive.repair() {
+            Ok(r) if r.replicas_added + r.replicas_removed > 0 => eprintln!(
+                "zenkumo: Repair added {} Replica(s), removed {}",
+                r.replicas_added, r.replicas_removed
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("zenkumo: warning: Repair failed: {e}"),
+        },
+        Err(e) => eprintln!("zenkumo: warning: {e}"),
     }
 }
 
@@ -349,6 +430,7 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
         Ok(Json(Status {
             replication_factor: drive.replication_factor()?.get(),
             under_replicated_files: drive.under_replicated_files()?,
+            last_scrub: drive.last_scrub()?,
         }))
     })
     .await

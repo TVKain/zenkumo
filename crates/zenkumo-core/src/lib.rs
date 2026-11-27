@@ -21,8 +21,8 @@ pub use drive::accounts::{
 pub use drive::devices::{DeviceToken, LockedDrive};
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
 pub use drive::{
-    CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, Removal, RemovalReport,
-    RepairReport, ReplicationFactor, ScrubReport, Stat,
+    CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, LastScrub, Removal,
+    RemovalReport, RepairReport, ReplicationFactor, ScrubReport, Stat,
 };
 pub use error::{Error, Result};
 pub use home_lock::{LocalWriteLock, ServingLock};

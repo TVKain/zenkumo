@@ -335,6 +335,22 @@ impl Drive {
         Ok(())
     }
 
+    /// Tries again to reach each Storage Account whose storage could not
+    /// be reached when the drive was opened. Returns how many now can be.
+    pub fn reconnect_unavailable(&mut self) -> u64 {
+        let mut back = 0;
+        for account in &mut self.accounts {
+            if account.lost || account.provider.is_ok() {
+                continue;
+            }
+            if let Ok(provider) = connect(&account.settings.login, Connect::ExistingOnly) {
+                account.provider = Ok(provider);
+                back += 1;
+            }
+        }
+        back
+    }
+
     /// Every Storage Account, in the order they were added.
     pub fn storage_accounts(&self) -> Result<Vec<StorageAccountInfo>> {
         self.accounts

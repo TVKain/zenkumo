@@ -3,6 +3,7 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -10,8 +11,8 @@ use zenkumo_core::{
     BotToken, DeviceToken, Drive, Entry, InitOptions, KdfCost, LocalWriteLock, Login,
     ReplicationFactor, RestoreOptions, StorageAccountState,
 };
-use zenkumo_instance::Client;
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
+use zenkumo_instance::{Client, Status};
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
@@ -95,6 +96,13 @@ enum Command {
         /// Device needed. Whoever takes the box then has every file.
         #[arg(long, env = "ZENKUMO_PASSPHRASE_FILE")]
         passphrase_file: Option<PathBuf>,
+        /// How often to Scrub while unlocked, like 7d or 12h.
+        #[arg(long, value_parser = parse_duration, default_value = "7d")]
+        scrub_every: Duration,
+        /// How often to retry Unavailable Storage Accounts, see whether
+        /// Scrub is due, and Repair what is Under-replicated.
+        #[arg(long, value_parser = parse_duration, default_value = "5m")]
+        check_every: Duration,
     },
     /// Unlock the Instance with the Passphrase, from a Device.
     Unlock,
@@ -253,9 +261,22 @@ fn run(cli: Cli) -> Result<()> {
         listen,
         allow_plain_http,
         passphrase_file,
+        scrub_every,
+        check_every,
     } = cli.command
     {
-        return serve(&home, listen, allow_plain_http, passphrase_file.as_deref());
+        let options = zenkumo_instance::Options {
+            passphrase: None,
+            scrub_every,
+            check_every,
+        };
+        return serve(
+            &home,
+            listen,
+            allow_plain_http,
+            passphrase_file.as_deref(),
+            options,
+        );
     }
     if let Command::Unlock = cli.command {
         bail!("`unlock` works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
@@ -341,11 +362,7 @@ fn on_instance(url: &str, command: &Command) -> Result<()> {
             instance.revoke_device(name)?;
             println!("Revoked Device {name}.");
         }
-        Command::Status => {
-            let status = instance.status()?;
-            println!("Replication Factor: {}", status.replication_factor);
-            println!("Under-replicated files: {}", status.under_replicated_files);
-        }
+        Command::Status => print_status(&instance.status()?),
         Command::Put { .. }
         | Command::Get { .. }
         | Command::Ls { .. }
@@ -365,13 +382,14 @@ fn serve(
     listen: SocketAddr,
     allow_plain_http: bool,
     passphrase_file: Option<&Path>,
+    mut options: zenkumo_instance::Options,
 ) -> Result<()> {
     if !listen.ip().is_loopback() && !allow_plain_http {
         bail!(
             "{listen} is reachable beyond this machine, and the Instance serves plain HTTP; put TLS in front of it (a reverse proxy, or a private network such as Tailscale) and pass --allow-plain-http, or listen on 127.0.0.1"
         );
     }
-    let passphrase = passphrase_file
+    options.passphrase = passphrase_file
         .map(|file| {
             eprintln!(
                 "zenkumo: warning: unlocking unattended from {}; whoever steals this box can read every file",
@@ -386,7 +404,7 @@ fn serve(
         TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
     println!("Listening on http://{}", listener.local_addr()?);
     io::stdout().flush()?;
-    zenkumo_instance::serve(home, listener, passphrase.as_deref())?;
+    zenkumo_instance::serve(home, listener, &options)?;
     Ok(())
 }
 
@@ -475,13 +493,11 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         }
         Command::Mv { from, to } => drive.mv(&from, &to)?,
         Command::Rm { path } => drive.rm(&path)?,
-        Command::Status => {
-            println!("Replication Factor: {}", drive.replication_factor()?);
-            println!(
-                "Under-replicated files: {}",
-                drive.under_replicated_files()?
-            );
-        }
+        Command::Status => print_status(&Status {
+            replication_factor: drive.replication_factor()?.get(),
+            under_replicated_files: drive.under_replicated_files()?,
+            last_scrub: drive.last_scrub()?,
+        }),
     }
     Ok(())
 }
@@ -629,6 +645,37 @@ fn print_done(done: Done) -> Result<()> {
     Ok(())
 }
 
+fn print_status(status: &Status) {
+    println!("Replication Factor: {}", status.replication_factor);
+    println!("Under-replicated files: {}", status.under_replicated_files);
+    match &status.last_scrub {
+        None => println!("Last Scrub: never"),
+        Some(last) => {
+            let r = &last.report;
+            println!(
+                "Last Scrub: {}: checked {} Replica(s): {} missing, {} corrupt, {} skipped.",
+                ago(last.at),
+                r.checked,
+                r.missing,
+                r.corrupt,
+                r.skipped
+            );
+        }
+    }
+}
+
+/// How long ago `at` was, roughly, like `3 hours ago`.
+fn ago(at: SystemTime) -> String {
+    let secs = at.elapsed().map_or(0, |d| d.as_secs());
+    let (n, unit) = match secs {
+        0..60 => return "just now".to_owned(),
+        60..3600 => (secs / 60, "minute"),
+        3600..86_400 => (secs / 3600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
 fn print_under_replicated(files: u64) {
     if files > 0 {
         println!("{files} file(s) Under-replicated; run `zenkumo repair`.");
@@ -713,6 +760,31 @@ fn parse_size(text: &str) -> Result<u64, String> {
     let bytes =
         whole * u128::from(multiplier) + fraction_value * u128::from(multiplier) / fraction_scale;
     u64::try_from(bytes).map_err(|_| invalid())
+}
+
+/// Parses durations like `45s`, `5m`, `12h`, `7d` or `2w`.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let invalid = || format!("{text:?} is not a duration, like 30s, 5m, 12h or 7d");
+    let n: u64 = number.parse().map_err(|_| invalid())?;
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => return Err(invalid()),
+    };
+    if n == 0 {
+        return Err(format!("{text:?} is too short; it must be more than 0"));
+    }
+    n.checked_mul(seconds)
+        .map(Duration::from_secs)
+        .ok_or_else(invalid)
 }
 
 /// Formats bytes with decimal units: `46 B`, `2.0 kB`, `1.5 MB`.

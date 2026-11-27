@@ -13,4 +13,4 @@ mod webdav;
 
 pub use api::Status;
 pub use client::{Client, ClientError};
-pub use server::serve;
+pub use server::{Options, serve};

@@ -1,6 +1,7 @@
 //! What the Instance and a Device say to each other over HTTP.
 
 use serde::{Deserialize, Serialize};
+use zenkumo_core::LastScrub;
 
 pub const UNLOCK: &str = "/api/unlock";
 pub const STATUS: &str = "/api/status";
@@ -20,6 +21,7 @@ pub struct UnlockRequest {
 pub struct Status {
     pub replication_factor: u32,
     pub under_replicated_files: u64,
+    pub last_scrub: Option<LastScrub>,
 }
 
 /// Why the Instance refused a request, in words for the user.

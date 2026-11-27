@@ -35,6 +35,11 @@ impl Fixture {
         Fixture { tmp, drive }
     }
 
+    /// Opens the drive afresh, as after a restart.
+    pub fn reopen(&mut self) {
+        self.drive = Drive::open(&self.tmp.path().join("home"), "correct horse").unwrap();
+    }
+
     pub fn dir(&self, name: &str) -> PathBuf {
         self.tmp.path().join(name)
     }
