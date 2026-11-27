@@ -89,6 +89,12 @@ pub enum Error {
         "each Chunk needs {needed} Replica(s) on distinct Storage Accounts, but only {found} Storage Account(s) can take one; add Storage Accounts or lower the Replication Factor"
     )]
     NoRoom { needed: u32, found: u32 },
+    #[error(
+        "the Instance at {0} serves this drive, and is its only writer; make this change from a Device with --instance {0}, or stop the Instance"
+    )]
+    Served(String),
+    #[error("cannot serve {0}: an Instance already serves it, or a local command is writing to it")]
+    HomeInUse(String),
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error("catalog error: {0}")]
