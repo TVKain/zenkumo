@@ -86,6 +86,15 @@ enum Command {
         /// Address to listen on.
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: SocketAddr,
+        /// Serve plain HTTP on an address beyond this machine. Without TLS
+        /// from a reverse proxy or a private network such as Tailscale,
+        /// anyone on the way can read the files and the Passphrase.
+        #[arg(long)]
+        allow_plain_http: bool,
+        /// Unlock at startup with the Passphrase in this file, with no
+        /// Device needed. Whoever takes the box then has every file.
+        #[arg(long, env = "ZENKUMO_PASSPHRASE_FILE")]
+        passphrase_file: Option<PathBuf>,
     },
     /// Unlock the Instance with the Passphrase, from a Device.
     Unlock,
@@ -240,8 +249,13 @@ fn run(cli: Cli) -> Result<()> {
         return on_instance(&url, &cli.command);
     }
     let home = home(cli.home)?;
-    if let Command::Serve { listen } = cli.command {
-        return serve(&home, listen);
+    if let Command::Serve {
+        listen,
+        allow_plain_http,
+        passphrase_file,
+    } = cli.command
+    {
+        return serve(&home, listen, allow_plain_http, passphrase_file.as_deref());
     }
     if let Command::Unlock = cli.command {
         bail!("`unlock` works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
@@ -336,12 +350,33 @@ fn on_instance(url: &str, command: &Command) -> Result<()> {
     Ok(())
 }
 
-fn serve(home: &Path, listen: SocketAddr) -> Result<()> {
+fn serve(
+    home: &Path,
+    listen: SocketAddr,
+    allow_plain_http: bool,
+    passphrase_file: Option<&Path>,
+) -> Result<()> {
+    if !listen.ip().is_loopback() && !allow_plain_http {
+        bail!(
+            "{listen} is reachable beyond this machine, and the Instance serves plain HTTP; put TLS in front of it (a reverse proxy, or a private network such as Tailscale) and pass --allow-plain-http, or listen on 127.0.0.1"
+        );
+    }
+    let passphrase = passphrase_file
+        .map(|file| {
+            eprintln!(
+                "zenkumo: warning: unlocking unattended from {}; whoever steals this box can read every file",
+                file.display()
+            );
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("cannot read the Passphrase from {}", file.display()))?;
+            anyhow::Ok(text.trim_end_matches(['\n', '\r']).to_owned())
+        })
+        .transpose()?;
     let listener =
         TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
     println!("Listening on http://{}", listener.local_addr()?);
     io::stdout().flush()?;
-    zenkumo_instance::serve(home, listener)?;
+    zenkumo_instance::serve(home, listener, passphrase.as_deref())?;
     Ok(())
 }
 
