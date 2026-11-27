@@ -19,6 +19,7 @@ pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
 pub use drive::devices::{DeviceToken, LockedDrive};
+pub use drive::pinned::PinnedFile;
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, LastScrub, Removal,

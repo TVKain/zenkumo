@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod devices;
 pub mod passphrase;
+pub mod pinned;
 pub mod snapshots;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -106,6 +107,8 @@ pub struct Drive {
     /// Changes not yet in a Catalog Snapshot, when snapshots are deferred.
     unsnapshotted: Option<snapshots::Unsnapshotted>,
     defer_snapshots: bool,
+    /// The blobs of files being read as they were, kept from garbage.
+    pins: pinned::Pins,
     /// When tests say changes happen.
     #[cfg(test)]
     test_now: Option<std::time::Instant>,
@@ -256,6 +259,7 @@ impl Drive {
             snapshot_problem: None,
             unsnapshotted: None,
             defer_snapshots: false,
+            pins: pinned::Pins::default(),
             #[cfg(test)]
             test_now: None,
         })
@@ -333,48 +337,9 @@ impl Drive {
     /// Streams `len` bytes of the file at `path`, from `offset`, into `out`,
     /// fetching only the Chunks that cover them. A range running past the
     /// end of the file stops there. Returns the number of bytes written.
-    pub fn get_range(&self, path: &str, offset: u64, len: u64, mut out: impl Write) -> Result<u64> {
-        const C: u64 = CHUNK_SIZE as u64;
-        let path = normalise(path)?;
-        let Some(file) = self.catalog.file(&path)? else {
-            return Err(if self.catalog.is_folder(&path)? {
-                Error::IsAFolder(path)
-            } else {
-                Error::NotFound(path)
-            });
-        };
-        let end = offset.saturating_add(len).min(file.size);
-        let mut written = 0u64;
-        if offset < end {
-            // Every Chunk but the last holds exactly CHUNK_SIZE bytes.
-            for index in offset / C..=(end - 1) / C {
-                let integrity = || Error::Integrity {
-                    path: path.clone(),
-                    index,
-                };
-                let chunk = usize::try_from(index)
-                    .ok()
-                    .and_then(|i| file.chunks.get(i))
-                    .ok_or_else(integrity)?;
-                let plain = self
-                    .read_chunk(&chunk.id, &chunk.holders)
-                    .map_err(|failure| failure.for_chunk(path.clone(), index))?
-                    .plain;
-                let start = index * C;
-                if plain.len() as u64 != C.min(file.size - start) {
-                    return Err(integrity());
-                }
-                let from =
-                    usize::try_from(offset.saturating_sub(start)).map_err(|_| integrity())?;
-                let to = usize::try_from(end - start)
-                    .map_err(|_| integrity())?
-                    .min(plain.len());
-                out.write_all(&plain[from..to])?;
-                written += (to - from) as u64;
-            }
-        }
-        out.flush()?;
-        Ok(written)
+    pub fn get_range(&self, path: &str, offset: u64, len: u64, out: impl Write) -> Result<u64> {
+        let file = self.pin(path)?;
+        self.get_pinned(&file, offset, len, out)
     }
 
     /// Lists the files and folders directly inside `folder`.
@@ -915,6 +880,10 @@ impl Drive {
         };
         let mut owned_by_us = HashMap::new();
         for g in garbage {
+            // Still being read: deleted with a later change's garbage.
+            if self.pins.holds(&g.blob_id) {
+                continue;
+            }
             let Some(account) = self.storage_account(g.account_id) else {
                 continue;
             };

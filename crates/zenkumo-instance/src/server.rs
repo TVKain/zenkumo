@@ -114,9 +114,9 @@ pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_c
 
 /// A drive the Instance serves: its changes are batched into Catalog
 /// Snapshots instead of each storing one.
-fn unlocked(mut drive: Drive) -> Drive {
+fn unlocked(mut drive: Drive) -> Box<Drive> {
     drive.defer_snapshots();
-    drive
+    Box::new(drive)
 }
 
 /// Stores a Catalog Snapshot whenever the batched changes call for one.
@@ -237,7 +237,7 @@ pub(crate) struct Instance {
 
 pub(crate) enum Phase {
     Locked(LockedDrive),
-    Unlocked(Drive),
+    Unlocked(Box<Drive>),
 }
 
 impl Instance {
