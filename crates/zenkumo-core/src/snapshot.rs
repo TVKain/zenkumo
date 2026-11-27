@@ -39,8 +39,7 @@ fn part_blob(slot: u64, index: u32) -> String {
 /// A Catalog Snapshot encrypted and ready to upload to any number of
 /// Storage Accounts.
 pub struct Sealed {
-    seq: u64,
-    header: Vec<u8>,
+    header: Header,
     parts: Vec<Vec<u8>>,
 }
 
@@ -65,17 +64,21 @@ fn seal_in_parts(
         .zip(pieces)
         .map(|(index, piece)| key.seal_snapshot_part(SnapshotPart { seq, index, parts }, piece))
         .collect();
-    let header = Header {
-        seq,
-        parts,
-        locked_master_key: locked.clone(),
-    };
-    let mut header_bytes = MAGIC.to_vec();
-    header_bytes.extend(serde_json::to_vec(&header).expect("a header serialises"));
     Sealed {
-        seq,
-        header: header_bytes,
+        header: Header {
+            seq,
+            parts,
+            locked_master_key: locked.clone(),
+        },
         parts: sealed_parts,
+    }
+}
+
+impl Header {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(serde_json::to_vec(self).expect("a header serialises"));
+        bytes
     }
 }
 
@@ -84,8 +87,12 @@ impl Sealed {
     /// one kept there. Every part is bound to its snapshot's number, so an
     /// interrupted upload leaves a slot that fails to decrypt and is passed
     /// over.
+    ///
+    /// The snapshots kept in the other slots are relocked to carry this
+    /// one's locked Master Key, so after a Passphrase change none of them
+    /// opens with the old Passphrase.
     pub fn upload(&self, provider: &dyn Provider) -> Result<(), ProviderError> {
-        let slot = self.seq % KEPT;
+        let slot = self.header.seq % KEPT;
         let old_parts = read_header(provider, slot)?.parts();
         let mut index = 0;
         for part in &self.parts {
@@ -95,7 +102,17 @@ impl Sealed {
         for stale in index..old_parts {
             provider.delete_blob(&part_blob(slot, stale))?;
         }
-        provider.put_blob(&header_blob(slot), &self.header)
+        provider.put_blob(&header_blob(slot), &self.header.encode())?;
+        let locked = &self.header.locked_master_key;
+        for other in (0..KEPT).filter(|&s| s != slot) {
+            if let Slot::Snapshot(mut kept) = read_header(provider, other)?
+                && kept.locked_master_key != *locked
+            {
+                kept.locked_master_key = locked.clone();
+                provider.put_blob(&header_blob(other), &kept.encode())?;
+            }
+        }
+        Ok(())
     }
 }
 

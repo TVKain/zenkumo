@@ -1,6 +1,7 @@
 //! The Virtual Drive: Put, Get, List, Move and Delete over Storage Accounts.
 
 pub mod accounts;
+pub mod passphrase;
 pub mod snapshots;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

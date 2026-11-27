@@ -44,6 +44,9 @@ enum Command {
     /// Show or change the drive's settings.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Manage the Passphrase that unlocks the drive.
+    #[command(subcommand)]
+    Passphrase(PassphraseCommand),
     /// Manage the Storage Accounts the drive stores its data on.
     #[command(subcommand)]
     Account(AccountCommand),
@@ -69,6 +72,13 @@ enum Command {
     /// Make new Replicas until every Chunk meets the Replication Factor, and
     /// remove extras. Exits with an error while files stay Under-replicated.
     Repair,
+}
+
+#[derive(Subcommand)]
+enum PassphraseCommand {
+    /// Lock the drive under a new Passphrase. Nothing stored is re-uploaded;
+    /// the old Passphrase stops working, including on Catalog Snapshots.
+    Change,
 }
 
 #[derive(Subcommand)]
@@ -171,7 +181,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<()> {
     let home = home(cli.home)?;
     if let Command::Init { replication_factor } = cli.command {
-        let passphrase = new_passphrase()?;
+        let passphrase = new_passphrase("ZENKUMO_PASSPHRASE")?;
         Drive::init(
             &home,
             &InitOptions {
@@ -238,6 +248,10 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             factor: Some(factor),
         }) => drive.set_replication_factor(factor)?,
         Command::Account(command) => account(drive, command)?,
+        Command::Passphrase(PassphraseCommand::Change) => {
+            drive.change_passphrase(&new_passphrase("ZENKUMO_NEW_PASSPHRASE")?)?;
+            println!("Changed the Passphrase.");
+        }
         Command::Put { source, path } => {
             if source == Path::new("-") {
                 drive.put(&path, io::stdin().lock())?;
@@ -536,8 +550,10 @@ fn passphrase(prompt: &str) -> Result<String> {
     Ok(rpassword::prompt_password(prompt)?)
 }
 
-fn new_passphrase() -> Result<String> {
-    if let Ok(p) = std::env::var("ZENKUMO_PASSPHRASE") {
+/// Asks for a Passphrase twice, unless the environment variable `env`
+/// gives it.
+fn new_passphrase(env: &str) -> Result<String> {
+    if let Ok(p) = std::env::var(env) {
         return Ok(p);
     }
     eprintln!("Choose a Passphrase. If you forget it, the drive cannot be recovered.");
