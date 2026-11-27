@@ -1,14 +1,17 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use zenkumo_core::DeviceToken;
 use zenkumo_core::{
     BotToken, Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
     ReplicationFactor, RestoreOptions, StorageAccountEdit, StorageAccountState, Takeover,
 };
+use zenkumo_instance::Client;
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
@@ -18,6 +21,11 @@ struct Cli {
     /// Defaults to the `ZENKUMO_HOME` environment variable, then the platform data folder.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
+    /// URL of the Zenkumo Instance to work with from this Device, instead
+    /// of the drive in the home folder. The Device Token is read from the
+    /// `ZENKUMO_DEVICE_TOKEN` environment variable, or asked for.
+    #[arg(long, global = true, env = "ZENKUMO_INSTANCE")]
+    instance: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -72,6 +80,24 @@ enum Command {
     /// Make new Replicas until every Chunk meets the Replication Factor, and
     /// remove extras. Exits with an error while files stay Under-replicated.
     Repair,
+    /// Run this Zenkumo Instance as a service that Devices reach over the
+    /// network. It starts locked: unlock it from a Device with `zenkumo unlock`.
+    Serve {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        listen: SocketAddr,
+    },
+    /// Unlock the Instance with the Passphrase, from a Device.
+    Unlock,
+    /// Manage the Devices allowed to reach this Instance.
+    #[command(subcommand)]
+    Device(DeviceCommand),
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    /// Allow a new Device, and show its Device Token once.
+    Add { name: String },
 }
 
 #[derive(Subcommand)]
@@ -206,7 +232,16 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Some(url) = cli.instance {
+        return on_instance(&url, &cli.command);
+    }
     let home = home(cli.home)?;
+    if let Command::Serve { listen } = cli.command {
+        return serve(&home, listen);
+    }
+    if let Command::Unlock = cli.command {
+        bail!("`unlock` works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
+    }
     if let Command::Init { replication_factor } = cli.command {
         let passphrase = new_passphrase(PASSPHRASE_ENV)?;
         Drive::init(
@@ -230,6 +265,39 @@ fn run(cli: Cli) -> Result<()> {
     let result = command(&mut drive, cli.command);
     warn_of_snapshot_problem(&drive);
     result
+}
+
+/// Runs `command` on the Instance at `url`, from this Device.
+fn on_instance(url: &str, command: &Command) -> Result<()> {
+    let token = match std::env::var(DEVICE_TOKEN_ENV) {
+        Ok(token) => token,
+        Err(_) => rpassword::prompt_password("Device Token: ")?,
+    };
+    let instance = Client::new(url, DeviceToken::new(token));
+    match command {
+        Command::Unlock => {
+            instance.unlock(&passphrase("Passphrase: ")?)?;
+            println!("Unlocked the Instance at {url}.");
+        }
+        Command::Status => {
+            let status = instance.status()?;
+            println!("Replication Factor: {}", status.replication_factor);
+            println!("Under-replicated files: {}", status.under_replicated_files);
+        }
+        _ => bail!(
+            "this command does not work on an Instance yet; unset ZENKUMO_INSTANCE to use the drive on this machine"
+        ),
+    }
+    Ok(())
+}
+
+fn serve(home: &Path, listen: SocketAddr) -> Result<()> {
+    let listener =
+        TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
+    println!("Listening on http://{}", listener.local_addr()?);
+    io::stdout().flush()?;
+    zenkumo_instance::serve(home, listener)?;
+    Ok(())
 }
 
 fn restore(home: &Path, provider: ProviderKind, login: LoginArgs) -> Result<()> {
@@ -263,7 +331,18 @@ fn warn_of_snapshot_problem(drive: &Drive) {
 
 fn command(drive: &mut Drive, command: Command) -> Result<()> {
     match command {
-        Command::Init { .. } | Command::Restore { .. } => unreachable!("handled before opening"),
+        Command::Init { .. }
+        | Command::Restore { .. }
+        | Command::Serve { .. }
+        | Command::Unlock => {
+            unreachable!("handled before opening")
+        }
+        Command::Device(DeviceCommand::Add { name }) => {
+            let token = drive.add_device(&name)?;
+            println!("Added Device {name}.");
+            println!("Device Token: {}", token.expose());
+            println!("Keep it secret: it is shown only this once.");
+        }
         Command::Snapshot => {
             drive.snapshot()?;
             println!("Stored a Catalog Snapshot on every Storage Account.");
@@ -574,6 +653,8 @@ const PASSPHRASE_ENV: &str = "ZENKUMO_PASSPHRASE";
 /// Gives the Discord bot token without a prompt, keeping it out of the
 /// shell's history.
 const DISCORD_TOKEN_ENV: &str = "ZENKUMO_DISCORD_TOKEN";
+/// Gives this Device's Device Token without a prompt.
+const DEVICE_TOKEN_ENV: &str = "ZENKUMO_DEVICE_TOKEN";
 /// Gives the new Passphrase for `passphrase change` without a prompt.
 const NEW_PASSPHRASE_ENV: &str = "ZENKUMO_NEW_PASSPHRASE";
 
