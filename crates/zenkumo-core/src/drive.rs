@@ -102,6 +102,12 @@ pub struct Drive {
     accounts: Vec<StorageAccount>,
     /// Why the last change's Catalog Snapshot was not stored everywhere.
     snapshot_problem: Option<Error>,
+    /// Changes not yet in a Catalog Snapshot, when snapshots are deferred.
+    unsnapshotted: Option<snapshots::Unsnapshotted>,
+    defer_snapshots: bool,
+    /// When tests say changes happen.
+    #[cfg(test)]
+    test_now: Option<std::time::Instant>,
 }
 
 /// A Storage Account Put may place Replicas on, and how much more it may
@@ -246,6 +252,10 @@ impl Drive {
             catalog,
             key,
             snapshot_problem: None,
+            unsnapshotted: None,
+            defer_snapshots: false,
+            #[cfg(test)]
+            test_now: None,
         })
     }
 

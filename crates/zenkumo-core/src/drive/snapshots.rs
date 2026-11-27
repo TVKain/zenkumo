@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::accounts::Ownership;
 use super::{CATALOG_FILE, Drive, accounts};
@@ -29,11 +30,68 @@ pub struct RestoreReport {
     pub not_taken_over: Vec<String>,
 }
 
+/// When a Drive with deferred snapshots stores one: once changes have
+/// stopped for `quiet`, or `at_most` after the first unsnapshotted change
+/// while they keep coming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotSchedule {
+    pub quiet: Duration,
+    pub at_most: Duration,
+}
+
+impl Default for SnapshotSchedule {
+    fn default() -> Self {
+        SnapshotSchedule {
+            quiet: Duration::from_secs(30),
+            at_most: Duration::from_mins(5),
+        }
+    }
+}
+
+/// Changes made since the last Catalog Snapshot: when the first and the
+/// latest were made.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Unsnapshotted {
+    first: Instant,
+    latest: Instant,
+}
+
 impl Drive {
+    /// From now on, changes do not each store a Catalog Snapshot: they are
+    /// batched, and stored by [`Drive::snapshot_if_due`] or
+    /// [`Drive::snapshot_pending`]. For a long-running Instance.
+    pub fn defer_snapshots(&mut self) {
+        self.defer_snapshots = true;
+    }
+
+    /// Stores a Catalog Snapshot if changes are waiting for one and
+    /// `schedule` says it is time. Returns whether it did.
+    pub fn snapshot_if_due(&mut self, schedule: &SnapshotSchedule, now: Instant) -> bool {
+        let due = self.unsnapshotted.is_some_and(|u| {
+            now.saturating_duration_since(u.latest) >= schedule.quiet
+                || now.saturating_duration_since(u.first) >= schedule.at_most
+        });
+        if due {
+            self.snapshot_problem = self.snapshot().err();
+        }
+        due
+    }
+
+    /// Stores a Catalog Snapshot if any change is waiting for one, as at
+    /// shutdown. Returns whether it did.
+    pub fn snapshot_pending(&mut self) -> bool {
+        let pending = self.unsnapshotted.is_some();
+        if pending {
+            self.snapshot_problem = self.snapshot().err();
+        }
+        pending
+    }
+
     /// Uploads a fresh Catalog Snapshot to every Storage Account this
     /// Instance owns. Fails, naming them, if any could not store it; those
     /// that did keep it.
     pub fn snapshot(&mut self) -> Result<()> {
+        self.unsnapshotted = None;
         self.take_over_pending_storage_accounts()?;
         let seq = self.catalog.next_snapshot_seq()?;
         let catalog = self.catalog.serialize()?;
@@ -60,7 +118,16 @@ impl Drive {
     /// Snapshot. A failure does not undo the change; it is kept for
     /// [`Drive::snapshot_problem`].
     pub(super) fn snapshot_after_change(&mut self) {
-        self.snapshot_problem = self.snapshot().err();
+        #[cfg(test)]
+        let at = self.test_now.unwrap_or_else(Instant::now);
+        #[cfg(not(test))]
+        let at = Instant::now();
+        if self.defer_snapshots {
+            let first = self.unsnapshotted.map_or(at, |u| u.first);
+            self.unsnapshotted = Some(Unsnapshotted { first, latest: at });
+        } else {
+            self.snapshot_problem = self.snapshot().err();
+        }
     }
 
     /// Why the Catalog Snapshot after the last change could not be stored
@@ -285,6 +352,96 @@ mod tests {
     use super::*;
     use crate::crypto::KdfCost;
     use crate::provider::LocalDirProvider;
+    use crate::{InitOptions, NewStorageAccount, ReplicationFactor, Takeover};
+
+    /// A drive with one Storage Account and deferred snapshots, and a way
+    /// to count the snapshots it has stored.
+    fn deferring_drive(tmp: &tempfile::TempDir) -> Drive {
+        let mut drive = Drive::init(
+            &tmp.path().join("home"),
+            &InitOptions {
+                passphrase: "pw".into(),
+                kdf: KdfCost::Testing,
+                replication_factor: ReplicationFactor::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+        drive
+            .add_storage_account(
+                NewStorageAccount::new(
+                    "a",
+                    Login::LocalDir {
+                        path: tmp.path().join("a"),
+                    },
+                ),
+                Takeover::Refuse,
+            )
+            .unwrap();
+        drive.defer_snapshots();
+        drive
+    }
+
+    fn snapshots_stored(drive: &Drive) -> u64 {
+        drive.catalog.snapshots_sealed()
+    }
+
+    const SCHEDULE: SnapshotSchedule = SnapshotSchedule {
+        quiet: Duration::from_secs(30),
+        at_most: Duration::from_secs(300),
+    };
+
+    #[test]
+    fn a_burst_of_changes_is_one_snapshot_once_they_stop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut drive = deferring_drive(&tmp);
+        let before = snapshots_stored(&drive);
+        let t0 = Instant::now();
+        for (i, name) in ["/a", "/b", "/c", "/d"].into_iter().enumerate() {
+            drive.test_now = Some(t0 + Duration::from_secs(i as u64));
+            drive.mkdir(name).unwrap();
+        }
+        assert_eq!(snapshots_stored(&drive), before);
+
+        let last = t0 + Duration::from_secs(3);
+        assert!(!drive.snapshot_if_due(&SCHEDULE, last + Duration::from_secs(29)));
+        assert!(drive.snapshot_if_due(&SCHEDULE, last + Duration::from_secs(30)));
+        assert_eq!(snapshots_stored(&drive), before + 1);
+        // Nothing has changed since.
+        assert!(!drive.snapshot_if_due(&SCHEDULE, last + Duration::from_secs(600)));
+        assert_eq!(snapshots_stored(&drive), before + 1);
+    }
+
+    #[test]
+    fn changes_that_never_stop_are_still_snapshotted_every_few_minutes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut drive = deferring_drive(&tmp);
+        let before = snapshots_stored(&drive);
+        let t0 = Instant::now();
+        let mut stored = 0;
+        // A change every 10s for 11 minutes: never 30s quiet.
+        for tick in 0..66u64 {
+            let now = t0 + Duration::from_secs(tick * 10);
+            drive.test_now = Some(now);
+            drive.mkdir(&format!("/f{tick}")).unwrap();
+            if drive.snapshot_if_due(&SCHEDULE, now) {
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, 2);
+        assert_eq!(snapshots_stored(&drive), before + 2);
+    }
+
+    #[test]
+    fn pending_changes_are_snapshotted_on_request_and_only_if_any() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut drive = deferring_drive(&tmp);
+        let before = snapshots_stored(&drive);
+        assert!(!drive.snapshot_pending());
+        drive.mkdir("/x").unwrap();
+        assert!(drive.snapshot_pending());
+        assert!(!drive.snapshot_pending());
+        assert_eq!(snapshots_stored(&drive), before + 1);
+    }
 
     #[test]
     fn a_snapshot_that_is_not_a_catalog_fails_the_restore_and_leaves_nothing() {

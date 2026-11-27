@@ -1,6 +1,7 @@
 //! The Instance's side: it starts locked, and serves a Device only once
 //! that Device's Device Token is recognised and the drive is unlocked.
 
+use std::io;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,7 +15,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use dav_server::DavHandler;
 use dav_server::fakels::FakeLs;
-use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock};
+use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock, SnapshotSchedule};
 
 use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
 use crate::webdav::DriveFs;
@@ -37,7 +38,7 @@ pub fn serve(
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
     let phase = match passphrase {
-        Some(passphrase) => Phase::Unlocked(locked.unlock(passphrase)?),
+        Some(passphrase) => Phase::Unlocked(unlocked(locked.unlock(passphrase)?)),
         None => Phase::Locked(locked),
     };
     let instance = Arc::new(Instance {
@@ -59,16 +60,84 @@ pub fn serve(
         .route(DAV, any(webdav))
         .route(&format!("{DAV}/"), any(webdav))
         .route(&format!("{DAV}/{{*path}}"), any(webdav))
-        .with_state(Arc::new(App { instance, dav }));
+        .with_state(Arc::new(App {
+            instance: Arc::clone(&instance),
+            dav,
+        }));
     listener.set_nonblocking(true)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()?
         .block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener)?;
-            axum::serve(listener, app).await
+            tokio::spawn(snapshot_when_due(Arc::clone(&instance)));
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stop_requested())
+                .await?;
+            // Changes not yet in a Catalog Snapshot go into one now.
+            let instance = Arc::clone(&instance);
+            tokio::task::spawn_blocking(move || on_unlocked(&instance, Drive::snapshot_pending))
+                .await
+                .map_err(io::Error::other)?;
+            io::Result::Ok(())
         })?;
     Ok(())
+}
+
+/// A drive the Instance serves: its changes are batched into Catalog
+/// Snapshots instead of each storing one.
+fn unlocked(mut drive: Drive) -> Drive {
+    drive.defer_snapshots();
+    drive
+}
+
+/// Stores a Catalog Snapshot whenever the batched changes call for one.
+async fn snapshot_when_due(instance: Arc<Instance>) {
+    let schedule = SnapshotSchedule::default();
+    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        ticks.tick().await;
+        let instance = Arc::clone(&instance);
+        let _ = tokio::task::spawn_blocking(move || {
+            on_unlocked(&instance, |drive| {
+                drive.snapshot_if_due(&schedule, Instant::now())
+            });
+        })
+        .await;
+    }
+}
+
+/// Runs `work` on the drive if it is unlocked, reporting a Catalog Snapshot
+/// that could not be stored everywhere.
+fn on_unlocked(instance: &Instance, work: impl FnOnce(&mut Drive) -> bool) {
+    if let Phase::Unlocked(drive) = &mut *instance.phase()
+        && work(drive)
+        && let Some(problem) = drive.snapshot_problem()
+    {
+        eprintln!("zenkumo: warning: {problem}");
+    }
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM as
+/// systemd and Docker send.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                match term.as_mut() {
+                    Some(term) => { term.recv().await; }
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 struct App {
@@ -239,7 +308,7 @@ async fn unlock(
             match locked.unlock(&request.passphrase) {
                 Ok(drive) => {
                     guard.succeeded();
-                    *phase = Phase::Unlocked(drive);
+                    *phase = Phase::Unlocked(unlocked(drive));
                     Ok(StatusCode::NO_CONTENT)
                 }
                 Err(e) => {
