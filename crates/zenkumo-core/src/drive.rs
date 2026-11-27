@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::SystemTime;
 
 use crate::catalog::{Catalog, HeldReplica, NewChunk, ReplicaRef};
 use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
@@ -82,6 +83,15 @@ pub struct InitOptions {
 pub enum Entry {
     File { name: String, size: u64 },
     Folder { name: String },
+}
+
+/// What is at a path, and when it last changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stat {
+    /// A file, last Put at `modified`.
+    File { size: u64, modified: SystemTime },
+    /// A folder, made at `modified`.
+    Folder { modified: SystemTime },
 }
 
 pub struct Drive {
@@ -343,29 +353,45 @@ impl Drive {
                 size: file.size,
             }]);
         }
-        let prefix = folder_prefix(&folder);
-        let files = self.catalog.files_under(&prefix)?;
-        if files.is_empty() && folder != "/" {
+        if !self.catalog.is_folder(&folder)? {
             return Err(Error::NotFound(folder));
         }
-        let mut entries = BTreeMap::new();
-        for (path, size) in files {
+        let prefix = folder_prefix(&folder);
+        let child = |path: &str| {
             let rest = &path[prefix.len()..];
-            let entry = match rest.split_once('/') {
-                Some((dir, _)) => Entry::Folder {
-                    name: dir.to_owned(),
-                },
-                None => Entry::File {
-                    name: rest.to_owned(),
-                    size,
-                },
-            };
-            let name = match &entry {
-                Entry::File { name, .. } | Entry::Folder { name } => name.clone(),
-            };
-            entries.insert(name, entry);
+            (!rest.contains('/')).then(|| rest.to_owned())
+        };
+        let mut entries = BTreeMap::new();
+        for path in self.catalog.folders_under(&prefix)? {
+            if let Some(name) = child(&path) {
+                entries.insert(name.clone(), Entry::Folder { name });
+            }
+        }
+        for (path, size) in self.catalog.files_under(&prefix)? {
+            if let Some(name) = child(&path) {
+                entries.insert(name.clone(), Entry::File { name, size });
+            }
         }
         Ok(entries.into_values().collect())
+    }
+
+    /// What is at `path`, and when it last changed.
+    pub fn stat(&self, path: &str) -> Result<Stat> {
+        let path = normalise(path)?;
+        if let Some((size, modified)) = self.catalog.file_stat(&path)? {
+            return Ok(Stat::File { size, modified });
+        }
+        match self.catalog.folder_stat(&path)? {
+            Some(modified) => Ok(Stat::Folder { modified }),
+            None => Err(Error::NotFound(path)),
+        }
+    }
+
+    /// Makes an empty folder inside an existing one.
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.catalog.make_folder(&normalise(path)?)?;
+        self.snapshot_after_change();
+        Ok(())
     }
 
     /// Moves a file or folder. The destination must not exist.

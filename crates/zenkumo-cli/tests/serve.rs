@@ -1,85 +1,10 @@
 //! `zenkumo serve`: the Instance serving Devices over the network (#47).
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command as Process, Stdio};
+mod common;
 
-use assert_cmd::Command;
-use assert_cmd::cargo::cargo_bin;
+use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
 use predicates::str::contains;
 use tempfile::TempDir;
-
-/// A running `zenkumo serve`, stopped when dropped.
-struct Instance {
-    child: Child,
-    url: String,
-}
-
-impl Instance {
-    fn start(tmp: &TempDir) -> Instance {
-        let mut child = Process::new(cargo_bin("zenkumo"))
-            .env("ZENKUMO_HOME", tmp.path().join("home"))
-            .env_remove("ZENKUMO_PASSPHRASE")
-            .args(["serve", "--listen", "127.0.0.1:0"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let url = line
-            .trim()
-            .strip_prefix("Listening on ")
-            .unwrap_or_else(|| panic!("unexpected first line: {line:?}"))
-            .to_owned();
-        Instance { child, url }
-    }
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The CLI on this machine, working on the box's home directly.
-fn on_the_box(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("zenkumo").unwrap();
-    cmd.env("ZENKUMO_HOME", tmp.path().join("home"))
-        .env("ZENKUMO_PASSPHRASE", "pw")
-        .current_dir(tmp.path());
-    cmd
-}
-
-/// The CLI on a Device, talking to the Instance at `url`; it has no home.
-fn on_a_device(tmp: &TempDir, url: &str, token: &str, passphrase: &str) -> Command {
-    let mut cmd = Command::cargo_bin("zenkumo").unwrap();
-    cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
-        .env("ZENKUMO_INSTANCE", url)
-        .env("ZENKUMO_DEVICE_TOKEN", token)
-        .env("ZENKUMO_PASSPHRASE", passphrase)
-        .current_dir(tmp.path());
-    cmd
-}
-
-/// A drive with one Device, "laptop"; returns its Device Token.
-fn drive_with_a_device(tmp: &TempDir) -> String {
-    on_the_box(tmp)
-        .args(["init", "--replication-factor", "1"])
-        .assert()
-        .success();
-    let out = on_the_box(tmp)
-        .args(["device", "add", "laptop"])
-        .assert()
-        .success();
-    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("Device Token: "))
-        .unwrap_or_else(|| panic!("no Device Token in {stdout:?}"))
-        .to_owned()
-}
 
 #[test]
 fn a_locked_instance_serves_nothing_until_a_device_unlocks_it() {

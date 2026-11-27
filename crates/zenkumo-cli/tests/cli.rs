@@ -30,7 +30,7 @@ fn init_put_ls_get_mv_rm_end_to_end() {
     ok(&["mv", "/docs/hello.txt", "/hi.txt"]);
     ok(&["get", "/hi.txt", "-"]).stdout("hello from disk");
     ok(&["rm", "/hi.txt"]);
-    ok(&["ls", "/"]).stdout("");
+    ok(&["ls", "/"]).stdout("docs/\n");
 }
 
 #[test]

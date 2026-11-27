@@ -1,0 +1,227 @@
+//! Devices reaching the Virtual Drive over WebDAV, through `zenkumo serve` (#49).
+
+mod common;
+
+use base64::Engine;
+use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use tempfile::TempDir;
+use ureq::Agent;
+use ureq::http::{Request, Response};
+
+/// A WebDAV client on a Device, signing in with `token`.
+struct Dav {
+    agent: Agent,
+    root: String,
+    authorization: Option<String>,
+}
+
+impl Dav {
+    fn new(instance: &Instance, token: Option<&str>) -> Dav {
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .allow_non_standard_methods(true)
+            .build()
+            .into();
+        // WebDAV clients sign in with Basic auth; the Device Token is the password.
+        let authorization = token.map(|t| {
+            let pair = format!("laptop:{t}");
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(pair)
+            )
+        });
+        Dav {
+            agent,
+            root: format!("{}/dav", instance.url),
+            authorization,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.root)
+    }
+
+    fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+        let mut request = Request::builder().method(method).uri(self.url(path));
+        if let Some(auth) = &self.authorization {
+            request = request.header("Authorization", auth);
+        }
+        for (k, v) in headers {
+            request = request.header(*k, *v);
+        }
+        let response: Response<ureq::Body> = self
+            .agent
+            .run(request.body(body.to_vec()).unwrap())
+            .unwrap();
+        Reply::from(response)
+    }
+
+    fn put(&self, path: &str, body: &[u8]) -> Reply {
+        self.send("PUT", path, &[], body)
+    }
+
+    fn get(&self, path: &str) -> Reply {
+        self.send("GET", path, &[], b"")
+    }
+
+    fn mkcol(&self, path: &str) -> Reply {
+        self.send("MKCOL", path, &[], b"")
+    }
+
+    fn mv(&self, from: &str, to: &str) -> Reply {
+        let destination = self.url(to);
+        self.send("MOVE", from, &[("Destination", &destination)], b"")
+    }
+
+    fn delete(&self, path: &str) -> Reply {
+        self.send("DELETE", path, &[], b"")
+    }
+
+    /// The names directly inside the folder at `path`.
+    fn ls(&self, path: &str) -> Vec<String> {
+        let reply = self.send("PROPFIND", path, &[("Depth", "1")], b"");
+        assert_eq!(reply.status, 207, "{}", reply.text());
+        let text = reply.text();
+        let mut names: Vec<String> = text
+            .split("<D:href>")
+            .skip(1)
+            .filter_map(|s| s.split("</D:href>").next())
+            .map(|href| {
+                href.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        // The first response is the folder itself.
+        names.remove(0);
+        names.sort();
+        names
+    }
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl From<Response<ureq::Body>> for Reply {
+    fn from(mut response: Response<ureq::Body>) -> Reply {
+        Reply {
+            status: response.status().as_u16(),
+            headers: response
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
+                .collect(),
+            body: response.body_mut().read_to_vec().unwrap(),
+        }
+    }
+}
+
+impl Reply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A drive with one Device and, if `storage`, somewhere to keep Chunks;
+/// served and unlocked. Returns the Instance and the Device Token.
+fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
+    let token = drive_with_a_device(tmp);
+    if storage {
+        on_the_box(tmp)
+            .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
+            .assert()
+            .success();
+    }
+    let instance = Instance::start(tmp);
+    on_a_device(tmp, &instance.url, &token, "pw")
+        .arg("unlock")
+        .assert()
+        .success();
+    (instance, token)
+}
+
+#[test]
+fn a_device_puts_gets_lists_moves_and_deletes_over_webdav() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+
+    assert_eq!(dav.mkcol("/docs").status, 201);
+    assert_eq!(dav.ls("/docs"), Vec::<String>::new());
+    assert_eq!(dav.put("/docs/hello.txt", b"hello over dav").status, 201);
+    assert_eq!(dav.put("/docs/hello.txt", b"hello again").status, 204);
+    assert_eq!(dav.put("/nowhere/file", b"x").status, 409);
+
+    let got = dav.get("/docs/hello.txt");
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"hello again");
+    assert_eq!(dav.ls("/"), ["docs"]);
+    assert_eq!(dav.ls("/docs"), ["hello.txt"]);
+
+    assert_eq!(dav.mv("/docs/hello.txt", "/hi.txt").status, 201);
+    assert_eq!(dav.get("/docs/hello.txt").status, 404);
+    assert_eq!(dav.get("/hi.txt").body, b"hello again");
+    assert_eq!(dav.ls("/"), ["docs", "hi.txt"]);
+
+    assert_eq!(dav.mv("/docs", "/papers").status, 201);
+    assert_eq!(dav.ls("/"), ["hi.txt", "papers"]);
+
+    assert_eq!(dav.delete("/papers").status, 204);
+    assert_eq!(dav.delete("/hi.txt").status, 204);
+    assert_eq!(dav.ls("/"), Vec::<String>::new());
+}
+
+#[test]
+fn a_put_that_cannot_be_fully_replicated_fails_and_leaves_no_file() {
+    let tmp = TempDir::new().unwrap();
+    // No Storage Account to hold the one Replica each Chunk needs.
+    let (instance, token) = unlocked_instance(&tmp, false);
+    let dav = Dav::new(&instance, Some(&token));
+
+    let put = dav.put("/report", b"important");
+    assert_eq!(put.status, 507, "{}", put.text());
+    assert_eq!(dav.get("/report").status, 404);
+    assert_eq!(dav.ls("/"), Vec::<String>::new());
+}
+
+#[test]
+fn webdav_needs_a_device_token_of_this_instance_and_an_unlocked_drive() {
+    let tmp = TempDir::new().unwrap();
+    let token = drive_with_a_device(&tmp);
+    let instance = Instance::start(&tmp);
+
+    for dav in [
+        Dav::new(&instance, None),
+        Dav::new(&instance, Some("not-a-real-token")),
+    ] {
+        let reply = dav.get("/");
+        assert_eq!(reply.status, 401);
+        // So a WebDAV client knows to ask for the Device Token.
+        assert!(
+            reply
+                .header("WWW-Authenticate")
+                .is_some_and(|v| v.starts_with("Basic"))
+        );
+    }
+
+    let dav = Dav::new(&instance, Some(&token));
+    let locked = dav.send("PROPFIND", "/", &[("Depth", "1")], b"");
+    assert_eq!(locked.status, 423);
+    assert!(
+        locked.text().contains("zenkumo unlock"),
+        "{}",
+        locked.text()
+    );
+}

@@ -8,6 +8,7 @@
 mod api;
 mod client;
 mod server;
+mod webdav;
 
 pub use api::Status;
 pub use client::{Client, ClientError};

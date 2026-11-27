@@ -1,0 +1,2 @@
+# Proper names that docs may use without backticks; ".." keeps the defaults.
+doc-valid-idents = ["WebDAV", ".."]

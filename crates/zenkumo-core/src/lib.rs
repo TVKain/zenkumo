@@ -21,7 +21,7 @@ pub use drive::devices::{DeviceToken, LockedDrive};
 pub use drive::snapshots::{RestoreOptions, RestoreReport};
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, Removal, RemovalReport,
-    RepairReport, ReplicationFactor, ScrubReport,
+    RepairReport, ReplicationFactor, ScrubReport, Stat,
 };
 pub use error::{Error, Result};
 #[cfg(feature = "test-providers")]
