@@ -83,7 +83,7 @@ jobs:
       - run: mkdir dist && cp "$EXE" "dist/$NAME"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: zenkumo-${{ matrix.target }}
           path: dist/${{ env.NAME }}
           if-no-files-found: error
 
@@ -99,11 +99,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: zenkumo-*
       # The image uses the static release binaries rather than building again.
       - run: |
           mkdir -p dist/amd64 dist/arm64
-          cp artifacts/x86_64-unknown-linux-musl/* dist/amd64/zenkumo
-          cp artifacts/aarch64-unknown-linux-musl/* dist/arm64/zenkumo
+          cp artifacts/zenkumo-x86_64-unknown-linux-musl/* dist/amd64/zenkumo
+          cp artifacts/zenkumo-aarch64-unknown-linux-musl/* dist/arm64/zenkumo
           owner=${{ github.repository_owner }}
           echo "IMAGE=ghcr.io/${owner,,}/zenkumo" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3
@@ -153,6 +154,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          # Only the binaries: the image job's build records are artifacts too.
+          pattern: zenkumo-*
           merge-multiple: true
       - name: Checksums
         working-directory: dist
