@@ -8,6 +8,7 @@
 pub mod admin;
 mod api;
 mod client;
+mod locks;
 mod server;
 mod webdav;
 

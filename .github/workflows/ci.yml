@@ -90,3 +90,8 @@ jobs:
       - run: cargo build --locked --bin zenkumo
       - name: Image test
         run: .github/scripts/image-test.sh zenkumo:ci target/debug/zenkumo
+      - name: Real WebDAV clients
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q litmus rclone
+          .github/scripts/dav-clients-test.sh zenkumo:ci target/debug/zenkumo

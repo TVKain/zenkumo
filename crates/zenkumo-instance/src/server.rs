@@ -14,11 +14,11 @@ use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use dav_server::DavHandler;
-use dav_server::fakels::FakeLs;
 use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock, SnapshotSchedule};
 
 use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
+use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
 
 /// Where the Virtual Drive is served over WebDAV.
@@ -66,11 +66,10 @@ pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_c
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
     });
-    // Locks are granted to keep clients happy, but not enforced: the last
-    // completed Put wins (ADR 0007).
+    // Locks are enforced, and expire (ADR 0009).
     let dav = DavHandler::builder()
         .filesystem(Box::new(DriveFs::new(Arc::clone(&instance), uploads)))
-        .locksystem(FakeLs::new())
+        .locksystem(Box::new(ExpiringLocks::new()))
         .strip_prefix(DAV)
         .build_handler();
     let app = Router::new()

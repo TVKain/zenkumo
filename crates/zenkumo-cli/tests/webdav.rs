@@ -88,9 +88,10 @@ impl Dav {
         assert_eq!(reply.status, 207, "{}", reply.text());
         let text = reply.text();
         let mut names: Vec<String> = text
-            .split("<D:href>")
+            // One href per response, not those inside a lock's details.
+            .split("<D:response>")
             .skip(1)
-            .filter_map(|s| s.split("</D:href>").next())
+            .filter_map(|s| s.split("<D:href>").nth(1)?.split("</D:href>").next())
             .map(|href| {
                 href.trim_end_matches('/')
                     .rsplit('/')
@@ -527,4 +528,123 @@ fn a_get_while_the_file_is_replaced_gives_the_old_file_or_the_new_whole() {
             "cut short"
         }
     );
+}
+
+impl Dav {
+    fn copy(&self, from: &str, to: &str, headers: &[(&str, &str)]) -> Reply {
+        let destination = self.url(to);
+        let mut all = vec![("Destination", destination.as_str())];
+        all.extend_from_slice(headers);
+        self.send("COPY", from, &all, b"")
+    }
+
+    /// Takes an exclusive write lock on `path`, returning the reply and the
+    /// lock token, as `<opaquelocktoken:…>`.
+    fn lock(&self, path: &str, headers: &[(&str, &str)]) -> (Reply, String) {
+        let body = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>laptop</D:owner>
+</D:lockinfo>"#;
+        let reply = self.send("LOCK", path, headers, body);
+        let token = reply.header("Lock-Token").unwrap_or_default().to_owned();
+        (reply, token)
+    }
+}
+
+#[test]
+fn a_copy_of_a_file_or_a_folder_reads_back_and_leaves_the_original() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.mkcol("/docs").status, 201);
+    assert_eq!(dav.mkcol("/docs/deep").status, 201);
+    assert_eq!(dav.put("/docs/deep/big.bin", &pattern(3, BIG)).status, 201);
+    assert_eq!(dav.put("/hello.txt", b"hello").status, 201);
+
+    assert_eq!(dav.copy("/hello.txt", "/hello%20copy.txt", &[]).status, 201);
+    assert_eq!(dav.copy("/docs", "/docs%20copy", &[]).status, 201);
+    assert_eq!(dav.get("/hello%20copy.txt").body, b"hello");
+    assert!(
+        dav.get("/docs%20copy/deep/big.bin").body == pattern(3, BIG),
+        "the copy read back other bytes"
+    );
+
+    // The copies are files of their own.
+    assert_eq!(dav.delete("/docs").status, 204);
+    assert_eq!(dav.put("/hello.txt", b"changed").status, 204);
+    assert!(
+        dav.get("/docs%20copy/deep/big.bin").body == pattern(3, BIG),
+        "the copy read back other bytes"
+    );
+    assert_eq!(dav.get("/hello%20copy.txt").body, b"hello");
+
+    let refused = dav.copy("/hello.txt", "/hello%20copy.txt", &[("Overwrite", "F")]);
+    assert_eq!(refused.status, 412);
+    assert_eq!(dav.copy("/hello.txt", "/hello%20copy.txt", &[]).status, 204);
+    assert_eq!(dav.get("/hello%20copy.txt").body, b"changed");
+}
+
+#[test]
+fn a_lock_on_a_new_path_makes_an_empty_file() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+
+    let (reply, lock) = dav.lock("/new.txt", &[]);
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let got = dav.get("/new.txt");
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"");
+    assert_eq!(dav.ls("/"), ["new.txt"]);
+
+    // Its locker then writes it, as Finder and Office do.
+    let held = format!("({lock})");
+    let put = dav.send("PUT", "/new.txt", &[("If", &held)], b"written");
+    assert_eq!(put.status, 204);
+    assert_eq!(dav.get("/new.txt").body, b"written");
+}
+
+#[test]
+fn a_locked_file_is_changed_only_with_its_lock_token_until_unlocked() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let (mine, theirs) = (
+        Dav::new(&instance, Some(&token)),
+        Dav::new(&instance, Some(&token)),
+    );
+    assert_eq!(mine.put("/notes.txt", b"mine").status, 201);
+    let (reply, lock) = mine.lock("/notes.txt", &[]);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+
+    assert_eq!(theirs.put("/notes.txt", b"theirs").status, 423);
+    assert_eq!(theirs.delete("/notes.txt").status, 423);
+    assert_eq!(theirs.mv("/notes.txt", "/moved.txt").status, 423);
+    assert_eq!(theirs.lock("/notes.txt", &[]).0.status, 423);
+    assert_eq!(theirs.get("/notes.txt").body, b"mine");
+
+    let held = format!("({lock})");
+    let put = mine.send("PUT", "/notes.txt", &[("If", &held)], b"mine, again");
+    assert_eq!(put.status, 204);
+    let unlock = mine.send("UNLOCK", "/notes.txt", &[("Lock-Token", &lock)], b"");
+    assert_eq!(unlock.status, 204);
+
+    assert_eq!(theirs.put("/notes.txt", b"theirs").status, 204);
+    assert_eq!(mine.get("/notes.txt").body, b"theirs");
+}
+
+#[test]
+fn a_lock_stops_holding_its_file_once_it_times_out() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/notes.txt", b"old").status, 201);
+    let (reply, _) = dav.lock("/notes.txt", &[("Timeout", "Second-1")]);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(dav.put("/notes.txt", b"new").status, 423);
+
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(dav.put("/notes.txt", b"new").status, 204);
+    assert_eq!(dav.get("/notes.txt").body, b"new");
 }
