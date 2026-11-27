@@ -63,6 +63,8 @@ struct Stored {
     data: Vec<u8>,
     /// Order it was pinned in, if pinned.
     pinned: Option<u64>,
+    /// The message this one announces was pinned: a system notice.
+    notice_for: Option<u64>,
 }
 
 /// A stored message as a test sees it.
@@ -71,6 +73,8 @@ pub struct FakeMessage {
     pub id: String,
     pub filename: String,
     pub pinned: bool,
+    /// A system notice that a message was pinned.
+    pub notice: bool,
 }
 
 impl FakeDiscord {
@@ -192,6 +196,7 @@ impl FakeDiscord {
                     filename: "cat.png".into(),
                     data: b"meow".to_vec(),
                     pinned: None,
+                    notice_for: None,
                 },
             );
         }
@@ -212,6 +217,7 @@ impl FakeDiscord {
                 id: id.to_string(),
                 filename: m.filename.clone(),
                 pinned: m.pinned.is_some(),
+                notice: m.notice_for.is_some(),
             })
             .collect()
     }
@@ -303,10 +309,12 @@ fn answer(state: &mut State, base: &str, request: &mut Request) -> Reply {
     let reply = match (method, route.as_slice()) {
         (Method::Post, ["messages"]) => post(state, base, request),
         (Method::Get, ["messages"]) => {
+            let after = param(query, "after").and_then(|a| a.parse::<u64>().ok());
             let newest: Vec<_> = state
                 .messages
                 .iter()
                 .rev()
+                .filter(|(id, _)| after.is_none_or(|a| **id > a))
                 .take(100)
                 .map(|(id, m)| message_json(state, base, *id, m))
                 .collect();
@@ -319,8 +327,21 @@ fn answer(state: &mut State, base: &str, request: &mut Request) -> Reply {
             Some(id) => {
                 state.next_pin += 1;
                 let order = state.next_pin;
-                if let Some(m) = state.messages.get_mut(&id) {
-                    m.pinned.get_or_insert(order);
+                let m = state.messages.get_mut(&id).expect("found");
+                if m.pinned.is_none() {
+                    m.pinned = Some(order);
+                    // Discord announces every pin in the channel.
+                    state.next_id += 1;
+                    let notice = state.next_id;
+                    state.messages.insert(
+                        notice,
+                        Stored {
+                            filename: String::new(),
+                            data: Vec::new(),
+                            pinned: None,
+                            notice_for: Some(id),
+                        },
+                    );
                 }
                 Response::from_data(Vec::new()).with_status_code(204)
             }
@@ -371,9 +392,24 @@ fn find(state: &State, id: &str) -> Option<u64> {
 }
 
 fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::Value {
+    if let Some(pinned) = m.notice_for {
+        return serde_json::json!({
+            "id": id.to_string(),
+            "type": 6,
+            "channel_id": CHANNEL,
+            "pinned": false,
+            "attachments": [],
+            "message_reference": {
+                "type": 0,
+                "channel_id": CHANNEL,
+                "message_id": pinned.to_string(),
+            },
+        });
+    }
     let links = state.links_issued;
     serde_json::json!({
         "id": id.to_string(),
+        "type": 0,
         "channel_id": CHANNEL,
         "pinned": m.pinned.is_some(),
         "attachments": [{
@@ -423,6 +459,7 @@ fn post(state: &mut State, base: &str, request: &mut Request) -> Reply {
         filename,
         data,
         pinned: None,
+        notice_for: None,
     };
     let reply = if std::mem::take(&mut state.lose_next_upload_reply) {
         error(500, 0)
@@ -480,12 +517,15 @@ fn decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The value of query parameter `name`, as sent.
+fn param<'q>(query: &'q str, name: &str) -> Option<&'q str> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+}
+
 fn pins(state: &State, base: &str, query: &str) -> Reply {
-    let param = |name: &str| {
-        query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
-    };
+    let param = |name: &str| param(query, name);
     let limit = param("limit")
         .and_then(|l| l.parse::<usize>().ok())
         .unwrap_or(50)

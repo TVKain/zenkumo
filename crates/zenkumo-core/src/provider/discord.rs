@@ -54,9 +54,22 @@ pub(super) struct DiscordProvider {
 #[derive(Deserialize)]
 struct Message {
     id: String,
+    #[serde(default, rename = "type")]
+    kind: u8,
     #[serde(default)]
     attachments: Vec<Attachment>,
+    /// For a pin notice, the message that was pinned.
+    #[serde(rename = "message_reference")]
+    reference: Option<Reference>,
 }
+
+#[derive(Deserialize)]
+struct Reference {
+    message_id: Option<String>,
+}
+
+/// The type of the system message Discord posts when a message is pinned.
+const PIN_NOTICE: u8 = 6;
 
 #[derive(Deserialize)]
 struct Attachment {
@@ -240,8 +253,25 @@ impl DiscordProvider {
                 .put(&url)
                 .header("Authorization", auth)
                 .send_empty()
-        })
-        .map(drop)
+        })?;
+        // Only clutter if left, so failing to clear it is no failure.
+        let _ = self.delete_pin_notice(message);
+        Ok(())
+    }
+
+    /// Deletes the notice Discord posts in the channel that `message` was
+    /// pinned, so the channel does not fill with them.
+    fn delete_pin_notice(&self, message: &str) -> Result<(), ProviderError> {
+        let url = format!("{}/messages", self.channel_url);
+        let after: Vec<Message> =
+            Self::json(&self.get(message, &url, &[("after", message), ("limit", "50")])?)?;
+        for notice in after.iter().filter(|m| {
+            m.kind == PIN_NOTICE
+                && m.reference.as_ref().and_then(|r| r.message_id.as_deref()) == Some(message)
+        }) {
+            self.delete_message(&notice.id)?;
+        }
+        Ok(())
     }
 
     /// Deleting a message that is already gone succeeds.
