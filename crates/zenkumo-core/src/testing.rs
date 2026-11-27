@@ -1,10 +1,11 @@
 //! A fake Discord API, served in-process for tests: one channel, messages
 //! with one attachment each, pins, download links that expire on demand,
-//! and rate limits on demand.
+//! rate limits on demand, and uploads held unanswered on demand, so a test
+//! can kill the process that made one.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ const RETRY_AFTER: Duration = Duration::from_millis(30);
 pub struct FakeDiscord {
     server: Arc<Server>,
     state: Arc<Mutex<State>>,
+    hold: Arc<Hold>,
     thread: Option<JoinHandle<()>>,
     base: String,
 }
@@ -67,6 +69,88 @@ struct Stored {
     notice_for: Option<u64>,
 }
 
+/// The upload to hold unanswered, if any, and whether it has arrived.
+#[derive(Default)]
+struct Hold {
+    state: Mutex<HoldState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HoldState {
+    /// Uploads with this file name prefix are counted down; the one that
+    /// reaches zero is held.
+    target: Option<(String, u32)>,
+    reached: bool,
+    released: bool,
+}
+
+impl Hold {
+    /// Holds this upload, of `filename`, if it is the one to hold, until
+    /// it is released.
+    fn wait_if_held(&self, filename: &str) {
+        let mut hold = lock(&self.state);
+        let Some((prefix, left)) = &mut hold.target else {
+            return;
+        };
+        if !filename.starts_with(prefix.as_str()) {
+            return;
+        }
+        *left -= 1;
+        if *left > 0 {
+            return;
+        }
+        hold.target = None;
+        hold.reached = true;
+        self.changed.notify_all();
+        while !hold.released {
+            hold = self
+                .changed
+                .wait(hold)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn release(&self) {
+        let mut hold = lock(&self.state);
+        hold.target = None;
+        hold.released = true;
+        self.changed.notify_all();
+    }
+}
+
+/// An upload the fake is holding unanswered; released when dropped.
+pub struct HeldUpload {
+    hold: Arc<Hold>,
+}
+
+impl HeldUpload {
+    /// Waits until the held upload has arrived.
+    ///
+    /// # Panics
+    /// If it has not arrived within 20 seconds.
+    pub fn wait_until_reached(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut hold = lock(&self.hold.state);
+        while !hold.reached {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the upload to hold never arrived");
+            hold = self
+                .hold
+                .changed
+                .wait_timeout(hold, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for HeldUpload {
+    fn drop(&mut self) {
+        self.hold.release();
+    }
+}
+
 /// A stored message as a test sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeMessage {
@@ -90,19 +174,40 @@ impl FakeDiscord {
             next_id: 1_000_000_000_000_000_000,
             ..State::default()
         }));
+        let hold = Arc::new(Hold::default());
         let thread = {
-            let (server, state, base) = (server.clone(), state.clone(), base.clone());
+            let (server, state, hold, base) =
+                (server.clone(), state.clone(), hold.clone(), base.clone());
             std::thread::spawn(move || {
                 for request in server.incoming_requests() {
-                    handle(&state, &base, request);
+                    handle(&state, &hold, &base, request);
                 }
             })
         };
         FakeDiscord {
             server,
             state,
+            hold,
             thread: Some(thread),
             base,
+        }
+    }
+
+    /// Stops answering the `nth` upload from now whose file name starts with
+    /// `prefix` (`""` for any), until the returned [`HeldUpload`] is dropped.
+    /// Meanwhile the fake answers nothing else either.
+    ///
+    /// # Panics
+    /// If `nth` is 0.
+    #[must_use]
+    pub fn hold_upload(&self, prefix: &str, nth: u32) -> HeldUpload {
+        assert!(nth > 0, "uploads are counted from 1");
+        *lock(&self.hold.state) = HoldState {
+            target: Some((prefix.to_owned(), nth)),
+            ..HoldState::default()
+        };
+        HeldUpload {
+            hold: Arc::clone(&self.hold),
         }
     }
 
@@ -231,6 +336,7 @@ impl FakeDiscord {
 
 impl Drop for FakeDiscord {
     fn drop(&mut self) {
+        self.hold.release();
         self.server.unblock();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -238,14 +344,27 @@ impl Drop for FakeDiscord {
     }
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type Reply = Response<Cursor<Vec<u8>>>;
 
-fn handle(state: &Mutex<State>, base: &str, mut request: Request) {
-    let reply = answer(&mut lock(state), base, &mut request);
+fn handle(state: &Mutex<State>, hold: &Hold, base: &str, mut request: Request) {
+    // An upload's body is read first, so it can be held by its file name
+    // before anything else is answered.
+    let mut body = Vec::new();
+    if *request.method() == Method::Post {
+        let _ = request.as_reader().read_to_end(&mut body);
+        let filename = request_header(&request, "Content-Type")
+            .and_then(|t| t.split_once("boundary="))
+            .and_then(|(_, boundary)| attachment(&body, boundary))
+            .map(|(filename, _)| filename);
+        if let Some(filename) = filename {
+            hold.wait_if_held(&filename);
+        }
+    }
+    let reply = answer(&mut lock(state), base, &mut request, &body);
     let _ = request.respond(reply);
 }
 
@@ -274,7 +393,7 @@ fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a st
         .map(|h| h.value.as_str())
 }
 
-fn answer(state: &mut State, base: &str, request: &mut Request) -> Reply {
+fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> Reply {
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     if let Some(link) = path.strip_prefix("/cdn/") {
@@ -307,7 +426,7 @@ fn answer(state: &mut State, base: &str, request: &mut Request) -> Reply {
     let route: Vec<&str> = route.split('/').collect();
     let method = request.method().clone();
     let reply = match (method, route.as_slice()) {
-        (Method::Post, ["messages"]) => post(state, base, request),
+        (Method::Post, ["messages"]) => post(state, base, request, body),
         (Method::Get, ["messages"]) => {
             let after = param(query, "after").and_then(|a| a.parse::<u64>().ok());
             let newest: Vec<_> = state
@@ -436,18 +555,14 @@ fn download(state: &State, link: &str) -> Reply {
     }
 }
 
-fn post(state: &mut State, base: &str, request: &mut Request) -> Reply {
+fn post(state: &mut State, base: &str, request: &Request, body: &[u8]) -> Reply {
     let Some(boundary) = request_header(request, "Content-Type")
         .and_then(|t| t.split_once("boundary="))
         .map(|(_, b)| b.to_owned())
     else {
         return error(400, 50035);
     };
-    let mut body = Vec::new();
-    if request.as_reader().read_to_end(&mut body).is_err() {
-        return error(400, 50035);
-    }
-    let Some((filename, data)) = attachment(&body, &boundary) else {
+    let Some((filename, data)) = attachment(body, &boundary) else {
         return error(400, 50035);
     };
     if data.len() > UPLOAD_LIMIT {

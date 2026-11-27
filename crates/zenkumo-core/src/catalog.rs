@@ -358,6 +358,33 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether changes have been made that no Catalog Snapshot holds yet,
+    /// as recorded by [`Catalog::set_snapshot_owed`].
+    pub fn snapshot_owed(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM meta WHERE key = 'snapshot_owed'", [], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some())
+    }
+
+    /// Records whether changes are waiting for a Catalog Snapshot, so a
+    /// crash before it is stored does not forget them.
+    pub fn set_snapshot_owed(&self, owed: bool) -> Result<()> {
+        if owed {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('snapshot_owed', 1)",
+                [],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM meta WHERE key = 'snapshot_owed'", [])?;
+        }
+        Ok(())
+    }
+
     /// The whole Catalog as one SQLite database file.
     pub fn serialize(&mut self) -> Result<Vec<u8>> {
         Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec())
@@ -797,6 +824,24 @@ impl Catalog {
             params![blob_id, storage_account_id],
         )?;
         Ok(())
+    }
+
+    /// The garbage record of blob `blob_id` on the Storage Account, if an
+    /// upload of it was expected and nothing has claimed or deleted it.
+    pub fn expected_blob(&self, blob_id: &str, account_id: i64) -> Result<Option<Garbage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT locator FROM garbage WHERE blob_id = ?1 AND account_id = ?2",
+                params![blob_id, account_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .map(|locator| Garbage {
+                blob_id: blob_id.to_owned(),
+                account_id,
+                locator: locator.map(Locator),
+            }))
     }
 
     /// Notes where an expected blob was uploaded to, so it can be deleted

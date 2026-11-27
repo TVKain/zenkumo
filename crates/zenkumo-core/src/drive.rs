@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use crate::catalog::{Catalog, HeldReplica, NewChunk, ReplicaRef};
 use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
-use crate::provider::ProviderError;
+use crate::provider::{Locator, ProviderError};
 use crate::{Error, Result};
 use accounts::{LiveRoom, StorageAccount, is_full};
 
@@ -238,6 +238,7 @@ impl Drive {
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
         let mut drive = Drive::over(catalog, key)?;
+        drive.resume_owed_snapshot()?;
         if drive.take_over_pending_storage_accounts()? {
             // Their old Instance's snapshots are gone; give them this one's.
             drive.snapshot_after_change();
@@ -480,9 +481,7 @@ impl Drive {
             }
             for i in more {
                 let target = &mut targets[i];
-                // Recorded first, so a partly written blob is cleaned up.
-                self.catalog.expect_blob(id, target.account.id)?;
-                match target.account.provider().and_then(|p| p.put_blob(id, blob)) {
+                match self.upload(id, blob, target.account)? {
                     Ok(locator) => {
                         self.catalog
                             .blob_uploaded(id, target.account.id, locator.as_ref())?;
@@ -881,6 +880,31 @@ impl Drive {
 
     fn storage_account(&self, id: i64) -> Option<&StorageAccount> {
         self.accounts.iter().find(|a| a.id == id)
+    }
+
+    /// Uploads blob `id` to `account`, recorded as garbage first so a
+    /// partly written blob is cleaned up. A copy an earlier upload left
+    /// unclaimed, as one cut off by a crash is, is deleted first: uploading
+    /// again would claim its record and leave that copy on a Provider that
+    /// keeps both, such as Discord (#72). Fails only on a Catalog error.
+    fn upload(
+        &self,
+        id: &str,
+        blob: &[u8],
+        account: &StorageAccount,
+    ) -> Result<Result<Option<Locator>, ProviderError>> {
+        let provider = match account.provider() {
+            Ok(provider) => provider,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(earlier) = self.catalog.expected_blob(id, account.id)? {
+            if let Err(e) = provider.delete_blob(id, earlier.locator.as_ref()) {
+                return Ok(Err(e));
+            }
+            self.catalog.forget_garbage(&earlier)?;
+        }
+        self.catalog.expect_blob(id, account.id)?;
+        Ok(provider.put_blob(id, blob))
     }
 
     /// Deletes blobs no file refers to any more, only from Storage Accounts
