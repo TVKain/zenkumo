@@ -184,6 +184,26 @@ fn a_device_puts_gets_lists_moves_and_deletes_over_webdav() {
 }
 
 #[test]
+fn a_get_with_a_range_answers_with_just_those_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(
+        dav.put("/alphabet", b"abcdefghijklmnopqrstuvwxyz").status,
+        201
+    );
+
+    let part = dav.send("GET", "/alphabet", &[("Range", "bytes=2-5")], b"");
+    assert_eq!(part.status, 206);
+    assert_eq!(part.body, b"cdef");
+    assert_eq!(part.header("Content-Range"), Some("bytes 2-5/26"));
+
+    let tail = dav.send("GET", "/alphabet", &[("Range", "bytes=-3")], b"");
+    assert_eq!(tail.status, 206);
+    assert_eq!(tail.body, b"xyz");
+}
+
+#[test]
 fn a_put_that_cannot_be_fully_replicated_fails_and_leaves_no_file() {
     let tmp = TempDir::new().unwrap();
     // No Storage Account to hold the one Replica each Chunk needs.

@@ -567,3 +567,64 @@ fn stat_tells_a_file_from_a_folder_and_when_it_last_changed() {
     assert!(matches!(drive.stat("/").unwrap(), Stat::Folder { .. }));
     assert!(matches!(drive.stat("/nope"), Err(Error::NotFound(_))));
 }
+
+fn get_range(drive: &Drive, path: &str, offset: u64, len: u64) -> zenkumo_core::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    drive.get_range(path, offset, len, &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn a_range_read_returns_exactly_the_bytes_asked_for() {
+    const C: usize = zenkumo_core::CHUNK_SIZE;
+    let f = fixture();
+    let mut drive = init(&f);
+    let data = content(2 * C + 100);
+    drive.put("/big", &data[..]).unwrap();
+    let at =
+        |offset: usize, len: usize| get_range(&drive, "/big", offset as u64, len as u64).unwrap();
+
+    assert_eq!(at(10, 20), &data[10..30]);
+    // Across a Chunk boundary.
+    assert_eq!(at(C - 5, 10), &data[C - 5..C + 5]);
+    // Spanning a whole Chunk and parts of both neighbours.
+    assert_eq!(at(C - 1, C + 2), &data[C - 1..=2 * C]);
+    // At the end of the file, and asking past it.
+    assert_eq!(at(2 * C + 90, 10), &data[2 * C + 90..]);
+    assert_eq!(at(2 * C + 90, 1000), &data[2 * C + 90..]);
+    assert_eq!(at(data.len(), 10), b"");
+    assert_eq!(at(5, 0), b"");
+}
+
+#[test]
+fn a_range_read_needs_only_the_chunks_covering_the_range() {
+    const C: usize = zenkumo_core::CHUNK_SIZE;
+    let f = fixture();
+    let mut drive = init(&f);
+    let data = content(3 * C);
+    drive.put("/big", &data[..]).unwrap();
+    let aside = f.blobs.with_file_name("aside");
+    std::fs::create_dir(&aside).unwrap();
+    let blobs: Vec<(PathBuf, PathBuf)> = blob_files(&f)
+        .into_iter()
+        .map(|blob| {
+            let moved = aside.join(blob.file_name().unwrap());
+            std::fs::rename(&blob, &moved).unwrap();
+            (blob, moved)
+        })
+        .collect();
+    assert_eq!(blobs.len(), 3);
+
+    // With only one Chunk's Replica in place, a range inside the middle
+    // Chunk is readable for exactly one of them.
+    let mut readable = 0;
+    for (blob, moved) in &blobs {
+        std::fs::rename(moved, blob).unwrap();
+        if let Ok(bytes) = get_range(&drive, "/big", (C + 7) as u64, 100) {
+            assert_eq!(bytes, &data[C + 7..C + 107]);
+            readable += 1;
+        }
+        std::fs::rename(blob, moved).unwrap();
+    }
+    assert_eq!(readable, 1);
+}
