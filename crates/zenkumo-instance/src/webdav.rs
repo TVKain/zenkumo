@@ -24,7 +24,7 @@ use dav_server::fs::{
     OpenOptions, ReadDirMeta,
 };
 use futures_util::{FutureExt, stream};
-use zenkumo_core::{CHUNK_SIZE, Drive, Error, Stat};
+use zenkumo_core::{CHUNK_SIZE, Drive, Error, PinnedFile, Stat};
 
 use crate::server::{Instance, Phase};
 
@@ -239,15 +239,25 @@ impl DriveFs {
 
     async fn open_for_get(&self, path: String) -> FsResult<Box<dyn DavFile>> {
         let target = path.clone();
-        let stat = self.with_drive(move |drive| drive.stat(&target)).await?;
-        let Stat::File { size, .. } = stat else {
+        let (stat, file) = self
+            .with_drive(move |drive| {
+                let stat = drive.stat(&target)?;
+                // A folder, which WebDAV does not GET.
+                let Stat::File { .. } = stat else {
+                    return Ok((stat, None));
+                };
+                Ok((stat, Some(drive.pin(&target)?)))
+            })
+            .await?;
+        let Some(file) = file else {
             return Err(FsError::Forbidden);
         };
         Ok(Box::new(Download {
             fs: self.clone(),
             path,
             meta: Meta(stat),
-            size,
+            size: file.size(),
+            file: Arc::new(file),
             position: 0,
             chunk: None,
         }))
@@ -371,12 +381,14 @@ impl DavFile for Upload {
     }
 }
 
-/// A Get on its way out, holding the one Chunk it is reading from.
+/// A Get on its way out, holding the one Chunk it is reading from. It
+/// reads the file as it was when the Get began, though a Put replaces it.
 struct Download {
     fs: DriveFs,
     path: String,
     meta: Meta,
     size: u64,
+    file: Arc<PinnedFile>,
     position: u64,
     /// The plaintext of the Chunk last fetched, and where it starts.
     chunk: Option<(u64, Bytes)>,
@@ -416,12 +428,12 @@ impl DavFile for Download {
             let start = self.position / C * C;
             let cached = matches!(&self.chunk, Some((at, _)) if *at == start);
             if !cached {
-                let path = self.path.clone();
+                let file = Arc::clone(&self.file);
                 let plain = self
                     .fs
                     .with_drive(move |drive| {
                         let mut plain = Vec::new();
-                        drive.get_range(&path, start, C, &mut plain)?;
+                        drive.get_pinned(&file, start, C, &mut plain)?;
                         Ok(plain)
                     })
                     .await?;

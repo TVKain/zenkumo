@@ -160,7 +160,12 @@ impl From<Response<ureq::Body>> for Reply {
                 .iter()
                 .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
                 .collect(),
-            body: response.body_mut().read_to_vec().unwrap(),
+            body: response
+                .body_mut()
+                .with_config()
+                .limit(u64::MAX)
+                .read_to_vec()
+                .unwrap(),
         }
     }
 }
@@ -372,4 +377,154 @@ fn changes_are_in_a_catalog_snapshot_once_the_instance_stops() {
         .assert()
         .success()
         .stdout("a.txt\t3\nb.txt\t3\n");
+}
+
+/// `len` bytes that differ from those of any other `seed`, Chunk by Chunk.
+fn pattern(seed: usize, len: usize) -> Vec<u8> {
+    (0..=250u8).cycle().skip(seed).take(len).collect()
+}
+
+/// Three Chunks' worth.
+const BIG: usize = 20 * 1024 * 1024;
+
+#[test]
+fn two_devices_putting_different_files_at_once_both_succeed() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    std::thread::scope(|s| {
+        for (name, seed) in [("/a.bin", 1), ("/b.bin", 2)] {
+            let dav = Dav::new(&instance, Some(&token));
+            s.spawn(move || assert_eq!(dav.put(name, &pattern(seed, BIG)).status, 201));
+        }
+    });
+    let dav = Dav::new(&instance, Some(&token));
+    for (name, seed) in [("/a.bin", 1), ("/b.bin", 2)] {
+        let got = dav.get(name);
+        assert_eq!(got.status, 200);
+        assert!(
+            got.body == pattern(seed, BIG),
+            "{name} read back other bytes"
+        );
+    }
+}
+
+#[test]
+fn two_devices_putting_one_path_at_once_leave_one_whole_file_and_no_extra_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    std::thread::scope(|s| {
+        for seed in [1, 2] {
+            let dav = Dav::new(&instance, Some(&token));
+            s.spawn(move || {
+                let status = dav.put("/same.bin", &pattern(seed, BIG)).status;
+                assert!(status == 201 || status == 204, "PUT gave {status}");
+            });
+        }
+    });
+    let got = Dav::new(&instance, Some(&token)).get("/same.bin");
+    assert_eq!(got.status, 200);
+    assert!(
+        got.body == pattern(1, BIG) || got.body == pattern(2, BIG),
+        "same.bin is neither upload whole"
+    );
+    assert_eq!(chunk_blobs(&tmp.path().join("blobs")).len(), 3);
+}
+
+#[test]
+fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replicated() {
+    let tmp = TempDir::new().unwrap();
+    let token = drive_with_a_device(&tmp);
+    for (name, path) in [("disk", "blobs"), ("spare", "spare")] {
+        on_the_box(&tmp)
+            .args(["account", "add", name, "local-dir", "--path", path])
+            .assert()
+            .success();
+    }
+    let instance = Instance::start(&tmp);
+    let device = || on_a_device(&tmp, &instance.url, &token, "pw");
+    device().arg("unlock").assert().success();
+    let files: Vec<(String, Vec<u8>)> = (0..6)
+        .map(|i| (format!("/f{i}.bin"), pattern(i, 9 * 1024 * 1024)))
+        .collect();
+
+    std::thread::scope(|s| {
+        let dav = Dav::new(&instance, Some(&token));
+        let files = &files;
+        s.spawn(move || {
+            for (name, body) in files {
+                assert_eq!(dav.put(name, body).status, 201, "PUT {name}");
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        device().args(["account", "rm", "disk"]).assert().success();
+        device().arg("scrub").assert().success();
+    });
+
+    let dav = Dav::new(&instance, Some(&token));
+    for (name, body) in &files {
+        let got = dav.get(name);
+        assert_eq!(got.status, 200, "GET {name}");
+        assert!(got.body == *body, "{name} read back other bytes");
+    }
+    device()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Under-replicated files: 0"));
+}
+
+#[test]
+fn a_get_while_the_file_is_replaced_gives_the_old_file_or_the_new_whole() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    let (old, new) = (pattern(1, BIG), pattern(2, BIG));
+    assert_eq!(dav.put("/f.bin", &old).status, 201);
+
+    // A GET read slowly, as by a client on a slow link: the file is
+    // replaced while the first of its Chunks is still on its way.
+    let address = instance.url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).unwrap();
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    write!(
+        stream,
+        "GET /dav/f.bin HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {auth}\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = std::io::BufReader::new(stream);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut response, &mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; 1024 * 1024];
+    std::io::Read::read_exact(&mut response, &mut body).unwrap();
+
+    let replaced = dav.put("/f.bin", &new).status;
+    assert!(replaced == 204 || replaced == 201, "PUT gave {replaced}");
+
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut response, (BIG - body.len()) as u64),
+        &mut body,
+    )
+    .ok();
+    assert_eq!(length, Some(BIG));
+    assert!(
+        body == old || body == new,
+        "the GET gave {} bytes, {}",
+        body.len(),
+        if body.len() == BIG {
+            "a mix of the two"
+        } else {
+            "cut short"
+        }
+    );
 }

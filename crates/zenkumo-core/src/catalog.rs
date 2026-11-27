@@ -747,18 +747,32 @@ impl Catalog {
         Ok(())
     }
 
-    /// Where the Replica's blob is, if its Provider said.
+    /// Where the Replica's blob is, if its Provider said; or, once the
+    /// Replica is forgotten and its blob is garbage not yet deleted (as a
+    /// pinned file still reads it), where that blob is.
     pub fn replica_locator(&self, replica: ReplicaRef<'_>) -> Result<Option<Locator>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT locator FROM replicas WHERE chunk_id = ?1 AND account_id = ?2",
+                "SELECT locator FROM replicas WHERE chunk_id = ?1 AND account_id = ?2
+                 UNION ALL
+                 SELECT locator FROM garbage WHERE blob_id = ?1 AND account_id = ?2
+                 LIMIT 1",
                 params![replica.chunk_id, replica.account_id],
                 |r| r.get::<_, Option<String>>(0),
             )
             .optional()?
             .flatten()
             .map(Locator))
+    }
+
+    /// The Storage Accounts holding a Replica of the Chunk now.
+    pub fn holders_of(&self, chunk_id: &str) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id FROM replicas WHERE chunk_id = ?1")?;
+        let rows = stmt.query_map([chunk_id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Forgets a Replica whose blob is gone from its Storage Account.
