@@ -3,12 +3,13 @@
 //!
 //! A Put is written to an unnamed temporary file as it arrives, and stored
 //! in the Virtual Drive only when the upload ends: it completes once every
-//! Chunk is fully replicated, or fails and leaves no file. A Get is read
-//! out to a temporary file the same way before it is sent.
+//! Chunk is fully replicated, or fails and leaves no file. A Get fetches
+//! one Chunk at a time, only those covering what the client reads, so a
+//! `Range` request touches just the Chunks it needs.
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -19,7 +20,7 @@ use dav_server::fs::{
     OpenOptions, ReadDirMeta,
 };
 use futures_util::{FutureExt, stream};
-use zenkumo_core::{Drive, Error, Stat};
+use zenkumo_core::{CHUNK_SIZE, Drive, Error, Stat};
 
 use crate::server::{Instance, Phase};
 
@@ -228,21 +229,18 @@ impl DriveFs {
     }
 
     async fn open_for_get(&self, path: String) -> FsResult<Box<dyn DavFile>> {
-        let (file, stat) = self
-            .with_drive(move |drive| {
-                let stat = drive.stat(&path)?;
-                if let Stat::Folder { .. } = stat {
-                    return Err(Error::IsAFolder(path));
-                }
-                let mut spool = tempfile::tempfile()?;
-                drive.get(&path, &mut spool)?;
-                spool.rewind()?;
-                Ok((spool, stat))
-            })
-            .await?;
+        let target = path.clone();
+        let stat = self.with_drive(move |drive| drive.stat(&target)).await?;
+        let Stat::File { size, .. } = stat else {
+            return Err(FsError::Forbidden);
+        };
         Ok(Box::new(Download {
-            file,
+            fs: self.clone(),
+            path,
             meta: Meta(stat),
+            size,
+            position: 0,
+            chunk: None,
         }))
     }
 }
@@ -364,11 +362,24 @@ impl DavFile for Upload {
     }
 }
 
-/// A Get on its way out.
-#[derive(Debug)]
+/// A Get on its way out, holding the one Chunk it is reading from.
 struct Download {
-    file: File,
+    fs: DriveFs,
+    path: String,
     meta: Meta,
+    size: u64,
+    position: u64,
+    /// The plaintext of the Chunk last fetched, and where it starts.
+    chunk: Option<(u64, Bytes)>,
+}
+
+impl fmt::Debug for Download {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Download")
+            .field("path", &self.path)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DavFile for Download {
@@ -385,28 +396,49 @@ impl DavFile for Download {
         futures_util::future::ready(Err(FsError::Forbidden)).boxed()
     }
 
+    /// Up to `count` bytes from the current position, never crossing into
+    /// the next Chunk: the client asks again for the rest.
     fn read_bytes(&'_ mut self, count: usize) -> FsFuture<'_, Bytes> {
-        let mut buf = vec![0u8; count];
-        let mut filled = 0;
-        let result = loop {
-            match self.file.read(&mut buf[filled..]) {
-                Ok(0) => break Ok(()),
-                Ok(n) => {
-                    filled += n;
-                    if filled == count {
-                        break Ok(());
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => break Err(io_error(&e)),
+        async move {
+            const C: u64 = CHUNK_SIZE as u64;
+            if self.position >= self.size || count == 0 {
+                return Ok(Bytes::new());
             }
-        };
-        buf.truncate(filled);
-        futures_util::future::ready(result.map(|()| Bytes::from(buf))).boxed()
+            let start = self.position / C * C;
+            let cached = matches!(&self.chunk, Some((at, _)) if *at == start);
+            if !cached {
+                let path = self.path.clone();
+                let plain = self
+                    .fs
+                    .with_drive(move |drive| {
+                        let mut plain = Vec::new();
+                        drive.get_range(&path, start, C, &mut plain)?;
+                        Ok(plain)
+                    })
+                    .await?;
+                self.chunk = Some((start, Bytes::from(plain)));
+            }
+            let (_, plain) = self.chunk.as_ref().ok_or(FsError::GeneralFailure)?;
+            let from =
+                usize::try_from(self.position - start).map_err(|_| FsError::GeneralFailure)?;
+            let to = plain.len().min(from.saturating_add(count));
+            let bytes = plain.slice(from.min(to)..to);
+            self.position += bytes.len() as u64;
+            Ok(bytes)
+        }
+        .boxed()
     }
 
     fn seek(&'_ mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
-        futures_util::future::ready(self.file.seek(pos).map_err(|e| io_error(&e))).boxed()
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.size.checked_add_signed(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
+        };
+        let result = target
+            .ok_or(FsError::GeneralFailure)
+            .inspect(|&n| self.position = n);
+        futures_util::future::ready(result).boxed()
     }
 
     fn flush(&'_ mut self) -> FsFuture<'_, ()> {

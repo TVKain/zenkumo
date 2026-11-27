@@ -314,7 +314,15 @@ impl Drive {
 
     /// Streams the file at `path` into `out`, one Chunk at a time, checking
     /// each Chunk's integrity. Returns the number of bytes written.
-    pub fn get(&self, path: &str, mut out: impl Write) -> Result<u64> {
+    pub fn get(&self, path: &str, out: impl Write) -> Result<u64> {
+        self.get_range(path, 0, u64::MAX, out)
+    }
+
+    /// Streams `len` bytes of the file at `path`, from `offset`, into `out`,
+    /// fetching only the Chunks that cover them. A range running past the
+    /// end of the file stops there. Returns the number of bytes written.
+    pub fn get_range(&self, path: &str, offset: u64, len: u64, mut out: impl Write) -> Result<u64> {
+        const C: u64 = CHUNK_SIZE as u64;
         let path = normalise(path)?;
         let Some(file) = self.catalog.file(&path)? else {
             return Err(if self.catalog.is_folder(&path)? {
@@ -323,21 +331,35 @@ impl Drive {
                 Error::NotFound(path)
             });
         };
+        let end = offset.saturating_add(len).min(file.size);
         let mut written = 0u64;
-        for (index, chunk) in file.chunks.iter().enumerate() {
-            let index = index as u64;
-            let plain = self
-                .read_chunk(&chunk.id, &chunk.holders)
-                .map_err(|failure| failure.for_chunk(path.clone(), index))?
-                .plain;
-            out.write_all(&plain)?;
-            written += plain.len() as u64;
-        }
-        if written != file.size {
-            return Err(Error::Integrity {
-                path,
-                index: file.chunks.len() as u64,
-            });
+        if offset < end {
+            // Every Chunk but the last holds exactly CHUNK_SIZE bytes.
+            for index in offset / C..=(end - 1) / C {
+                let integrity = || Error::Integrity {
+                    path: path.clone(),
+                    index,
+                };
+                let chunk = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| file.chunks.get(i))
+                    .ok_or_else(integrity)?;
+                let plain = self
+                    .read_chunk(&chunk.id, &chunk.holders)
+                    .map_err(|failure| failure.for_chunk(path.clone(), index))?
+                    .plain;
+                let start = index * C;
+                if plain.len() as u64 != C.min(file.size - start) {
+                    return Err(integrity());
+                }
+                let from =
+                    usize::try_from(offset.saturating_sub(start)).map_err(|_| integrity())?;
+                let to = usize::try_from(end - start)
+                    .map_err(|_| integrity())?
+                    .min(plain.len());
+                out.write_all(&plain[from..to])?;
+                written += (to - from) as u64;
+            }
         }
         out.flush()?;
         Ok(written)
