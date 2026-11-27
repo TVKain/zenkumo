@@ -17,6 +17,7 @@ pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
+pub use drive::devices::{DeviceToken, LockedDrive};
 pub use drive::snapshots::{RestoreOptions, RestoreReport};
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, Removal, RemovalReport,

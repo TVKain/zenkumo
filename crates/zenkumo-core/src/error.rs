@@ -43,6 +43,8 @@ pub enum Error {
     ChunkHasNoReplicas { path: String, index: u64 },
     #[error("a Storage Account named {0} already exists")]
     StorageAccountExists(String),
+    #[error("a Device named {0} already exists")]
+    DeviceExists(String),
     #[error("no Storage Account named {0}")]
     UnknownStorageAccount(String),
     #[error("cannot add {name}: that storage is already Storage Account {existing}")]

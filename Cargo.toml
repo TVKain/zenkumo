@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/zenkumo-core", "crates/zenkumo-cli"]
+members = ["crates/zenkumo-core", "crates/zenkumo-cli", "crates/zenkumo-instance"]
 
 [workspace.package]
 edition = "2024"
@@ -19,8 +19,4 @@ missing_errors_doc = "allow"
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
-opt-level = 3
-[profile.dev.package.chacha20]
-opt-level = 3
-[profile.dev.package.poly1305]
 opt-level = 3

@@ -12,7 +12,7 @@ use crate::provider::Locator;
 use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -69,6 +69,12 @@ CREATE TABLE garbage (
 CREATE TABLE pending_takeovers (
     account_id    INTEGER PRIMARY KEY REFERENCES storage_accounts(id) ON DELETE CASCADE,
     from_instance TEXT NOT NULL
+);
+-- Devices allowed to reach this Instance (ADR 0007). Only a hash of each
+-- Device Token is kept, so the Catalog and its snapshots never reveal one.
+CREATE TABLE devices (
+    name       TEXT PRIMARY KEY,
+    token_hash BLOB NOT NULL UNIQUE
 );
 ";
 
@@ -190,6 +196,30 @@ impl Catalog {
             });
         }
         Ok(Catalog { conn })
+    }
+
+    /// Records a Device by the hash of its Device Token.
+    pub fn add_device(&self, name: &str, token_hash: &[u8]) -> Result<()> {
+        let added = self.conn.execute(
+            "INSERT INTO devices (name, token_hash) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
+            params![name, token_hash],
+        )?;
+        if added == 0 {
+            return Err(Error::DeviceExists(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// The name of the Device whose Device Token has this hash.
+    pub fn device_by_token_hash(&self, token_hash: &[u8]) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM devices WHERE token_hash = ?1",
+                [token_hash],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Stores the locked Master Key, replacing any stored before.
