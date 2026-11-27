@@ -245,3 +245,29 @@ fn webdav_needs_a_device_token_of_this_instance_and_an_unlocked_drive() {
         locked.text()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn changes_are_in_a_catalog_snapshot_once_the_instance_stops() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.mkcol("/docs").status, 201);
+    assert_eq!(dav.put("/docs/a.txt", b"one").status, 201);
+    assert_eq!(dav.put("/docs/b.txt", b"two").status, 201);
+
+    // Well within the quiet time, so only stopping takes the snapshot.
+    assert!(instance.terminate().success());
+
+    // The Catalog is lost; the snapshot on the Storage Account has it all.
+    std::fs::remove_dir_all(tmp.path().join("home")).unwrap();
+    on_the_box(&tmp)
+        .args(["restore", "local-dir", "--path", "blobs"])
+        .assert()
+        .success();
+    on_the_box(&tmp)
+        .args(["ls", "/docs"])
+        .assert()
+        .success()
+        .stdout("a.txt\t3\nb.txt\t3\n");
+}

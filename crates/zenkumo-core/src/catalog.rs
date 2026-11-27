@@ -327,6 +327,18 @@ impl Catalog {
         )?)
     }
 
+    /// How many Catalog Snapshots have been sealed.
+    #[cfg(test)]
+    pub fn snapshots_sealed(&self) -> u64 {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'snapshot_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     /// The whole Catalog as one SQLite database file.
     pub fn serialize(&mut self) -> Result<Vec<u8>> {
         Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec())
