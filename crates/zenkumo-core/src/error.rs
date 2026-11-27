@@ -45,6 +45,8 @@ pub enum Error {
     StorageAccountExists(String),
     #[error("a Device named {0} already exists")]
     DeviceExists(String),
+    #[error("no Device named {0}")]
+    UnknownDevice(String),
     #[error("no Storage Account named {0}")]
     UnknownStorageAccount(String),
     #[error("cannot add {name}: that storage is already Storage Account {existing}")]

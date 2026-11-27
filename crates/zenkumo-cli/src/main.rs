@@ -98,6 +98,10 @@ enum Command {
 enum DeviceCommand {
     /// Allow a new Device, and show its Device Token once.
     Add { name: String },
+    /// List the Devices allowed to reach this Instance.
+    Ls,
+    /// Shut out a Device at once. Every other Device keeps its access.
+    Revoke { name: String },
 }
 
 #[derive(Subcommand)]
@@ -278,7 +282,8 @@ fn writes(command: &Command) -> bool {
         | Command::Get { .. }
         | Command::Status
         | Command::Config(ConfigCommand::ReplicationFactor { factor: None })
-        | Command::Account(AccountCommand::Ls) => false,
+        | Command::Account(AccountCommand::Ls)
+        | Command::Device(DeviceCommand::Ls) => false,
         Command::Init { .. }
         | Command::Restore { .. }
         | Command::Snapshot
@@ -306,6 +311,18 @@ fn on_instance(url: &str, command: &Command) -> Result<()> {
         Command::Unlock => {
             instance.unlock(&passphrase("Passphrase: ")?)?;
             println!("Unlocked the Instance at {url}.");
+        }
+        Command::Device(DeviceCommand::Add { name }) => {
+            print_new_device(name, &instance.add_device(name)?);
+        }
+        Command::Device(DeviceCommand::Ls) => {
+            for name in instance.devices()? {
+                println!("{name}");
+            }
+        }
+        Command::Device(DeviceCommand::Revoke { name }) => {
+            instance.revoke_device(name)?;
+            println!("Revoked Device {name}.");
         }
         Command::Status => {
             let status = instance.status()?;
@@ -351,6 +368,12 @@ fn restore(home: &Path, provider: ProviderKind, login: LoginArgs) -> Result<()> 
     Ok(())
 }
 
+fn print_new_device(name: &str, token: &DeviceToken) {
+    println!("Added Device {name}.");
+    println!("Device Token: {}", token.expose());
+    println!("Keep it secret: it is shown only this once.");
+}
+
 fn warn_of_snapshot_problem(drive: &Drive) {
     if let Some(problem) = drive.snapshot_problem() {
         eprintln!("zenkumo: warning: {problem}");
@@ -366,10 +389,16 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             unreachable!("handled before opening")
         }
         Command::Device(DeviceCommand::Add { name }) => {
-            let token = drive.add_device(&name)?;
-            println!("Added Device {name}.");
-            println!("Device Token: {}", token.expose());
-            println!("Keep it secret: it is shown only this once.");
+            print_new_device(&name, &drive.add_device(&name)?);
+        }
+        Command::Device(DeviceCommand::Ls) => {
+            for name in drive.devices()? {
+                println!("{name}");
+            }
+        }
+        Command::Device(DeviceCommand::Revoke { name }) => {
+            drive.revoke_device(&name)?;
+            println!("Revoked Device {name}.");
         }
         Command::Snapshot => {
             drive.snapshot()?;
