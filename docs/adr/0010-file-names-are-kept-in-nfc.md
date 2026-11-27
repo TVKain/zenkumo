@@ -1,0 +1,5 @@
+# File names are kept in Unicode NFC
+
+Every path is put in Unicode Normalization Form C (NFC) on its way into the Virtual Drive, from the CLI and over WebDAV alike. So "café" spelt with one code point for é and "café" spelt as e plus a combining accent (NFD) name the same file, and the name is stored, listed and restored in NFC. Only the normalisation changes. Case, spaces and every other character are kept exactly as given.
+
+Devices disagree about how to spell a name. macOS has long handed out NFD names, while Windows, Linux and most phones use NFC. Without normalisation, a file put from a Mac and opened from a PC would look like two files with the same name, or none at all. We rejected keeping names byte for byte, as Linux file systems do, because that pushes the problem onto every Device. We also rejected NFKC, which folds look-alikes such as "ﬁ" into "fi" and would change names people chose. The cost is that a name put in NFD lists back in NFC, and two files whose names differ only in normalisation can't both exist.
