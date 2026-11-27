@@ -299,3 +299,36 @@ fn a_lost_catalog_is_restored_from_one_storage_account() {
     ok(&["get", "/hello.txt", "-"]).stdout("hello");
     ok(&["account", "ls"]).stdout(contains("a").and(contains("b")));
 }
+
+#[test]
+fn passphrase_change_relocks_the_drive_and_its_snapshots() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "old").args(args).assert().success();
+    ok(&["init", "--replication-factor", "1"]);
+    ok(&["account", "add", "a", "local-dir", "--path", "a"]);
+    ok(&["put", "hello.txt", "/hello.txt"]);
+
+    zenkumo(&tmp, "old")
+        .env("ZENKUMO_NEW_PASSPHRASE", "new")
+        .args(["passphrase", "change"])
+        .assert()
+        .success()
+        .stdout(contains("Changed the Passphrase"));
+
+    zenkumo(&tmp, "old")
+        .args(["ls", "/"])
+        .assert()
+        .failure()
+        .stderr(contains("wrong Passphrase"));
+    zenkumo(&tmp, "new")
+        .args(["get", "/hello.txt", "-"])
+        .assert()
+        .success()
+        .stdout("hello");
+    std::fs::remove_dir_all(tmp.path().join("home")).unwrap();
+    zenkumo(&tmp, "new")
+        .args(["restore", "local-dir", "--path", "a"])
+        .assert()
+        .success();
+}

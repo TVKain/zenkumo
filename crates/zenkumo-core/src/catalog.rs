@@ -188,6 +188,21 @@ impl Catalog {
         Ok(Catalog { conn })
     }
 
+    /// Replaces the stored Master Key with the same key locked differently.
+    pub fn set_locked_master_key(&mut self, locked: &LockedMasterKey) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let set = |k: &str, v: &dyn rusqlite::ToSql| {
+            tx.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![k, v])
+        };
+        set("kdf_salt", &locked.salt)?;
+        set("kdf_m_cost", &locked.m_cost)?;
+        set("kdf_t_cost", &locked.t_cost)?;
+        set("kdf_p_cost", &locked.p_cost)?;
+        set("master_key", &locked.sealed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn locked_master_key(&self) -> Result<LockedMasterKey> {
         let get = |k: &str| -> Result<rusqlite::types::Value> {
             self.conn

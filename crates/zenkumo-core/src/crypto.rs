@@ -83,11 +83,13 @@ pub fn random_id() -> String {
 
 #[derive(Clone)]
 pub struct MasterKey {
+    /// Kept so the key can be locked again under a new Passphrase.
+    bytes: [u8; KEY_LEN],
     cipher: XChaCha20Poly1305,
 }
 
 /// The Master Key as stored in the Catalog: locked by the Passphrase.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LockedMasterKey {
     pub salt: Vec<u8>,
     pub m_cost: u32,
@@ -100,19 +102,31 @@ pub struct LockedMasterKey {
 impl MasterKey {
     /// Generates a fresh Master Key and locks it with the Passphrase.
     pub fn generate(passphrase: &str, cost: KdfCost) -> Result<(MasterKey, LockedMasterKey)> {
-        let key = random_bytes::<KEY_LEN>();
-        let (m_cost, t_cost, p_cost) = cost.params();
+        let key = MasterKey::from_bytes(&random_bytes::<KEY_LEN>());
+        let locked = key.lock_with(passphrase, cost.params())?;
+        Ok((key, locked))
+    }
+
+    /// Locks this Master Key under `passphrase`, as strongly as `like` is
+    /// locked but with a fresh salt.
+    pub fn lock(&self, passphrase: &str, like: &LockedMasterKey) -> Result<LockedMasterKey> {
+        self.lock_with(passphrase, (like.m_cost, like.t_cost, like.p_cost))
+    }
+
+    fn lock_with(
+        &self,
+        passphrase: &str,
+        (m_cost, t_cost, p_cost): (u32, u32, u32),
+    ) -> Result<LockedMasterKey> {
         let salt = random_bytes::<SALT_LEN>().to_vec();
         let kek = derive(passphrase, &salt, m_cost, t_cost, p_cost)?;
-        let sealed = seal(&kek, &key, MASTER_KEY_AAD);
-        let locked = LockedMasterKey {
+        Ok(LockedMasterKey {
+            sealed: seal(&kek, &self.bytes, MASTER_KEY_AAD),
             salt,
             m_cost,
             t_cost,
             p_cost,
-            sealed,
-        };
-        Ok((MasterKey::from_bytes(&key), locked))
+        })
     }
 
     /// Unlocks a stored Master Key; a wrong Passphrase fails cleanly.
@@ -141,8 +155,9 @@ impl MasterKey {
     }
 
     fn from_bytes(key: &[u8]) -> MasterKey {
-        let cipher = XChaCha20Poly1305::new_from_slice(key).expect("key is 32 bytes");
-        MasterKey { cipher }
+        let bytes: [u8; KEY_LEN] = key.try_into().expect("key is 32 bytes");
+        let cipher = XChaCha20Poly1305::new(&bytes.into());
+        MasterKey { bytes, cipher }
     }
 
     /// Encrypts a Storage Account's login, bound to the account's uid.
