@@ -1,0 +1,11 @@
+# The Instance serves Devices and holds the unlocked Master Key
+
+After v1, the Zenkumo Instance can run as a long-running service on a box the user controls, and the user reaches the one Virtual Drive from several Devices: files over WebDAV, administration through the `zenkumo` CLI talking to the Instance. The Instance is then the only writer of the Catalog; a CLI run on the same machine refuses to write while the Instance serves that Catalog. The one-shot CLI of v1 remains for using Zenkumo on a single machine with no service.
+
+The Instance, not each Device, encrypts and decrypts. It unlocks the Master Key with the Passphrase and keeps it only in memory, so the box sees files in plaintext while the Providers still see only ciphertext. We rejected encrypting on each Device: every Device would need the Passphrase and its own copy of the crypto, phones included, to protect against a box the user already owns. Because the key lives only in memory, the Instance starts locked after every restart and serves nothing until a Device unlocks it with a Device Token and the Passphrase. A box that is stolen powered off therefore reveals nothing. Unlocking unattended from a Passphrase stored on the box is an explicit opt-in that gives up that protection.
+
+Each Device has its own revocable Device Token, so a lost phone is shut out without changing the Passphrase. The first can be issued only on the box itself. Device Tokens are kept hashed in the Catalog, so they survive a restore along with the account logins.
+
+The Instance listens on localhost by default and leaves TLS to a reverse proxy or a private network; serving plain HTTP on any other address needs an explicit flag. We rejected managing certificates ourselves as a security liability that others already solve.
+
+This amends ADR 0003's "after every change": a file manager copying a folder over WebDAV makes hundreds of changes, and a Catalog Snapshot per change would hit Providers' rate limits. The Instance takes a snapshot once changes have been quiet for about 30 seconds, at most every few minutes during continuous writing, and at once on shutdown. If the box dies mid-burst, a restore misses only the newest few seconds of changes. The one-shot CLI still snapshots after every command.

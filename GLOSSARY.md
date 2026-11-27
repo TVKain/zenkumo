@@ -26,6 +26,14 @@ _Avoid_: Lock, claim, lease
 The single unified namespace of files the user sees, independent of which Storage Accounts physically hold the data.
 _Avoid_: Pool, volume, storage account
 
+**Device**:
+A phone, laptop or other machine the user has authorised to reach their Zenkumo Instance.
+_Avoid_: Client, node, session
+
+**Device Token**:
+The revocable secret one Device uses to reach the Zenkumo Instance; revoking it shuts out that Device alone.
+_Avoid_: API key, password
+
 ### Data
 
 **Chunk**:
