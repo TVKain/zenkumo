@@ -281,9 +281,16 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Unlock = cli.command {
         bail!("`unlock` works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
     }
-    // While an Instance serves this home, it is the only writer.
+    // While an Instance serves this home, it is the only writer; local
+    // writers take turns (#88).
     let _writing = writes(&cli.command)
-        .then(|| LocalWriteLock::claim(&home))
+        .then(|| {
+            LocalWriteLock::claim(&home, || {
+                eprintln!(
+                    "zenkumo: waiting for another zenkumo command to finish writing to this drive"
+                );
+            })
+        })
         .transpose()?;
     if let Command::Init { replication_factor } = cli.command {
         let passphrase = new_passphrase(PASSPHRASE_ENV)?;
