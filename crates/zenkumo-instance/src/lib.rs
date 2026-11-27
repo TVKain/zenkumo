@@ -5,6 +5,7 @@
 //! synchronous, behind a lock, and each request uses it in turn on a
 //! blocking thread.
 
+pub mod admin;
 mod api;
 mod client;
 mod server;
