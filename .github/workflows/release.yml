@@ -2,8 +2,10 @@ name: Release
 
 # Pushing a v* tag publishes that version (#45): binaries for each target on
 # a GitHub Release, and the container image on GHCR. Nothing is published
-# unless the version matches Cargo.toml and the whole CI gate and the live
-# Discord round trip pass.
+# unless the version matches Cargo.toml, the whole CI gate and the live
+# Discord round trip pass, and the Linux binaries and images about to be
+# shipped pass the end-to-end tests. Once published, what can be downloaded
+# is tested again.
 
 on:
   push:
@@ -87,9 +89,50 @@ jobs:
           path: dist/${{ env.NAME }}
           if-no-files-found: error
 
+  linux:
+    name: end to end (linux/${{ matrix.arch }})
+    needs: [version, binaries]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { arch: arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    env:
+      BIN: ${{ github.workspace }}/dist/${{ matrix.arch }}/zenkumo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: zenkumo-${{ matrix.target }}
+          path: artifact
+      - run: |
+          mkdir -p "$(dirname "$BIN")"
+          cp artifact/* "$BIN"
+          chmod +x "$BIN"
+          test "$("$BIN" --version)" = "zenkumo ${{ needs.version.outputs.version }}"
+      # The CLI's end-to-end tests, run on the very binary to be shipped.
+      - name: End-to-end tests of the release binary
+        run: cargo test --locked -p zenkumo-cli --tests
+        env:
+          ZENKUMO_TEST_BIN: ${{ env.BIN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: The image to be shipped
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: BINARY=prebuilt
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: zenkumo:release
+      - name: Image test
+        run: .github/scripts/image-test.sh zenkumo:release "$BIN"
+
   image:
     name: container image
-    needs: [version, ci, discord, binaries]
+    needs: [version, ci, discord, binaries, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -109,22 +152,6 @@ jobs:
           echo "IMAGE=ghcr.io/${owner,,}/zenkumo" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Build for this machine
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          build-args: BINARY=prebuilt
-          platforms: linux/amd64
-          load: true
-          tags: zenkumo:release
-      - name: It starts a locked Instance
-        run: |
-          test "$(docker run --rm zenkumo:release --version)" = "zenkumo ${{ needs.version.outputs.version }}"
-          docker run --rm -e ZENKUMO_PASSPHRASE=pw -v zk:/data zenkumo:release init
-          docker run -d --name zk -p 127.0.0.1:7878:7878 -v zk:/data zenkumo:release
-          sleep 2
-          docker logs zk | grep -q "Listening on"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7878/api/status)" = 401
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -143,7 +170,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [version, ci, discord, binaries, image]
+    needs: [version, ci, discord, binaries, linux, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -175,3 +202,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Zenkumo $GITHUB_REF_NAME" --notes-file notes.md dist/*
+
+  published:
+    name: published (linux/${{ matrix.arch }})
+    needs: [version, release]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { arch: arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: The binary on the Release matches its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir published && cd published
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -p "zenkumo-$VERSION-${{ matrix.target }}"
+          sha256sum --ignore-missing --strict -c SHA256SUMS
+          chmod +x "zenkumo-$VERSION-${{ matrix.target }}"
+      - name: The image on GHCR is this version, and :latest is it too
+        run: |
+          owner=${{ github.repository_owner }}
+          image=ghcr.io/${owner,,}/zenkumo
+          docker pull -q "$image:$VERSION"
+          docker pull -q "$image:latest"
+          test "$(docker image inspect -f '{{.Id}}' "$image:$VERSION")" = "$(docker image inspect -f '{{.Id}}' "$image:latest")"
+          echo "IMAGE=$image:$VERSION" >> "$GITHUB_ENV"
+      - name: Image test, of what users download
+        run: .github/scripts/image-test.sh "$IMAGE" "published/zenkumo-$VERSION-${{ matrix.target }}"
