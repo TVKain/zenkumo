@@ -1,0 +1,45 @@
+# A sample systemd unit for the Zenkumo Instance. Copy it to
+# /etc/systemd/system/, create the user and home, then:
+#
+#   sudo useradd --system --home-dir /var/lib/zenkumo zenkumo
+#   sudo -u zenkumo ZENKUMO_HOME=/var/lib/zenkumo zenkumo init
+#   sudo -u zenkumo ZENKUMO_HOME=/var/lib/zenkumo zenkumo device add laptop
+#   sudo systemctl enable --now zenkumo
+#
+# It starts locked after every restart; unlock it from a Device with
+# `zenkumo unlock`. It listens on localhost: reach it through a TLS reverse
+# proxy or a private network such as Tailscale.
+
+[Unit]
+Description=Zenkumo Instance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=zenkumo
+Group=zenkumo
+Environment=ZENKUMO_HOME=/var/lib/zenkumo
+StateDirectory=zenkumo
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/zenkumo serve --listen 127.0.0.1:7878
+# To unlock unattended, at the cost of a stolen box revealing every file:
+#Environment=ZENKUMO_PASSPHRASE_FILE=/etc/zenkumo/passphrase
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
