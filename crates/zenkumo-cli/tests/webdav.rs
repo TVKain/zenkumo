@@ -2,6 +2,11 @@
 
 mod common;
 
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
 use base64::Engine;
 use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
 use tempfile::TempDir;
@@ -99,6 +104,45 @@ impl Dav {
         names.sort();
         names
     }
+}
+
+/// Starts a PUT of `size` bytes to `path`, sends only `sent`, and hangs up,
+/// as a client does when its connection drops or it is closed mid-upload.
+fn put_and_hang_up(instance: &Instance, token: &str, path: &str, size: usize, sent: &[u8]) {
+    let address = instance.url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).unwrap();
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    write!(
+        stream,
+        "PUT /dav{path} HTTP/1.1\r\nHost: {address}\r\n\
+         Authorization: Basic {auth}\r\nContent-Length: {size}\r\n\r\n"
+    )
+    .unwrap();
+    stream.write_all(sent).unwrap();
+    stream.flush().unwrap();
+    // Let the Instance read what came, then hang up.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+/// The blobs of Chunks in a local-dir Storage Account: everything but
+/// Zenkumo's own Owner Marker and Catalog Snapshots.
+fn chunk_blobs(dir: &Path) -> Vec<String> {
+    let mut blobs = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            blobs.extend(chunk_blobs(&path));
+        } else {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("zenkumo-") {
+                blobs.push(name);
+            }
+        }
+    }
+    blobs.sort();
+    blobs
 }
 
 struct Reply {
@@ -225,6 +269,40 @@ fn an_upload_is_buffered_in_the_zenkumo_home_not_the_system_temp_folder() {
     let put = dav.put("/big.bin", b"buffered in the home");
     assert_eq!(put.status, 201, "{}", put.text());
     assert_eq!(dav.get("/big.bin").body, b"buffered in the home");
+}
+
+#[test]
+fn an_upload_whose_client_hangs_up_leaves_no_file_and_no_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let blobs = tmp.path().join("blobs");
+    let before = chunk_blobs(&blobs);
+
+    // Past the first Chunk, so some of it could have been stored already.
+    let sent = vec![7u8; 9 * 1024 * 1024];
+    put_and_hang_up(&instance, &token, "/half.bin", 20 * 1024 * 1024, &sent);
+
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.get("/half.bin").status, 404);
+    assert_eq!(dav.ls("/"), Vec::<String>::new());
+    assert_eq!(chunk_blobs(&blobs), before);
+}
+
+#[test]
+fn an_interrupted_upload_over_a_file_keeps_the_old_file() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
+    let blobs = tmp.path().join("blobs");
+    let before = chunk_blobs(&blobs);
+
+    put_and_hang_up(&instance, &token, "/notes.txt", 1000, b"the new no");
+
+    let got = dav.get("/notes.txt");
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"the old notes");
+    assert_eq!(chunk_blobs(&blobs), before);
 }
 
 #[test]
