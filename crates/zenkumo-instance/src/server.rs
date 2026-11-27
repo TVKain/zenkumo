@@ -6,17 +6,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use dav_server::DavHandler;
 use dav_server::fakels::FakeLs;
 use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock};
 
-use crate::api::{self, Refusal, Status, UnlockRequest};
+use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
 use crate::webdav::DriveFs;
 
 /// Where the Virtual Drive is served over WebDAV.
@@ -44,6 +44,8 @@ pub fn serve(home: &Path, listener: TcpListener) -> zenkumo_core::Result<()> {
     let app = Router::new()
         .route(api::UNLOCK, post(unlock))
         .route(api::STATUS, get(status))
+        .route(api::DEVICES, get(devices).post(add_device))
+        .route(api::DEVICE, delete(revoke_device))
         .route(DAV, any(webdav))
         .route(&format!("{DAV}/"), any(webdav))
         .route(&format!("{DAV}/{{*path}}"), any(webdav))
@@ -125,6 +127,8 @@ impl From<Error> for Refused {
     fn from(e: Error) -> Refused {
         let status = match e {
             Error::WrongPassphrase => StatusCode::FORBIDDEN,
+            Error::DeviceExists(_) => StatusCode::CONFLICT,
+            Error::UnknownDevice(_) => StatusCode::NOT_FOUND,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Refused(status, e.to_string())
@@ -241,10 +245,7 @@ async fn unlock(
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {
-    as_device(Arc::clone(&app.instance), &headers, |_, phase| {
-        let Phase::Unlocked(drive) = phase else {
-            return Err(Refused::locked());
-        };
+    on_drive(&app, &headers, |drive| {
         Ok(Json(Status {
             replication_factor: drive.replication_factor()?.get(),
             under_replicated_files: drive.under_replicated_files()?,
@@ -272,4 +273,60 @@ async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
         .await
         .map(axum::body::Body::new)
         .into_response()
+}
+
+/// Runs `work` on the unlocked drive, as the Device presenting `headers`.
+async fn on_drive<T: Send + 'static>(
+    app: &App,
+    headers: &HeaderMap,
+    work: impl FnOnce(&mut Drive) -> Result<T, Refused> + Send + 'static,
+) -> Result<T, Refused> {
+    as_device(Arc::clone(&app.instance), headers, |_, phase| {
+        let Phase::Unlocked(drive) = phase else {
+            return Err(Refused::locked());
+        };
+        work(drive)
+    })
+    .await
+}
+
+async fn devices(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Devices>, Refused> {
+    on_drive(&app, &headers, |drive| {
+        Ok(Json(Devices {
+            names: drive.devices()?,
+        }))
+    })
+    .await
+}
+
+async fn add_device(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<AddDevice>,
+) -> Result<(StatusCode, Json<AddedDevice>), Refused> {
+    on_drive(&app, &headers, move |drive| {
+        let token = drive.add_device(&request.name)?;
+        Ok((
+            StatusCode::CREATED,
+            Json(AddedDevice {
+                token: token.expose().to_owned(),
+            }),
+        ))
+    })
+    .await
+}
+
+async fn revoke_device(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Refused> {
+    on_drive(&app, &headers, move |drive| {
+        drive.revoke_device(&name)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }

@@ -220,6 +220,27 @@ impl Catalog {
         Ok(())
     }
 
+    /// Every Device's name, in order.
+    pub fn devices(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM devices ORDER BY name")?;
+        let names = stmt.query_map([], |r| r.get(0))?;
+        Ok(names.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets a Device, so its Device Token stops working.
+    pub fn remove_device(&self, name: &str) -> Result<()> {
+        if self
+            .conn
+            .execute("DELETE FROM devices WHERE name = ?1", [name])?
+            == 0
+        {
+            return Err(Error::UnknownDevice(name.to_owned()));
+        }
+        Ok(())
+    }
+
     /// The name of the Device whose Device Token has this hash.
     pub fn device_by_token_hash(&self, token_hash: &[u8]) -> Result<Option<String>> {
         Ok(self

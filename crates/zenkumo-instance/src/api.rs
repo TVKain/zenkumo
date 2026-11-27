@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 pub const UNLOCK: &str = "/api/unlock";
 pub const STATUS: &str = "/api/status";
+pub const DEVICES: &str = "/api/devices";
+/// One Device, by name, under `DEVICES`.
+pub const DEVICE: &str = "/api/devices/{name}";
 
 #[derive(Serialize, Deserialize)]
 pub struct UnlockRequest {
@@ -21,4 +24,21 @@ pub struct Status {
 #[derive(Serialize, Deserialize)]
 pub struct Refusal {
     pub error: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AddDevice {
+    pub name: String,
+}
+
+/// A newly added Device's Device Token, shown this once.
+#[derive(Serialize, Deserialize)]
+pub struct AddedDevice {
+    pub token: String,
+}
+
+/// The Devices allowed to reach the Instance, by name.
+#[derive(Serialize, Deserialize)]
+pub struct Devices {
+    pub names: Vec<String>,
 }

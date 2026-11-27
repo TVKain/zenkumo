@@ -87,4 +87,17 @@ impl Drive {
     pub fn device(&self, token: &DeviceToken) -> Result<Option<String>> {
         self.catalog.device_by_token_hash(&token.hash())
     }
+
+    /// The names of the Devices allowed to reach the Instance. Their Device
+    /// Tokens are never shown again.
+    pub fn devices(&self) -> Result<Vec<String>> {
+        self.catalog.devices()
+    }
+
+    /// Shuts out a Device at once; every other Device keeps its access.
+    pub fn revoke_device(&mut self, name: &str) -> Result<()> {
+        self.catalog.remove_device(name)?;
+        self.snapshot_after_change();
+        Ok(())
+    }
 }

@@ -5,7 +5,7 @@ use ureq::Agent;
 use ureq::http::Response;
 use zenkumo_core::DeviceToken;
 
-use crate::api::{self, Refusal, Status, UnlockRequest};
+use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -63,6 +63,43 @@ impl Client {
         self.json(&mut response)
     }
 
+    /// Allows a new Device, returning its Device Token.
+    pub fn add_device(&self, name: &str) -> Result<DeviceToken, ClientError> {
+        let response = self
+            .agent
+            .post(self.url(api::DEVICES))
+            .header("Authorization", self.authorization())
+            .send_json(&AddDevice {
+                name: name.to_owned(),
+            });
+        let mut response = self.answer(response)?;
+        let added: AddedDevice = self.json(&mut response)?;
+        Ok(DeviceToken::new(added.token))
+    }
+
+    /// The names of the Devices allowed to reach the Instance.
+    pub fn devices(&self) -> Result<Vec<String>, ClientError> {
+        let response = self
+            .agent
+            .get(self.url(api::DEVICES))
+            .header("Authorization", self.authorization())
+            .call();
+        let mut response = self.answer(response)?;
+        let devices: Devices = self.json(&mut response)?;
+        Ok(devices.names)
+    }
+
+    /// Shuts out the Device called `name`.
+    pub fn revoke_device(&self, name: &str) -> Result<(), ClientError> {
+        let path = api::DEVICE.replace("{name}", &percent_encode(name));
+        let response = self
+            .agent
+            .delete(self.url(&path))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map(drop)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.url)
     }
@@ -99,4 +136,17 @@ impl Client {
                 detail: e.to_string(),
             })
     }
+}
+
+/// `text` made safe as one segment of a URL path.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
