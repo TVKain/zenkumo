@@ -41,7 +41,11 @@ fn a_file_reads_back_after_its_download_links_expire() {
 
 /// The messages holding Chunks, not the pinned Owner Marker and snapshots.
 fn chunk_messages(discord: &FakeDiscord) -> usize {
-    discord.messages().iter().filter(|m| !m.pinned).count()
+    discord
+        .messages()
+        .iter()
+        .filter(|m| !m.pinned && !m.notice)
+        .count()
 }
 
 #[test]
@@ -225,17 +229,26 @@ fn a_discord_account_is_unlimited() {
 /// Against real Discord: runs only when `ZENKUMO_DISCORD_TOKEN` and
 /// `ZENKUMO_DISCORD_CHANNEL` name a bot and a channel it may use. It leaves
 /// the channel as it found it.
-#[test]
-fn live_discord_round_trip() {
+/// The real Discord login, if `ZENKUMO_DISCORD_TOKEN` and
+/// `ZENKUMO_DISCORD_CHANNEL` are set.
+fn live_login() -> Option<zenkumo_core::Login> {
     let (Ok(token), Ok(channel)) = (
         std::env::var("ZENKUMO_DISCORD_TOKEN"),
         std::env::var("ZENKUMO_DISCORD_CHANNEL"),
     ) else {
         eprintln!("skipped: set ZENKUMO_DISCORD_TOKEN and ZENKUMO_DISCORD_CHANNEL to run");
-        return;
+        return None;
     };
+    Some(zenkumo_core::Login::discord(
+        zenkumo_core::BotToken(token),
+        channel,
+    ))
+}
+
+#[test]
+fn live_discord_round_trip() {
+    let Some(login) = live_login() else { return };
     let mut f = Fixture::new(1);
-    let login = zenkumo_core::Login::discord(zenkumo_core::BotToken(token), channel);
     f.add(NewStorageAccount::new("live", login));
     let content = common::content(2);
 
@@ -245,6 +258,38 @@ fn live_discord_round_trip() {
     f.drive
         .remove_storage_account("live", zenkumo_core::Removal::Force)
         .unwrap();
+}
+
+/// Run with `ZENKUMO_DISCORD_LIVE_DAY=start`, then with `check` a day
+/// later, once the download links have expired: the Drive is restored from
+/// the channel alone, its file read back, and the account removed.
+#[test]
+fn live_discord_files_read_back_a_day_later() {
+    let Ok(phase) = std::env::var("ZENKUMO_DISCORD_LIVE_DAY") else {
+        eprintln!("skipped: set ZENKUMO_DISCORD_LIVE_DAY to start or check");
+        return;
+    };
+    let Some(login) = live_login() else { return };
+    let content = common::content(2);
+    let f = Fixture::new(1);
+    match phase.as_str() {
+        "start" => {
+            let mut f = f;
+            f.add(NewStorageAccount::new("live", login));
+            f.drive.put("/big", &content[..]).unwrap();
+        }
+        "check" => {
+            let mut drive = restore(&f, login).unwrap();
+            let mut out = Vec::new();
+            drive.get("/big", &mut out).unwrap();
+            assert_eq!(out, content);
+            drive.rm("/big").unwrap();
+            drive
+                .remove_storage_account("live", zenkumo_core::Removal::Force)
+                .unwrap();
+        }
+        other => panic!("ZENKUMO_DISCORD_LIVE_DAY is start or check, not {other}"),
+    }
 }
 
 #[test]
@@ -285,7 +330,11 @@ fn a_file_reads_back_after_others_post_in_the_channel() {
 fn scrub_finds_a_chunk_whose_message_was_deleted() {
     let (mut f, discord) = with_discord(1);
     f.drive.put("/file", &b"data"[..]).unwrap();
-    let chunk = discord.messages().into_iter().find(|m| !m.pinned).unwrap();
+    let chunk = discord
+        .messages()
+        .into_iter()
+        .find(|m| !m.pinned && !m.notice)
+        .unwrap();
 
     discord.delete(&chunk.id);
 
@@ -359,4 +408,14 @@ fn force_removing_a_discord_account_deletes_its_messages() {
         .unwrap();
 
     assert_eq!(chunk_messages(&discord), 150, "only the chat is left");
+}
+
+#[test]
+fn pinning_leaves_no_notice_in_the_channel() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/a", &b"a"[..]).unwrap();
+    f.drive.put("/b", &b"b"[..]).unwrap();
+
+    let notices = discord.messages().iter().filter(|m| m.notice).count();
+    assert_eq!(notices, 0, "Discord's pin notices are deleted");
 }
