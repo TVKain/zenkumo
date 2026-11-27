@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  # The release workflow runs it as its gate.
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -12,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Not github.workflow: when called, that is the caller's name.
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:

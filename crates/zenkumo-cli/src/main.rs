@@ -16,7 +16,7 @@ use zenkumo_instance::{Client, Status};
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "zenkumo", version)]
 struct Cli {
     /// Folder holding this Zenkumo Instance's Catalog.
     /// Defaults to the `ZENKUMO_HOME` environment variable, then the platform data folder.
