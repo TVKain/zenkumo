@@ -4,11 +4,33 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Child, Command as Process, Stdio};
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin;
 use tempfile::TempDir;
+
+/// The `zenkumo` binary under test: the one in `ZENKUMO_TEST_BIN`, such as
+/// a release build about to be shipped, or else this build's.
+pub fn zenkumo_bin() -> PathBuf {
+    std::env::var_os("ZENKUMO_TEST_BIN").map_or_else(|| cargo_bin("zenkumo"), PathBuf::from)
+}
+
+/// Whether `name` cannot run on the binary under test, because it needs the
+/// fake Providers only test builds have; says so, for the test to return.
+pub fn needs_test_providers(name: &str) -> bool {
+    let shipped = std::env::var_os("ZENKUMO_TEST_BIN").is_some();
+    if shipped {
+        eprintln!("skipped {name}: ZENKUMO_TEST_BIN has no test Providers built in");
+    }
+    shipped
+}
+
+/// The CLI under test.
+pub fn zenkumo() -> Command {
+    Command::new(zenkumo_bin())
+}
 
 /// A running `zenkumo serve`, stopped when dropped.
 pub struct Instance {
@@ -23,7 +45,7 @@ impl Instance {
 
     /// Starts `zenkumo serve` with these arguments.
     pub fn start_with(tmp: &TempDir, args: &[&str]) -> Instance {
-        let mut child = Process::new(cargo_bin("zenkumo"))
+        let mut child = Process::new(zenkumo_bin())
             .env("ZENKUMO_HOME", tmp.path().join("home"))
             .env_remove("ZENKUMO_PASSPHRASE")
             .current_dir(tmp.path())
@@ -68,7 +90,7 @@ impl Drop for Instance {
 
 /// The CLI on this machine, working on the box's home directly.
 pub fn on_the_box(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("zenkumo").unwrap();
+    let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("home"))
         .env("ZENKUMO_PASSPHRASE", "pw")
         .current_dir(tmp.path());
@@ -77,7 +99,7 @@ pub fn on_the_box(tmp: &TempDir) -> Command {
 
 /// The CLI on a Device, talking to the Instance at `url`; it has no home.
 pub fn on_a_device(tmp: &TempDir, url: &str, token: &str, passphrase: &str) -> Command {
-    let mut cmd = Command::cargo_bin("zenkumo").unwrap();
+    let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
         .env("ZENKUMO_INSTANCE", url)
         .env("ZENKUMO_DEVICE_TOKEN", token)

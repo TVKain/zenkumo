@@ -82,13 +82,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build the container image
         run: docker build -t zenkumo:ci .
-      - name: It starts a locked Instance
-        run: |
-          docker run --rm -e ZENKUMO_PASSPHRASE=pw -v zk:/data zenkumo:ci init
-          docker run -d --name zk -p 127.0.0.1:7878:7878 -v zk:/data zenkumo:ci
-          sleep 2
-          docker logs zk | grep -q "Listening on"
-          # An unknown Device is refused rather than served.
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7878/api/status)" = 401
+      # The Device side of the test.
+      - run: cargo build --locked --bin zenkumo
+      - name: Image test
+        run: .github/scripts/image-test.sh zenkumo:ci target/debug/zenkumo

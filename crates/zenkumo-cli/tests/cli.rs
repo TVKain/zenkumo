@@ -1,10 +1,12 @@
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use predicates::str::contains;
 use tempfile::TempDir;
 
 fn zenkumo(tmp: &TempDir, passphrase: &str) -> Command {
-    let mut cmd = Command::cargo_bin("zenkumo").unwrap();
+    let mut cmd = common::zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("home"))
         .env("ZENKUMO_PASSPHRASE", passphrase)
         .current_dir(tmp.path());
@@ -336,6 +338,11 @@ fn passphrase_change_relocks_the_drive_and_its_snapshots() {
 #[test]
 fn a_discord_storage_account_stores_files_and_restores_the_drive() {
     use zenkumo_core::testing::{CHANNEL, FakeDiscord, TOKEN};
+    // It points the binary at a fake Discord.
+    if common::needs_test_providers("a_discord_storage_account_stores_files_and_restores_the_drive")
+    {
+        return;
+    }
     let discord = FakeDiscord::start();
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
