@@ -18,11 +18,19 @@ pub struct Instance {
 
 impl Instance {
     pub fn start(tmp: &TempDir) -> Instance {
+        Instance::start_with(tmp, &["--listen", "127.0.0.1:0"])
+    }
+
+    /// Starts `zenkumo serve` with these arguments.
+    pub fn start_with(tmp: &TempDir, args: &[&str]) -> Instance {
         let mut child = Process::new(cargo_bin("zenkumo"))
             .env("ZENKUMO_HOME", tmp.path().join("home"))
             .env_remove("ZENKUMO_PASSPHRASE")
-            .args(["serve", "--listen", "127.0.0.1:0"])
+            .current_dir(tmp.path())
+            .arg("serve")
+            .args(args)
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut line = String::new();

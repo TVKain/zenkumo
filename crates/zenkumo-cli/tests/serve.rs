@@ -138,3 +138,54 @@ fn a_served_home_refuses_local_writes_until_the_instance_stops() {
         .assert()
         .success();
 }
+
+#[test]
+fn the_instance_serves_plain_http_beyond_localhost_only_when_told_to() {
+    let tmp = TempDir::new().unwrap();
+    let token = drive_with_a_device(&tmp);
+    on_the_box(&tmp)
+        .args(["serve", "--listen", "0.0.0.0:0"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(contains("--allow-plain-http"));
+
+    let instance = Instance::start_with(&tmp, &["--listen", "0.0.0.0:0", "--allow-plain-http"]);
+    let port = instance.url.rsplit(':').next().unwrap();
+    on_a_device(&tmp, &format!("http://127.0.0.1:{port}"), &token, "pw")
+        .arg("unlock")
+        .assert()
+        .success();
+}
+
+#[test]
+fn with_a_passphrase_file_the_instance_starts_unlocked_and_warns() {
+    let tmp = TempDir::new().unwrap();
+    let token = drive_with_a_device(&tmp);
+    std::fs::write(tmp.path().join("passphrase"), "pw\n").unwrap();
+    let instance = Instance::start_with(
+        &tmp,
+        &["--listen", "127.0.0.1:0", "--passphrase-file", "passphrase"],
+    );
+    on_a_device(&tmp, &instance.url, &token, "unused")
+        .arg("status")
+        .assert()
+        .success();
+    drop(instance);
+
+    // The warning, and a wrong Passphrase stopping it at startup.
+    std::fs::write(tmp.path().join("wrong"), "nope").unwrap();
+    on_the_box(&tmp)
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--passphrase-file",
+            "wrong",
+        ])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .failure()
+        .stderr(contains("whoever steals this box"))
+        .stderr(contains("wrong Passphrase"));
+}

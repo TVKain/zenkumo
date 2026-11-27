@@ -26,12 +26,22 @@ const DAV: &str = "/dav";
 const MAX_UNLOCK_DELAY: Duration = Duration::from_secs(60);
 
 /// Serves the Virtual Drive in `home` on `listener` until the process
-/// stops. It starts locked, whatever state it was last left in.
-pub fn serve(home: &Path, listener: TcpListener) -> zenkumo_core::Result<()> {
+/// stops. It starts locked, whatever state it was last left in, unless it
+/// is given the `passphrase` to unlock with unattended.
+pub fn serve(
+    home: &Path,
+    listener: TcpListener,
+    passphrase: Option<&str>,
+) -> zenkumo_core::Result<()> {
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
+    let locked = LockedDrive::open(home)?;
+    let phase = match passphrase {
+        Some(passphrase) => Phase::Unlocked(locked.unlock(passphrase)?),
+        None => Phase::Locked(locked),
+    };
     let instance = Arc::new(Instance {
-        phase: Mutex::new(Phase::Locked(LockedDrive::open(home)?)),
+        phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
     });
     // Locks are granted to keep clients happy, but not enforced: the last
