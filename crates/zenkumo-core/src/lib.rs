@@ -5,6 +5,7 @@ mod catalog;
 mod crypto;
 mod drive;
 mod error;
+mod home_lock;
 mod owner_marker;
 mod path;
 pub mod provider;
@@ -24,6 +25,7 @@ pub use drive::{
     RepairReport, ReplicationFactor, ScrubReport, Stat,
 };
 pub use error::{Error, Result};
+pub use home_lock::{LocalWriteLock, ServingLock};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;
 pub use provider::{BotToken, Login};

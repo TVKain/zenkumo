@@ -8,8 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::DeviceToken;
 use zenkumo_core::{
-    BotToken, Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
-    ReplicationFactor, RestoreOptions, StorageAccountEdit, StorageAccountState, Takeover,
+    BotToken, Drive, Entry, Error, InitOptions, KdfCost, LocalWriteLock, Login, NewStorageAccount,
+    Removal, ReplicationFactor, RestoreOptions, StorageAccountEdit, StorageAccountState, Takeover,
 };
 use zenkumo_instance::Client;
 
@@ -242,6 +242,10 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Unlock = cli.command {
         bail!("`unlock` works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
     }
+    // While an Instance serves this home, it is the only writer.
+    let _writing = writes(&cli.command)
+        .then(|| LocalWriteLock::claim(&home))
+        .transpose()?;
     if let Command::Init { replication_factor } = cli.command {
         let passphrase = new_passphrase(PASSPHRASE_ENV)?;
         Drive::init(
@@ -265,6 +269,30 @@ fn run(cli: Cli) -> Result<()> {
     let result = command(&mut drive, cli.command);
     warn_of_snapshot_problem(&drive);
     result
+}
+
+/// Whether `command` changes the drive, rather than only reading it.
+fn writes(command: &Command) -> bool {
+    match command {
+        Command::Ls { .. }
+        | Command::Get { .. }
+        | Command::Status
+        | Command::Config(ConfigCommand::ReplicationFactor { factor: None })
+        | Command::Account(AccountCommand::Ls) => false,
+        Command::Init { .. }
+        | Command::Restore { .. }
+        | Command::Snapshot
+        | Command::Config(ConfigCommand::ReplicationFactor { factor: Some(_) })
+        | Command::Passphrase(_)
+        | Command::Account(_)
+        | Command::Put { .. }
+        | Command::Mv { .. }
+        | Command::Rm { .. }
+        | Command::Scrub
+        | Command::Repair
+        | Command::Device(_) => true,
+        Command::Serve { .. } | Command::Unlock => unreachable!("handled before"),
+    }
 }
 
 /// Runs `command` on the Instance at `url`, from this Device.

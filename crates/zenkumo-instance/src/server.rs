@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use dav_server::DavHandler;
 use dav_server::fakels::FakeLs;
-use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive};
+use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock};
 
 use crate::api::{self, Refusal, Status, UnlockRequest};
 use crate::webdav::DriveFs;
@@ -28,6 +28,8 @@ const MAX_UNLOCK_DELAY: Duration = Duration::from_secs(60);
 /// Serves the Virtual Drive in `home` on `listener` until the process
 /// stops. It starts locked, whatever state it was last left in.
 pub fn serve(home: &Path, listener: TcpListener) -> zenkumo_core::Result<()> {
+    // Released when this returns or the process dies.
+    let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let instance = Arc::new(Instance {
         phase: Mutex::new(Phase::Locked(LockedDrive::open(home)?)),
         guard: Mutex::new(UnlockGuard::default()),

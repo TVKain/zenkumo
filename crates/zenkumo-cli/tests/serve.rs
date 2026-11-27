@@ -106,3 +106,35 @@ fn a_device_token_is_shown_once_and_names_must_be_unique() {
         .failure()
         .stderr(contains("a Device named laptop already exists"));
 }
+
+#[test]
+fn a_served_home_refuses_local_writes_until_the_instance_stops() {
+    let tmp = TempDir::new().unwrap();
+    drive_with_a_device(&tmp);
+    on_the_box(&tmp)
+        .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
+        .assert()
+        .success();
+    std::fs::write(tmp.path().join("note.txt"), "hi").unwrap();
+    let instance = Instance::start(&tmp);
+
+    on_the_box(&tmp)
+        .args(["put", "note.txt", "/note.txt"])
+        .assert()
+        .failure()
+        .stderr(contains(format!("the Instance at {}", instance.url)));
+    on_the_box(&tmp)
+        .args(["device", "add", "phone"])
+        .assert()
+        .failure()
+        .stderr(contains("the Instance at"));
+    // Reading does not get in the Instance's way.
+    on_the_box(&tmp).args(["ls", "/"]).assert().success();
+
+    // Killed, as in a crash: the OS lets go of the home with the process.
+    drop(instance);
+    on_the_box(&tmp)
+        .args(["put", "note.txt", "/note.txt"])
+        .assert()
+        .success();
+}
