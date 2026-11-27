@@ -190,6 +190,23 @@ impl DavFileSystem for DriveFs {
         }
         .boxed()
     }
+
+    /// Copies one file: a COPY of a folder is made of these, folder by
+    /// folder. A Chunk belongs to one file, so the copy is read back and
+    /// Put again, through a spool kept where uploads are.
+    fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        async move {
+            let (from, to) = (drive_path(from)?, drive_path(to)?);
+            let mut spool = tempfile::tempfile_in(&*self.uploads).map_err(|e| io_error(&e))?;
+            self.with_drive(move |drive| {
+                drive.get(&from, &mut spool)?;
+                spool.rewind()?;
+                drive.put(&to, spool)
+            })
+            .await
+        }
+        .boxed()
+    }
 }
 
 impl DriveFs {
@@ -207,7 +224,7 @@ impl DriveFs {
         options: &OpenOptions,
     ) -> FsResult<Box<dyn DavFile>> {
         // A Put replaces the whole file; writing part of one is not offered.
-        if options.append || !options.truncate {
+        if options.append {
             return Err(FsError::NotImplemented);
         }
         let target = path.clone();
@@ -226,6 +243,21 @@ impl DriveFs {
             Some(Stat::Folder { .. }) => return Err(FsError::Forbidden),
             Some(Stat::File { .. }) if options.create_new => return Err(FsError::Exists),
             None if !options.create || !in_a_folder => return Err(FsError::NotFound),
+            // Only a LOCK opens without truncating, and only where there is
+            // no file: it makes an empty one there (RFC 4918, 9.10.4), as
+            // Finder and Office do before writing a new file.
+            None if !options.truncate => {
+                let target = path.clone();
+                self.with_drive(move |drive| drive.put(&target, io::empty()))
+                    .await?;
+                return Ok(Box::new(Upload {
+                    fs: self.clone(),
+                    path,
+                    spool: None,
+                    written: 0,
+                }));
+            }
+            Some(Stat::File { .. }) if !options.truncate => return Err(FsError::NotImplemented),
             _ => {}
         }
         let spool = tempfile::tempfile_in(&*self.uploads).map_err(|e| io_error(&e))?;

@@ -1,0 +1,12 @@
+# litmus tests the Instance is known to fail, as suite.test, with the
+# reason. dav-clients-test.sh fails on any other failure, and on any test
+# listed here that passes, so the list stays true.
+#
+# Files have no dead properties: PROPPATCH answers 501 Not Implemented, so
+# a client's own properties on a file are not kept (#74).
+props.propset
+props.propmanyns
+# Reads back the property propmanyns could not set.
+props.propget
+# A PROPPATCH by the lock's owner.
+locks.owner_modify
