@@ -1,0 +1,34 @@
+# The Zenkumo Instance as a container: `zenkumo serve` as a non-root user,
+# with the Virtual Drive's home (its Catalog) in the /data volume, so it
+# survives replacing the container.
+#
+#   docker run --rm -it -v zenkumo:/data IMAGE init
+#   docker run --rm -it -v zenkumo:/data IMAGE device add laptop
+#   docker run -d -p 127.0.0.1:7878:7878 -v zenkumo:/data IMAGE
+#
+# It starts locked; unlock it from a Device with `zenkumo unlock`. The
+# Instance serves plain HTTP: publish the port only to this machine or a
+# private network, or put a TLS reverse proxy in front of it.
+
+FROM rust:1.99-slim-trixie AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked --bin zenkumo
+
+FROM debian:trixie-slim
+# Root certificates, to reach Providers such as Discord over HTTPS.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /data --no-create-home zenkumo \
+    && mkdir /data \
+    && chown zenkumo:zenkumo /data
+COPY --from=build /src/target/release/zenkumo /usr/local/bin/zenkumo
+USER zenkumo
+ENV ZENKUMO_HOME=/data
+VOLUME /data
+EXPOSE 7878
+ENTRYPOINT ["zenkumo"]
+# Inside the container, 0.0.0.0 is the only way to be reached at all; which
+# machines can reach it is decided by how the port is published.
+CMD ["serve", "--listen", "0.0.0.0:7878", "--allow-plain-http"]
