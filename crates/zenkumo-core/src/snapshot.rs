@@ -2,18 +2,18 @@
 //! every Storage Account under well-known names, so recovery can start from
 //! any one of them with just the Passphrase.
 //!
-//! Each account keeps the last [`KEPT`] snapshots in rotating slots. A slot
+//! Each account keeps the last three snapshots in rotating slots. A slot
 //! holds a plaintext header (the snapshot's sequence number, its part count
 //! and the locked Master Key) and the Catalog itself, encrypted under the
 //! Master Key in parts of at most [`PART_SIZE`] bytes.
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{LockedMasterKey, MasterKey};
+use crate::crypto::{LockedMasterKey, MasterKey, SnapshotPart};
 use crate::provider::{Provider, ProviderError};
 
 /// How many Catalog Snapshots every Storage Account keeps.
-pub const KEPT: u64 = 3;
+const KEPT: u64 = 3;
 
 /// The most Catalog bytes in one part.
 const PART_SIZE: usize = 8 * 1024 * 1024;
@@ -63,7 +63,7 @@ fn seal_in_parts(
     let parts = u32::try_from(pieces.len()).expect("a Catalog of under 32 PiB");
     let sealed_parts = (0..parts)
         .zip(pieces)
-        .map(|(i, piece)| key.seal_snapshot_part(seq, i, parts, piece))
+        .map(|(index, piece)| key.seal_snapshot_part(SnapshotPart { seq, index, parts }, piece))
         .collect();
     let header = Header {
         seq,
@@ -116,20 +116,33 @@ pub struct Found {
     /// Readable headers, newest first.
     pub headers: Vec<Header>,
     /// Slots whose header is there but cannot be read.
-    pub unreadable: u64,
+    pub unreadable_slots: u64,
 }
 
 pub fn find(provider: &dyn Provider) -> Result<Found, ProviderError> {
     let mut found = Found {
         headers: Vec::new(),
-        unreadable: 0,
+        unreadable_slots: 0,
     };
+    let mut failure = None;
     for slot in 0..KEPT {
-        match read_header(provider, slot)? {
-            Slot::Empty => {}
-            Slot::Unreadable => found.unreadable += 1,
-            Slot::Snapshot(header) => found.headers.push(header),
+        match read_header(provider, slot) {
+            Ok(Slot::Empty) => {}
+            Ok(Slot::Unreadable) => found.unreadable_slots += 1,
+            Ok(Slot::Snapshot(header)) => found.headers.push(header),
+            // A slot that will not download is passed over like a corrupt
+            // one, unless no snapshot could be read at all: then why is
+            // worth reporting.
+            Err(e) => {
+                found.unreadable_slots += 1;
+                failure.get_or_insert(e);
+            }
         }
+    }
+    if let Some(e) = failure
+        && found.headers.is_empty()
+    {
+        return Err(e);
     }
     found.headers.sort_by_key(|h| std::cmp::Reverse(h.seq));
     Ok(found)
@@ -150,7 +163,14 @@ pub fn download(
             Err(ProviderError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(plain) = key.open_snapshot_part(header.seq, index, header.parts, &sealed) else {
+        let Some(plain) = key.open_snapshot_part(
+            SnapshotPart {
+                seq: header.seq,
+                index,
+                parts: header.parts,
+            },
+            &sealed,
+        ) else {
             return Ok(None);
         };
         catalog.extend(plain);

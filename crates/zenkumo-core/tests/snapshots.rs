@@ -36,12 +36,7 @@ fn snapshot_files(dir: &Path) -> HashMap<PathBuf, Vec<u8>> {
     fs::read_dir(dir.join("ze"))
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("zenkumo-snapshot")
-        })
+        .filter(|p| common::file_name_starts_with(p, "zenkumo-snapshot"))
         .map(|p| {
             let bytes = fs::read(&p).unwrap();
             (p, bytes)
@@ -534,4 +529,137 @@ fn a_scrub_reaches_the_snapshot() {
     let restored = restore(&f, "restored", "a", PASSPHRASE).unwrap();
 
     assert_eq!(restored.under_replicated_files().unwrap(), 1);
+}
+
+/// Runs `change` while `account` is unreachable.
+fn without(f: &mut Fixture, account: &str, change: impl FnOnce(&mut Drive)) {
+    let away = f.dir(&format!("{account}-away"));
+    fs::rename(f.dir(account), &away).unwrap();
+    change(&mut f.drive);
+    fs::rename(away, f.dir(account)).unwrap();
+}
+
+#[test]
+fn restoring_from_an_account_that_missed_changes_finds_them_on_another() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.add_local("b");
+    f.drive.put("/one", &b"1"[..]).unwrap();
+    without(&mut f, "a", |d| d.put("/two", &b"2"[..]).unwrap());
+
+    let drive = restore(&f, "restored", "a", PASSPHRASE).unwrap();
+
+    assert_eq!(names(&drive), ["one", "two"]);
+    assert_eq!(get(&drive, "/two"), b"2");
+}
+
+#[test]
+fn an_account_taken_over_late_keeps_no_snapshots_of_the_old_instance() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.add_local("b");
+    f.drive.put("/one", &b"1"[..]).unwrap();
+    without(&mut f, "a", |d| {
+        for name in ["/two", "/three", "/four", "/five"] {
+            d.put(name, &b"old"[..]).unwrap();
+        }
+    });
+    let away = f.dir("b-away");
+    fs::rename(f.dir("b"), &away).unwrap();
+    let mut restored = restore(&f, "restored", "a", PASSPHRASE).unwrap();
+    restored.put("/six", &b"6"[..]).unwrap();
+    drop(restored);
+    fs::rename(away, f.dir("b")).unwrap();
+    drop(Drive::open(&f.dir("restored"), PASSPHRASE).unwrap());
+
+    for from in ["a", "b"] {
+        let drive = restore(&f, &format!("again-from-{from}"), from, PASSPHRASE).unwrap();
+        assert_eq!(names(&drive), ["one", "six"], "restored from {from}");
+    }
+}
+
+#[test]
+fn a_snapshot_whose_locked_master_key_is_corrupt_is_skipped() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/one", &b"1"[..]).unwrap();
+    let before = snapshot_files(&f.dir("a"));
+    f.drive.put("/two", &b"2"[..]).unwrap();
+    for (path, bytes) in snapshot_files(&f.dir("a")) {
+        let header = String::from_utf8_lossy(&bytes).into_owned();
+        if before.get(&path) != Some(&bytes) && header.contains("\"m_cost\":") {
+            let start = header.find("\"m_cost\":").unwrap() + "\"m_cost\":".len();
+            let end = start + header[start..].find(',').unwrap();
+            let corrupt = format!("{}{}{}", &header[..start], u32::MAX, &header[end..]);
+            fs::write(path, corrupt).unwrap();
+        }
+    }
+
+    let (drive, report) = restore_with_report(&f, "restored", "a", PASSPHRASE).unwrap();
+
+    assert_eq!(names(&drive), ["one"]);
+    assert_eq!(report.snapshots_skipped, 1);
+}
+
+#[test]
+fn an_account_taken_over_late_gets_the_restored_drives_snapshot() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.add_local("b");
+    f.drive.put("/one", &b"1"[..]).unwrap();
+    let away = f.dir("b-away");
+    fs::rename(f.dir("b"), &away).unwrap();
+    drop(restore(&f, "restored", "a", PASSPHRASE).unwrap());
+    fs::rename(away, f.dir("b")).unwrap();
+
+    drop(Drive::open(&f.dir("restored"), PASSPHRASE).unwrap());
+
+    let drive = restore(&f, "again", "b", PASSPHRASE).unwrap();
+    assert_eq!(names(&drive), ["one"]);
+}
+
+#[test]
+fn a_snapshot_that_will_not_download_is_skipped() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/one", &b"1"[..]).unwrap();
+    let before = snapshot_files(&f.dir("a"));
+    f.drive.put("/two", &b"2"[..]).unwrap();
+    for (path, bytes) in snapshot_files(&f.dir("a")) {
+        let is_header = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .matches('-')
+            .count()
+            == 2;
+        if is_header && before.get(&path) != Some(&bytes) {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+    }
+
+    let (drive, report) = restore_with_report(&f, "restored", "a", PASSPHRASE).unwrap();
+
+    assert_eq!(names(&drive), ["one"]);
+    assert_eq!(report.snapshots_skipped, 1);
+}
+
+#[test]
+fn an_account_whose_snapshots_will_not_download_reports_why() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/one", &b"1"[..]).unwrap();
+    for path in snapshot_files(&f.dir("a")).into_keys() {
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+    }
+
+    let restored = restore(&f, "restored", "a", PASSPHRASE);
+
+    assert!(
+        matches!(restored, Err(Error::Provider(_))),
+        "{:?}",
+        restored.err()
+    );
 }

@@ -98,10 +98,14 @@ impl Fixture {
 /// Whether a file is Zenkumo's own (the Owner Marker or a Catalog
 /// Snapshot) rather than a Chunk's blob.
 pub fn is_zenkumo_blob(path: &Path) -> bool {
+    file_name_starts_with(path, "zenkumo-")
+}
+
+pub fn file_name_starts_with(path: &Path, prefix: &str) -> bool {
     path.file_name()
         .unwrap()
         .to_string_lossy()
-        .starts_with("zenkumo-")
+        .starts_with(prefix)
 }
 
 /// Content spanning `chunks` Chunks, the last one partial.

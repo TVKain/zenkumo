@@ -21,8 +21,20 @@ const SNAPSHOT_AAD: &[u8] = b"zenkumo/snapshot/v1/";
 
 /// Binds a Catalog Snapshot part to its snapshot, position and part count,
 /// so parts cannot be reordered, dropped or mixed between snapshots.
-fn snapshot_aad(seq: u64, index: u32, parts: u32) -> Vec<u8> {
-    [SNAPSHOT_AAD, format!("{seq}/{index}/{parts}").as_bytes()].concat()
+/// Where a piece of a Catalog Snapshot belongs: part `index` of the
+/// `parts` making up snapshot number `seq`.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotPart {
+    pub seq: u64,
+    pub index: u32,
+    pub parts: u32,
+}
+
+impl SnapshotPart {
+    fn aad(self) -> Vec<u8> {
+        let Self { seq, index, parts } = self;
+        [SNAPSHOT_AAD, format!("{seq}/{index}/{parts}").as_bytes()].concat()
+    }
 }
 /// Poly1305 authentication tag.
 const TAG_LEN: usize = 16;
@@ -30,6 +42,10 @@ const TAG_LEN: usize = 16;
 /// Bytes an encrypted Chunk blob adds to its content: a version byte, the
 /// nonce and the authentication tag.
 pub const BLOB_OVERHEAD: usize = 1 + NONCE_LEN + TAG_LEN;
+
+/// The most memory, in KiB, key derivation may be asked to use: well above
+/// any [`KdfCost`].
+const MAX_M_COST: u32 = 1024 * 1024;
 
 /// How expensive deriving a key from the Passphrase is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +81,7 @@ pub fn random_id() -> String {
     hex::encode(random_bytes::<16>())
 }
 
+#[derive(Clone)]
 pub struct MasterKey {
     cipher: XChaCha20Poly1305,
 }
@@ -100,6 +117,13 @@ impl MasterKey {
 
     /// Unlocks a stored Master Key; a wrong Passphrase fails cleanly.
     pub fn unlock(passphrase: &str, locked: &LockedMasterKey) -> Result<MasterKey> {
+        // The costs come from disk; refuse any no Zenkumo drive was made
+        // with rather than try to allocate whatever a corrupt value asks.
+        if locked.m_cost > MAX_M_COST {
+            return Err(Error::CorruptCatalog(
+                "key-derivation memory cost is out of range".into(),
+            ));
+        }
         let kek = derive(
             passphrase,
             &locked.salt,
@@ -142,21 +166,14 @@ impl MasterKey {
         blob
     }
 
-    /// Encrypts part `index` of a Catalog Snapshot's `parts`, bound to
-    /// its place in that snapshot.
-    pub fn seal_snapshot_part(&self, seq: u64, index: u32, parts: u32, data: &[u8]) -> Vec<u8> {
-        seal_with(&self.cipher, data, &snapshot_aad(seq, index, parts))
+    /// Encrypts a piece of a Catalog Snapshot, bound to its place in it.
+    pub fn seal_snapshot_part(&self, part: SnapshotPart, data: &[u8]) -> Vec<u8> {
+        seal_with(&self.cipher, data, &part.aad())
     }
 
     /// `None` if the part was altered, corrupted or belongs elsewhere.
-    pub fn open_snapshot_part(
-        &self,
-        seq: u64,
-        index: u32,
-        parts: u32,
-        sealed: &[u8],
-    ) -> Option<Vec<u8>> {
-        open_with(&self.cipher, sealed, &snapshot_aad(seq, index, parts))
+    pub fn open_snapshot_part(&self, part: SnapshotPart, sealed: &[u8]) -> Option<Vec<u8>> {
+        open_with(&self.cipher, sealed, &part.aad())
     }
 
     /// Decrypts a blob; `None` if it was altered, corrupted or belongs to a
@@ -220,4 +237,20 @@ fn open_with(cipher: &XChaCha20Poly1305, sealed: &[u8], aad: &[u8]) -> Option<Ve
             },
         )
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_locked_master_key_asking_for_absurd_memory_is_refused() {
+        let (_, mut locked) = MasterKey::generate("pw", KdfCost::Testing).unwrap();
+        locked.m_cost = MAX_M_COST + 1;
+
+        assert!(matches!(
+            MasterKey::unlock("pw", &locked),
+            Err(Error::CorruptCatalog(_))
+        ));
+    }
 }

@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::PathBuf;
 
 use tempfile::TempDir;
@@ -107,12 +109,7 @@ fn blob_files(f: &Fixture) -> Vec<PathBuf> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, out);
-            } else if !path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("zenkumo-")
-            {
+            } else if !common::is_zenkumo_blob(&path) {
                 out.push(path);
             }
         }
