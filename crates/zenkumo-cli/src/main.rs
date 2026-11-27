@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
-    Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
+    BotToken, Drive, Entry, Error, InitOptions, KdfCost, Login, NewStorageAccount, Removal,
     ReplicationFactor, RestoreOptions, StorageAccountEdit, StorageAccountState, Takeover,
 };
 
@@ -149,6 +149,9 @@ enum AccountCommand {
 enum ProviderKind {
     /// A folder on this machine.
     LocalDir,
+    /// A bot posting into a channel of a Discord server you own. The bot
+    /// token is read from the `ZENKUMO_DISCORD_TOKEN` environment variable, or asked for.
+    Discord,
 }
 
 #[derive(Args)]
@@ -156,6 +159,11 @@ struct LoginArgs {
     /// Folder for the local-dir Provider.
     #[arg(long)]
     path: Option<PathBuf>,
+    /// The Discord channel's ID. The bot needs permission there to view
+    /// the channel, send messages, attach files, read message history and
+    /// pin messages.
+    #[arg(long, conflicts_with = "path")]
+    channel: Option<String>,
 }
 
 impl LoginArgs {
@@ -164,6 +172,25 @@ impl LoginArgs {
             ProviderKind::LocalDir => Ok(Login::LocalDir {
                 path: self.path.context("local-dir needs --path")?,
             }),
+            ProviderKind::Discord => {
+                let channel = self.channel.context("discord needs --channel")?;
+                let token = match std::env::var(DISCORD_TOKEN_ENV) {
+                    Ok(token) => token,
+                    Err(_) => rpassword::prompt_password("Discord bot token: ")?,
+                };
+                Ok(Login::discord(BotToken(token), channel))
+            }
+        }
+    }
+
+    /// Which Provider the given options are a login for, if any.
+    fn provider(&self) -> Option<ProviderKind> {
+        if self.path.is_some() {
+            Some(ProviderKind::LocalDir)
+        } else if self.channel.is_some() {
+            Some(ProviderKind::Discord)
+        } else {
+            None
         }
     }
 }
@@ -436,9 +463,8 @@ fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
             if let Some(new_name) = new_name {
                 edit = edit.rename(new_name);
             }
-            if login.path.is_some() {
-                // Only one Provider so far, so a path is always a local-dir login.
-                edit = edit.login(login.login(ProviderKind::LocalDir)?);
+            if let Some(provider) = login.provider() {
+                edit = edit.login(login.login(provider)?);
             }
             if no_cap {
                 edit = edit.capacity_cap(None);
@@ -545,6 +571,9 @@ fn home(flag: Option<PathBuf>) -> Result<PathBuf> {
 
 /// Gives the Passphrase without a prompt, for scripts and tests.
 const PASSPHRASE_ENV: &str = "ZENKUMO_PASSPHRASE";
+/// Gives the Discord bot token without a prompt, keeping it out of the
+/// shell's history.
+const DISCORD_TOKEN_ENV: &str = "ZENKUMO_DISCORD_TOKEN";
 /// Gives the new Passphrase for `passphrase change` without a prompt.
 const NEW_PASSPHRASE_ENV: &str = "ZENKUMO_NEW_PASSPHRASE";
 

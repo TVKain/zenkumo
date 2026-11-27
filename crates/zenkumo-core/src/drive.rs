@@ -423,7 +423,9 @@ impl Drive {
                 // Recorded first, so a partly written blob is cleaned up.
                 self.catalog.expect_blob(id, target.account.id)?;
                 match target.account.provider().and_then(|p| p.put_blob(id, blob)) {
-                    Ok(()) => {
+                    Ok(locator) => {
+                        self.catalog
+                            .blob_uploaded(id, target.account.id, locator.as_ref())?;
                         target.uploaded(blob.len() as u64);
                         placed.push(i);
                     }
@@ -481,7 +483,24 @@ impl Drive {
 
     /// Fetches the Replica of `chunk_id` on `account` and checks it.
     fn fetch_replica(&self, account: &StorageAccount, chunk_id: &str) -> ReplicaRead {
-        match account.provider().and_then(|p| p.get_blob(chunk_id)) {
+        let replica = ReplicaRef {
+            chunk_id,
+            account_id: account.id,
+        };
+        // Failing rather than reading without it: on Discord, that searches
+        // only the newest messages and could call the Replica missing.
+        let locator = match self.catalog.replica_locator(replica) {
+            Ok(locator) => locator,
+            Err(e) => {
+                return ReplicaRead::Failed(ProviderError::Unavailable(format!(
+                    "the Catalog could not say where the Replica is: {e}"
+                )));
+            }
+        };
+        match account
+            .provider()
+            .and_then(|p| p.get_blob(chunk_id, locator.as_ref()))
+        {
             Ok(blob) => match self.key.open_chunk(chunk_id, &blob) {
                 Some(plain) => ReplicaRead::Intact(FetchedChunk { blob, plain }),
                 None => ReplicaRead::Corrupt,
@@ -802,7 +821,7 @@ impl Drive {
                 .or_insert_with(|| account.is_ours(&self.instance_id));
             if owned
                 && let Ok(provider) = account.provider()
-                && provider.delete_blob(&g.blob_id).is_ok()
+                && provider.delete_blob(&g.blob_id, g.locator.as_ref()).is_ok()
             {
                 let _ = self.catalog.forget_garbage(&g);
             }

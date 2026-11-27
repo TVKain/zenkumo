@@ -29,7 +29,7 @@ impl Owner {
 }
 
 pub fn read(provider: &dyn Provider) -> Result<Owner, ProviderError> {
-    let bytes = match provider.get_blob(BLOB) {
+    let bytes = match provider.get_blob(BLOB, None) {
         Ok(bytes) => bytes,
         Err(ProviderError::NotFound(_)) => return Ok(Owner::Nobody),
         Err(e) => return Err(e),
@@ -62,9 +62,9 @@ pub fn write(
     account_uid: &str,
 ) -> Result<(), ProviderError> {
     let marker = format!("{HEADER}\ninstance={instance_id}\naccount={account_uid}\n");
-    provider.put_blob(BLOB, marker.as_bytes())
+    provider.put_blob(BLOB, marker.as_bytes()).map(drop)
 }
 
 pub fn remove(provider: &dyn Provider) -> Result<(), ProviderError> {
-    provider.delete_blob(BLOB)
+    provider.delete_blob(BLOB, None)
 }

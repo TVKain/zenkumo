@@ -5,9 +5,18 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+mod discord;
+
 /// The opaque name of a blob on a Storage Account. For data blobs this is the
 /// Chunk's random ID.
 pub type BlobId = str;
+
+/// Where a Provider keeps one blob, in its own terms: on Discord, the
+/// message holding it. Opaque outside the Provider, which hands one out from
+/// [`Provider::put_blob`] and takes it back as a hint; without it, the
+/// Provider finds the blob by its [`BlobId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locator(pub(crate) String);
 
 /// What Zenkumo needs to reach one Storage Account on its Provider. Stored
 /// encrypted in the Catalog.
@@ -16,11 +25,33 @@ pub type BlobId = str;
 pub enum Login {
     /// A folder on this machine; a test/dev Provider.
     LocalDir { path: PathBuf },
+    /// A bot posting into one channel of a Discord server.
+    Discord {
+        token: BotToken,
+        /// The channel's ID.
+        channel: String,
+        /// Where the Discord API is, if not at Discord: a fake one.
+        #[cfg(feature = "test-providers")]
+        #[doc(hidden)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<String>,
+    },
     /// A local folder that reports itself as another Provider, so tests can
     /// tell Providers apart.
     #[cfg(feature = "test-providers")]
     #[doc(hidden)]
     Fake { path: PathBuf, kind: FakeKind },
+}
+
+/// A Discord bot's token, kept out of debug output.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct BotToken(pub String);
+
+impl std::fmt::Debug for BotToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BotToken(..)")
+    }
 }
 
 /// The pretend Provider a [`Login::Fake`] reports.
@@ -48,8 +79,21 @@ impl Login {
     pub fn provider(&self) -> &'static str {
         match self {
             Login::LocalDir { .. } => "local-dir",
+            Login::Discord { .. } => "discord",
             #[cfg(feature = "test-providers")]
             Login::Fake { kind, .. } => kind.provider_id(),
+        }
+    }
+
+    /// A bot posting into Discord channel `channel`. With test Providers
+    /// built in, `ZENKUMO_DISCORD_API` points it at a fake Discord.
+    #[must_use]
+    pub fn discord(token: BotToken, channel: String) -> Login {
+        Login::Discord {
+            token,
+            channel,
+            #[cfg(feature = "test-providers")]
+            api: std::env::var("ZENKUMO_DISCORD_API").ok(),
         }
     }
 
@@ -60,6 +104,7 @@ impl Login {
             Login::LocalDir { path } => Login::LocalDir {
                 path: std::path::absolute(path)?,
             },
+            discord @ Login::Discord { .. } => discord,
             #[cfg(feature = "test-providers")]
             Login::Fake { path, kind } => Login::Fake {
                 path: std::path::absolute(path)?,
@@ -77,7 +122,7 @@ pub(crate) enum Connect {
 }
 
 /// Connects to the Storage Account a login describes.
-pub(crate) fn connect(login: &Login, mode: Connect) -> io::Result<Box<dyn Provider>> {
+pub(crate) fn connect(login: &Login, mode: Connect) -> Result<Box<dyn Provider>, ProviderError> {
     match login {
         #[cfg(feature = "test-providers")]
         Login::Fake { path, .. } => {
@@ -89,6 +134,18 @@ pub(crate) fn connect(login: &Login, mode: Connect) -> io::Result<Box<dyn Provid
             }))
         }
         Login::LocalDir { path } => Ok(Box::new(LocalDirProvider::connect(path, mode)?)),
+        Login::Discord { token, channel, .. } => {
+            #[cfg(feature = "test-providers")]
+            let api = match login {
+                Login::Discord { api: Some(api), .. } => api,
+                _ => discord::API,
+            };
+            #[cfg(not(feature = "test-providers"))]
+            let api = discord::API;
+            Ok(Box::new(discord::DiscordProvider::connect(
+                api, &token.0, channel,
+            )))
+        }
     }
 }
 
@@ -104,12 +161,18 @@ pub enum ProviderError {
     Io(#[from] io::Error),
 }
 
-/// What every Provider adapter must offer: opaque blob storage.
+/// What every Provider adapter must offer: opaque blob storage, addressed
+/// by [`BlobId`]. How a Provider stores and finds blobs is its own affair;
+/// where it needs more than the ID, it returns a [`Locator`] for Zenkumo to
+/// keep and pass back. Blobs Zenkumo looks up with no Locator, such as the
+/// Owner Marker and Catalog Snapshots, have IDs starting `zenkumo-`.
 pub trait Provider {
-    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<(), ProviderError>;
-    fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, ProviderError>;
+    /// Stores `data` as blob `id`. A blob whose ID starts `zenkumo-` replaces
+    /// any of that ID; Zenkumo stores any other ID once per account.
+    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError>;
+    fn get_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<Vec<u8>, ProviderError>;
     /// Deleting a blob that does not exist succeeds.
-    fn delete_blob(&self, id: &BlobId) -> Result<(), ProviderError>;
+    fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError>;
     /// The Provider's current free space in bytes, if it can report it.
     fn free_space(&self) -> Result<Option<u64>, ProviderError>;
 }
@@ -171,7 +234,7 @@ impl LocalDirProvider {
 }
 
 impl Provider for LocalDirProvider {
-    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<(), ProviderError> {
+    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
         self.reachable()?;
         let path = self.blob_path(id);
         let dir = path.parent().expect("blob path has a parent");
@@ -183,10 +246,11 @@ impl Provider for LocalDirProvider {
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        Ok(written?)
+        written?;
+        Ok(None)
     }
 
-    fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, ProviderError> {
+    fn get_blob(&self, id: &BlobId, _: Option<&Locator>) -> Result<Vec<u8>, ProviderError> {
         fs::read(self.blob_path(id)).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => match self.reachable() {
                 Ok(()) => ProviderError::NotFound(id.to_owned()),
@@ -196,7 +260,7 @@ impl Provider for LocalDirProvider {
         })
     }
 
-    fn delete_blob(&self, id: &BlobId) -> Result<(), ProviderError> {
+    fn delete_blob(&self, id: &BlobId, _: Option<&Locator>) -> Result<(), ProviderError> {
         self.reachable()?;
         match fs::remove_file(self.blob_path(id)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
@@ -220,7 +284,7 @@ struct FakeProvider {
 
 #[cfg(feature = "test-providers")]
 impl Provider for FakeProvider {
-    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<(), ProviderError> {
+    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
         if let Some(free) = self.free_space()? {
             let size = data.len() as u64;
             if size > free {
@@ -231,12 +295,12 @@ impl Provider for FakeProvider {
         self.inner.put_blob(id, data)
     }
 
-    fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, ProviderError> {
-        self.inner.get_blob(id)
+    fn get_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<Vec<u8>, ProviderError> {
+        self.inner.get_blob(id, at)
     }
 
-    fn delete_blob(&self, id: &BlobId) -> Result<(), ProviderError> {
-        self.inner.delete_blob(id)
+    fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError> {
+        self.inner.delete_blob(id, at)
     }
 
     fn free_space(&self) -> Result<Option<u64>, ProviderError> {

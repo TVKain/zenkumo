@@ -9,6 +9,9 @@ mod owner_marker;
 mod path;
 pub mod provider;
 mod snapshot;
+#[cfg(feature = "test-providers")]
+#[doc(hidden)]
+pub mod testing;
 
 pub use crypto::KdfCost;
 pub use drive::accounts::{
@@ -22,4 +25,4 @@ pub use drive::{
 pub use error::{Error, Result};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;
-pub use provider::Login;
+pub use provider::{BotToken, Login};

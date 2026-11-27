@@ -1,0 +1,362 @@
+//! The Discord Provider, against a fake Discord API.
+
+use common::Fixture;
+use zenkumo_core::NewStorageAccount;
+use zenkumo_core::testing::FakeDiscord;
+
+mod common;
+
+fn with_discord(replication_factor: u32) -> (Fixture, FakeDiscord) {
+    let discord = FakeDiscord::start();
+    let mut f = Fixture::new(replication_factor);
+    f.add(NewStorageAccount::new("d", discord.login()));
+    (f, discord)
+}
+
+fn get(f: &Fixture, path: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    f.drive.get(path, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn a_file_put_on_discord_reads_back() {
+    let (mut f, _discord) = with_discord(1);
+    let content = common::content(2);
+
+    f.drive.put("/big", &content[..]).unwrap();
+
+    assert_eq!(get(&f, "/big"), content);
+}
+
+#[test]
+fn a_file_reads_back_after_its_download_links_expire() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+
+    discord.expire_links();
+
+    assert_eq!(get(&f, "/file"), b"data");
+}
+
+/// The messages holding Chunks, not the pinned Owner Marker and snapshots.
+fn chunk_messages(discord: &FakeDiscord) -> usize {
+    discord.messages().iter().filter(|m| !m.pinned).count()
+}
+
+#[test]
+fn removing_a_file_deletes_its_messages() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/big", &common::content(2)[..]).unwrap();
+    assert_eq!(chunk_messages(&discord), 2);
+
+    f.drive.rm("/big").unwrap();
+
+    assert_eq!(chunk_messages(&discord), 0);
+}
+
+#[test]
+fn an_upload_discord_took_but_never_confirmed_is_still_deleted() {
+    let (mut f, discord) = with_discord(1);
+    discord.lose_next_upload_reply();
+
+    let put = f.drive.put("/file", &b"data"[..]);
+
+    assert!(put.is_err());
+    assert_eq!(chunk_messages(&discord), 0);
+}
+
+#[test]
+fn rate_limited_uploads_wait_and_succeed() {
+    let (mut f, discord) = with_discord(1);
+    discord.rate_limit_next(4);
+
+    f.drive.put("/file", &b"data"[..]).unwrap();
+
+    assert_eq!(discord.rate_limited(), 4);
+    assert_eq!(discord.ignored_limits(), 0, "retried before retry_after");
+    assert_eq!(get(&f, "/file"), b"data");
+}
+
+#[test]
+fn an_upload_rate_limited_five_times_running_fails() {
+    let (mut f, discord) = with_discord(1);
+    discord.rate_limit_next(5);
+
+    assert!(f.drive.put("/file", &b"data"[..]).is_err());
+}
+
+#[test]
+fn requests_wait_for_an_empty_rate_limit_bucket_to_refill() {
+    let (mut f, discord) = with_discord(1);
+    discord.use_buckets(2);
+
+    f.drive.put("/big", &common::content(3)[..]).unwrap();
+
+    assert_eq!(get(&f, "/big"), common::content(3));
+    assert_eq!(discord.ignored_limits(), 0);
+}
+
+fn restore(f: &Fixture, login: zenkumo_core::Login) -> zenkumo_core::Result<zenkumo_core::Drive> {
+    zenkumo_core::Drive::restore(
+        &f.dir("restored"),
+        &zenkumo_core::RestoreOptions {
+            passphrase: "correct horse".into(),
+            login,
+        },
+    )
+    .map(|(drive, _)| drive)
+}
+
+#[test]
+fn the_drive_restores_from_a_discord_account() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    f.drive.put("/second", &b"more"[..]).unwrap();
+
+    let drive = restore(&f, discord.login()).unwrap();
+
+    let mut out = Vec::new();
+    drive.get("/second", &mut out).unwrap();
+    assert_eq!(out, b"more");
+}
+
+#[test]
+fn the_drive_restores_when_the_pins_take_many_pages() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    f.drive.put("/second", &b"more"[..]).unwrap();
+    discord.set_pins_page(1);
+
+    let drive = restore(&f, discord.login()).unwrap();
+
+    let mut out = Vec::new();
+    drive.get("/second", &mut out).unwrap();
+    assert_eq!(out, b"more");
+}
+
+#[test]
+fn replacing_a_pinned_blob_leaves_one_copy() {
+    let (mut f, discord) = with_discord(1);
+    let pinned = || discord.messages().iter().filter(|m| m.pinned).count();
+    // Enough to fill every snapshot slot.
+    for n in 0..4 {
+        f.drive.put(&format!("/{n}"), &b"data"[..]).unwrap();
+    }
+    let before = pinned();
+
+    f.drive.put("/last", &b"more"[..]).unwrap();
+
+    assert_eq!(pinned(), before);
+    let mut names: Vec<_> = discord
+        .messages()
+        .into_iter()
+        .filter(|m| m.pinned)
+        .map(|m| m.filename)
+        .collect();
+    names.sort();
+    assert!(
+        names.windows(2).all(|w| w[0] != w[1]),
+        "one message per pinned blob: {names:?}"
+    );
+}
+
+#[test]
+fn a_discord_channel_owned_by_another_instance_is_refused() {
+    let (_f, discord) = with_discord(1);
+    let mut other = Fixture::new(1);
+
+    let added = other.drive.add_storage_account(
+        NewStorageAccount::new("d", discord.login()),
+        zenkumo_core::Takeover::Refuse,
+    );
+
+    assert!(matches!(
+        added,
+        Err(zenkumo_core::Error::OwnedByAnotherInstance(_))
+    ));
+}
+
+fn add(f: &mut Fixture, login: zenkumo_core::Login) -> zenkumo_core::Result<()> {
+    f.drive.add_storage_account(
+        NewStorageAccount::new("d", login),
+        zenkumo_core::Takeover::Refuse,
+    )
+}
+
+#[test]
+fn a_wrong_bot_token_is_refused_when_adding() {
+    let discord = FakeDiscord::start();
+    let mut f = Fixture::new(1);
+
+    let added = add(
+        &mut f,
+        discord.login_to(zenkumo_core::testing::CHANNEL, "wrong"),
+    );
+
+    let message = added.unwrap_err().to_string();
+    assert!(message.contains("bot token"), "{message}");
+}
+
+#[test]
+fn a_channel_the_bot_cannot_reach_is_refused_when_adding() {
+    let discord = FakeDiscord::start();
+    let mut f = Fixture::new(1);
+
+    let added = add(
+        &mut f,
+        discord.login_to("999", zenkumo_core::testing::TOKEN),
+    );
+
+    assert!(added.is_err());
+    assert!(f.drive.storage_accounts().unwrap_or_default().is_empty());
+}
+
+#[test]
+fn a_discord_account_is_unlimited() {
+    let (f, _discord) = with_discord(1);
+
+    let accounts = f.drive.storage_accounts().unwrap();
+
+    assert_eq!(accounts[0].provider, "discord");
+    assert_eq!(accounts[0].room, None);
+}
+
+/// Against real Discord: runs only when `ZENKUMO_DISCORD_TOKEN` and
+/// `ZENKUMO_DISCORD_CHANNEL` name a bot and a channel it may use. It leaves
+/// the channel as it found it.
+#[test]
+fn live_discord_round_trip() {
+    let (Ok(token), Ok(channel)) = (
+        std::env::var("ZENKUMO_DISCORD_TOKEN"),
+        std::env::var("ZENKUMO_DISCORD_CHANNEL"),
+    ) else {
+        eprintln!("skipped: set ZENKUMO_DISCORD_TOKEN and ZENKUMO_DISCORD_CHANNEL to run");
+        return;
+    };
+    let mut f = Fixture::new(1);
+    let login = zenkumo_core::Login::discord(zenkumo_core::BotToken(token), channel);
+    f.add(NewStorageAccount::new("live", login));
+    let content = common::content(2);
+
+    f.drive.put("/big", &content[..]).unwrap();
+    assert_eq!(get(&f, "/big"), content);
+    f.drive.rm("/big").unwrap();
+    f.drive
+        .remove_storage_account("live", zenkumo_core::Removal::Force)
+        .unwrap();
+}
+
+#[test]
+fn a_bot_that_may_not_pin_is_refused_when_adding() {
+    let discord = FakeDiscord::start();
+    discord.deny_pins();
+    let mut f = Fixture::new(1);
+
+    let added = add(&mut f, discord.login());
+
+    let message = added.unwrap_err().to_string();
+    assert!(message.contains("pin messages"), "{message}");
+    assert!(discord.messages().is_empty(), "{:?}", discord.messages());
+}
+
+#[test]
+fn a_snapshot_that_cannot_be_pinned_leaves_no_message() {
+    let (mut f, discord) = with_discord(1);
+    let before = discord.messages();
+    discord.deny_pins();
+
+    f.drive.snapshot().unwrap_err();
+
+    assert_eq!(discord.messages(), before);
+}
+
+#[test]
+fn a_file_reads_back_after_others_post_in_the_channel() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+
+    discord.chat(150);
+
+    assert_eq!(get(&f, "/file"), b"data");
+}
+
+#[test]
+fn scrub_finds_a_chunk_whose_message_was_deleted() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    let chunk = discord.messages().into_iter().find(|m| !m.pinned).unwrap();
+
+    discord.delete(&chunk.id);
+
+    let report = f.drive.scrub().unwrap();
+    assert_eq!((report.missing, report.skipped), (1, 0));
+}
+
+#[test]
+fn a_takeover_whose_old_marker_would_not_delete_still_stops_the_old_owner() {
+    let (f, discord) = with_discord(1);
+    let mut other = Fixture::new(1);
+    let marker = discord
+        .messages()
+        .into_iter()
+        .find(|m| m.filename == common::OWNER_MARKER)
+        .unwrap();
+    discord.refuse_to_delete(&marker.id);
+    other
+        .drive
+        .add_storage_account(
+            NewStorageAccount::new("d", discord.login()),
+            zenkumo_core::Takeover::Allow,
+        )
+        .unwrap();
+
+    let accounts = f.drive.storage_accounts().unwrap();
+
+    assert_eq!(
+        accounts[0].state,
+        zenkumo_core::StorageAccountState::TakenOver
+    );
+}
+
+#[test]
+fn removing_a_file_deletes_its_messages_after_others_post_in_the_channel() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    discord.chat(150);
+
+    f.drive.rm("/file").unwrap();
+
+    assert_eq!(chunk_messages(&discord), 150, "only the chat is left");
+}
+
+#[test]
+fn draining_a_discord_account_deletes_its_messages() {
+    let (mut f, discord) = with_discord(1);
+    f.add_local("a");
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    assert_eq!(chunk_messages(&discord), 1);
+    discord.chat(150);
+
+    f.drive
+        .remove_storage_account("d", zenkumo_core::Removal::Drain)
+        .unwrap();
+
+    assert_eq!(chunk_messages(&discord), 150, "only the chat is left");
+    assert_eq!(get(&f, "/file"), b"data");
+}
+
+#[test]
+fn force_removing_a_discord_account_deletes_its_messages() {
+    let (mut f, discord) = with_discord(2);
+    f.add_local("a");
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    assert_eq!(chunk_messages(&discord), 1);
+    discord.chat(150);
+
+    f.drive
+        .remove_storage_account("d", zenkumo_core::Removal::Force)
+        .unwrap();
+
+    assert_eq!(chunk_messages(&discord), 150, "only the chat is left");
+}
