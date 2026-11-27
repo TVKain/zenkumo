@@ -57,16 +57,29 @@ pub enum KdfCost {
 }
 
 impl KdfCost {
-    fn params(self) -> (u32, u32, u32) {
-        match self {
+    fn params(self) -> KdfParams {
+        let (memory_kib, iterations, parallelism) = match self {
             KdfCost::Interactive => (
                 Params::DEFAULT_M_COST,
                 Params::DEFAULT_T_COST,
                 Params::DEFAULT_P_COST,
             ),
             KdfCost::Testing => (Params::MIN_M_COST, Params::MIN_T_COST, Params::MIN_P_COST),
+        };
+        KdfParams {
+            memory_kib,
+            iterations,
+            parallelism,
         }
     }
+}
+
+/// How hard Argon2id works to derive a key from the Passphrase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KdfParams {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -92,9 +105,7 @@ pub struct MasterKey {
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LockedMasterKey {
     pub salt: Vec<u8>,
-    pub m_cost: u32,
-    pub t_cost: u32,
-    pub p_cost: u32,
+    pub kdf: KdfParams,
     /// Nonce followed by the encrypted Master Key.
     pub sealed: Vec<u8>,
 }
@@ -103,29 +114,22 @@ impl MasterKey {
     /// Generates a fresh Master Key and locks it with the Passphrase.
     pub fn generate(passphrase: &str, cost: KdfCost) -> Result<(MasterKey, LockedMasterKey)> {
         let key = MasterKey::from_bytes(&random_bytes::<KEY_LEN>());
-        let locked = key.lock_with(passphrase, cost.params())?;
+        let locked = key.lock(passphrase, cost.params())?;
         Ok((key, locked))
     }
 
-    /// Locks this Master Key under `passphrase`, as strongly as `like` is
-    /// locked but with a fresh salt.
-    pub fn lock(&self, passphrase: &str, like: &LockedMasterKey) -> Result<LockedMasterKey> {
-        self.lock_with(passphrase, (like.m_cost, like.t_cost, like.p_cost))
-    }
-
-    fn lock_with(
-        &self,
-        passphrase: &str,
-        (m_cost, t_cost, p_cost): (u32, u32, u32),
-    ) -> Result<LockedMasterKey> {
+    /// Locks this Master Key under `passphrase` with a fresh salt. An empty
+    /// Passphrase is refused.
+    pub fn lock(&self, passphrase: &str, kdf: KdfParams) -> Result<LockedMasterKey> {
+        if passphrase.is_empty() {
+            return Err(Error::EmptyPassphrase);
+        }
         let salt = random_bytes::<SALT_LEN>().to_vec();
-        let kek = derive(passphrase, &salt, m_cost, t_cost, p_cost)?;
+        let kek = derive(passphrase, &salt, kdf)?;
         Ok(LockedMasterKey {
             sealed: seal(&kek, &self.bytes, MASTER_KEY_AAD),
             salt,
-            m_cost,
-            t_cost,
-            p_cost,
+            kdf,
         })
     }
 
@@ -133,18 +137,12 @@ impl MasterKey {
     pub fn unlock(passphrase: &str, locked: &LockedMasterKey) -> Result<MasterKey> {
         // The costs come from disk; refuse any no Zenkumo drive was made
         // with rather than try to allocate whatever a corrupt value asks.
-        if locked.m_cost > MAX_M_COST {
+        if locked.kdf.memory_kib > MAX_M_COST {
             return Err(Error::CorruptCatalog(
                 "key-derivation memory cost is out of range".into(),
             ));
         }
-        let kek = derive(
-            passphrase,
-            &locked.salt,
-            locked.m_cost,
-            locked.t_cost,
-            locked.p_cost,
-        )?;
+        let kek = derive(passphrase, &locked.salt, locked.kdf)?;
         let key = open(&kek, &locked.sealed, MASTER_KEY_AAD).ok_or(Error::WrongPassphrase)?;
         if key.len() != KEY_LEN {
             return Err(Error::CorruptCatalog(
@@ -203,9 +201,14 @@ impl MasterKey {
     }
 }
 
-fn derive(passphrase: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<[u8; KEY_LEN]> {
-    let params = Params::new(m, t, p, Some(KEY_LEN))
-        .map_err(|e| Error::CorruptCatalog(format!("bad key-derivation parameters: {e}")))?;
+fn derive(passphrase: &str, salt: &[u8], kdf: KdfParams) -> Result<[u8; KEY_LEN]> {
+    let params = Params::new(
+        kdf.memory_kib,
+        kdf.iterations,
+        kdf.parallelism,
+        Some(KEY_LEN),
+    )
+    .map_err(|e| Error::CorruptCatalog(format!("bad key-derivation parameters: {e}")))?;
     let mut out = [0u8; KEY_LEN];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), salt, &mut out)
@@ -261,7 +264,7 @@ mod tests {
     #[test]
     fn a_locked_master_key_asking_for_absurd_memory_is_refused() {
         let (_, mut locked) = MasterKey::generate("pw", KdfCost::Testing).unwrap();
-        locked.m_cost = MAX_M_COST + 1;
+        locked.kdf.memory_kib = MAX_M_COST + 1;
 
         assert!(matches!(
             MasterKey::unlock("pw", &locked),

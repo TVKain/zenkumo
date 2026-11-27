@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::crypto::LockedMasterKey;
+use crate::crypto::{KdfParams, LockedMasterKey};
 use crate::drive::ReplicationFactor;
 use crate::path::{ancestors, folder_prefix};
 use crate::{Error, Result};
@@ -157,14 +157,11 @@ impl Catalog {
             )
         };
         put("schema_version", &SCHEMA_VERSION)?;
-        put("kdf_salt", &locked.salt)?;
-        put("kdf_m_cost", &locked.m_cost)?;
-        put("kdf_t_cost", &locked.t_cost)?;
-        put("kdf_p_cost", &locked.p_cost)?;
-        put("master_key", &locked.sealed)?;
         put("instance_id", &instance_id)?;
         put("replication_factor", &replication_factor.get())?;
         put("snapshot_seq", &0)?;
+        let mut catalog = catalog;
+        catalog.set_locked_master_key(locked)?;
         Ok(catalog)
     }
 
@@ -188,16 +185,20 @@ impl Catalog {
         Ok(Catalog { conn })
     }
 
-    /// Replaces the stored Master Key with the same key locked differently.
+    /// Stores the locked Master Key, replacing any stored before.
     pub fn set_locked_master_key(&mut self, locked: &LockedMasterKey) -> Result<()> {
         let tx = self.conn.transaction()?;
         let set = |k: &str, v: &dyn rusqlite::ToSql| {
-            tx.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![k, v])
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
         };
         set("kdf_salt", &locked.salt)?;
-        set("kdf_m_cost", &locked.m_cost)?;
-        set("kdf_t_cost", &locked.t_cost)?;
-        set("kdf_p_cost", &locked.p_cost)?;
+        set("kdf_m_cost", &locked.kdf.memory_kib)?;
+        set("kdf_t_cost", &locked.kdf.iterations)?;
+        set("kdf_p_cost", &locked.kdf.parallelism)?;
         set("master_key", &locked.sealed)?;
         tx.commit()?;
         Ok(())
@@ -222,9 +223,11 @@ impl Catalog {
         };
         Ok(LockedMasterKey {
             salt: blob(get("kdf_salt")?)?,
-            m_cost: int(get("kdf_m_cost")?)?,
-            t_cost: int(get("kdf_t_cost")?)?,
-            p_cost: int(get("kdf_p_cost")?)?,
+            kdf: KdfParams {
+                memory_kib: int(get("kdf_m_cost")?)?,
+                iterations: int(get("kdf_t_cost")?)?,
+                parallelism: int(get("kdf_p_cost")?)?,
+            },
             sealed: blob(get("master_key")?)?,
         })
     }

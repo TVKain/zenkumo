@@ -86,11 +86,8 @@ impl Sealed {
     /// Stores the snapshot in its slot on `provider`, replacing the oldest
     /// one kept there. Every part is bound to its snapshot's number, so an
     /// interrupted upload leaves a slot that fails to decrypt and is passed
-    /// over.
-    ///
-    /// The snapshots kept in the other slots are relocked to carry this
-    /// one's locked Master Key, so after a Passphrase change none of them
-    /// opens with the old Passphrase.
+    /// over. The snapshots kept in the other slots are then relocked like
+    /// this one (see [`relock_kept`]).
     pub fn upload(&self, provider: &dyn Provider) -> Result<(), ProviderError> {
         let slot = self.header.seq % KEPT;
         let old_parts = read_header(provider, slot)?.parts();
@@ -103,17 +100,27 @@ impl Sealed {
             provider.delete_blob(&part_blob(slot, stale))?;
         }
         provider.put_blob(&header_blob(slot), &self.header.encode())?;
-        let locked = &self.header.locked_master_key;
-        for other in (0..KEPT).filter(|&s| s != slot) {
-            if let Slot::Snapshot(mut kept) = read_header(provider, other)?
-                && kept.locked_master_key != *locked
-            {
-                kept.locked_master_key = locked.clone();
-                provider.put_blob(&header_blob(other), &kept.encode())?;
-            }
-        }
-        Ok(())
+        relock_kept(provider, slot, &self.header.locked_master_key)
     }
+}
+
+/// Rewrites the header of every snapshot kept outside `slot` to carry
+/// `locked`, so after a Passphrase change none of them opens with the old
+/// one. Their parts stay as they are: the Master Key is the same.
+fn relock_kept(
+    provider: &dyn Provider,
+    slot: u64,
+    locked: &LockedMasterKey,
+) -> Result<(), ProviderError> {
+    for other in (0..KEPT).filter(|&s| s != slot) {
+        if let Slot::Snapshot(mut kept) = read_header(provider, other)?
+            && kept.locked_master_key != *locked
+        {
+            kept.locked_master_key = locked.clone();
+            provider.put_blob(&header_blob(other), &kept.encode())?;
+        }
+    }
+    Ok(())
 }
 
 /// Deletes every Catalog Snapshot on `provider`.

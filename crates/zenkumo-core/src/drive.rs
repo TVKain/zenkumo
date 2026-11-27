@@ -195,15 +195,12 @@ impl Drive {
     /// Creates a new, empty Virtual Drive whose Zenkumo Instance lives in
     /// `home`. It has no Storage Accounts until some are added.
     pub fn init(home: &Path, options: &InitOptions) -> Result<Drive> {
-        if options.passphrase.is_empty() {
-            return Err(Error::EmptyPassphrase);
-        }
         let catalog_file = home.join(CATALOG_FILE);
         if catalog_file.exists() {
             return Err(Error::AlreadyInitialised(home.display().to_string()));
         }
-        fs::create_dir_all(home)?;
         let (key, locked) = MasterKey::generate(&options.passphrase, options.kdf)?;
+        fs::create_dir_all(home)?;
         let instance_id = random_id();
         let catalog = Catalog::create(
             &catalog_file,

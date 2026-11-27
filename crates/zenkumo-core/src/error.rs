@@ -12,6 +12,8 @@ pub enum Error {
     EmptyPassphrase,
     #[error("wrong Passphrase")]
     WrongPassphrase,
+    #[error("the Passphrase has been changed since; restore with the new one")]
+    PassphraseChanged,
     #[error("invalid path {0:?}: paths are absolute, like /photos/cat.jpg")]
     InvalidPath(String),
     #[error("no such file or folder: {0}")]

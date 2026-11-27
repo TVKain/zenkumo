@@ -9,8 +9,13 @@ mod common;
 const OLD: &str = "correct horse";
 const NEW: &str = "battery staple";
 
-fn home(f: &Fixture) -> std::path::PathBuf {
-    f.dir("home")
+/// Closes the drive, keeping its folder, and gives the path to open it
+/// again from.
+fn close(f: Fixture) -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = f.dir("home");
+    let Fixture { tmp, drive } = f;
+    drop(drive);
+    (tmp, home)
 }
 
 #[test]
@@ -18,9 +23,7 @@ fn only_the_new_passphrase_opens_the_drive_after_a_change() {
     let mut f = Fixture::new(1);
 
     f.drive.change_passphrase(NEW).unwrap();
-    let home = home(&f);
-    let Fixture { tmp: _tmp, drive } = f;
-    drop(drive);
+    let (_tmp, home) = close(f);
 
     assert!(matches!(
         Drive::open(&home, OLD),
@@ -29,12 +32,13 @@ fn only_the_new_passphrase_opens_the_drive_after_a_change() {
     Drive::open(&home, NEW).unwrap();
 }
 
-fn restore(f: &Fixture, home: &str, passphrase: &str) -> zenkumo_core::Result<Drive> {
+/// Restores into `home` from the snapshot on account `from`.
+fn restore(f: &Fixture, home: &str, from: &str, passphrase: &str) -> zenkumo_core::Result<Drive> {
     Drive::restore(
         &f.dir(home),
         &zenkumo_core::RestoreOptions {
             passphrase: passphrase.into(),
-            login: zenkumo_core::Login::LocalDir { path: f.dir("a") },
+            login: zenkumo_core::Login::LocalDir { path: f.dir(from) },
         },
     )
     .map(|(drive, _)| drive)
@@ -48,7 +52,7 @@ fn the_drive_restores_with_the_new_passphrase() {
 
     f.drive.change_passphrase(NEW).unwrap();
 
-    let drive = restore(&f, "restored", NEW).unwrap();
+    let drive = restore(&f, "restored", "a", NEW).unwrap();
     let mut out = Vec::new();
     drive.get("/file", &mut out).unwrap();
     assert_eq!(out, b"data");
@@ -63,7 +67,10 @@ fn no_kept_snapshot_opens_with_the_old_passphrase() {
     f.drive.change_passphrase(NEW).unwrap();
 
     assert!(
-        matches!(restore(&f, "restored", OLD), Err(Error::WrongPassphrase)),
+        matches!(
+            restore(&f, "restored", "a", OLD),
+            Err(Error::WrongPassphrase)
+        ),
         "an older snapshot still opens with the old Passphrase"
     );
 }
@@ -102,9 +109,7 @@ fn an_empty_passphrase_is_refused_and_the_old_one_still_works() {
     let changed = f.drive.change_passphrase("");
 
     assert!(matches!(changed, Err(Error::EmptyPassphrase)));
-    let home = home(&f);
-    let Fixture { tmp: _tmp, drive } = f;
-    drop(drive);
+    let (_tmp, home) = close(f);
     Drive::open(&home, OLD).unwrap();
 }
 
@@ -122,15 +127,28 @@ fn an_account_unreachable_during_the_change_is_relocked_once_reachable() {
 
     f.drive.snapshot().unwrap();
 
-    let from_b = |home: &str, passphrase: &str| {
-        Drive::restore(
-            &f.dir(home),
-            &zenkumo_core::RestoreOptions {
-                passphrase: passphrase.into(),
-                login: zenkumo_core::Login::LocalDir { path: f.dir("b") },
-            },
-        )
-    };
-    assert!(matches!(from_b("old", OLD), Err(Error::WrongPassphrase)));
-    from_b("new", NEW).unwrap();
+    assert!(matches!(
+        restore(&f, "old", "b", OLD),
+        Err(Error::WrongPassphrase)
+    ));
+    restore(&f, "new", "b", NEW).unwrap();
+}
+
+#[test]
+fn the_old_passphrase_cannot_restore_through_an_account_that_missed_the_change() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.add_local("b");
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    let away = f.dir("b-away");
+    std::fs::rename(f.dir("b"), &away).unwrap();
+    f.drive.change_passphrase(NEW).unwrap();
+    std::fs::rename(away, f.dir("b")).unwrap();
+
+    let restored = restore(&f, "restored", "b", OLD);
+
+    assert!(
+        matches!(restored, Err(Error::PassphraseChanged)),
+        "the stale snapshot led to the newer one without its Passphrase"
+    );
 }

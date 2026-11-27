@@ -587,8 +587,8 @@ fn a_snapshot_whose_locked_master_key_is_corrupt_is_skipped() {
     f.drive.put("/two", &b"2"[..]).unwrap();
     for (path, bytes) in snapshot_files(&f.dir("a")) {
         let header = String::from_utf8_lossy(&bytes).into_owned();
-        if before.get(&path) != Some(&bytes) && header.contains("\"m_cost\":") {
-            let start = header.find("\"m_cost\":").unwrap() + "\"m_cost\":".len();
+        if before.get(&path) != Some(&bytes) && header.contains("\"memory_kib\":") {
+            let start = header.find("\"memory_kib\":").unwrap() + "\"memory_kib\":".len();
             let end = start + header[start..].find(',').unwrap();
             let corrupt = format!("{}{}{}", &header[..start], u32::MAX, &header[end..]);
             fs::write(path, corrupt).unwrap();
