@@ -181,7 +181,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<()> {
     let home = home(cli.home)?;
     if let Command::Init { replication_factor } = cli.command {
-        let passphrase = new_passphrase("ZENKUMO_PASSPHRASE")?;
+        let passphrase = new_passphrase(PASSPHRASE_ENV)?;
         Drive::init(
             &home,
             &InitOptions {
@@ -249,7 +249,7 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         }) => drive.set_replication_factor(factor)?,
         Command::Account(command) => account(drive, command)?,
         Command::Passphrase(PassphraseCommand::Change) => {
-            drive.change_passphrase(&new_passphrase("ZENKUMO_NEW_PASSPHRASE")?)?;
+            drive.change_passphrase(&new_passphrase(NEW_PASSPHRASE_ENV)?)?;
             println!("Changed the Passphrase.");
         }
         Command::Put { source, path } => {
@@ -543,8 +543,13 @@ fn home(flag: Option<PathBuf>) -> Result<PathBuf> {
         .join("zenkumo"))
 }
 
+/// Gives the Passphrase without a prompt, for scripts and tests.
+const PASSPHRASE_ENV: &str = "ZENKUMO_PASSPHRASE";
+/// Gives the new Passphrase for `passphrase change` without a prompt.
+const NEW_PASSPHRASE_ENV: &str = "ZENKUMO_NEW_PASSPHRASE";
+
 fn passphrase(prompt: &str) -> Result<String> {
-    if let Ok(p) = std::env::var("ZENKUMO_PASSPHRASE") {
+    if let Ok(p) = std::env::var(PASSPHRASE_ENV) {
         return Ok(p);
     }
     Ok(rpassword::prompt_password(prompt)?)

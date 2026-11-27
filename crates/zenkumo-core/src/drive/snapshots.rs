@@ -7,7 +7,7 @@ use std::path::Path;
 use super::accounts::Ownership;
 use super::{CATALOG_FILE, Drive, accounts};
 use crate::catalog::{Catalog, PendingTakeover};
-use crate::crypto::{MasterKey, random_id};
+use crate::crypto::{LockedMasterKey, MasterKey, random_id};
 use crate::owner_marker;
 use crate::provider::{Connect, Login, Provider, connect};
 use crate::snapshot;
@@ -116,6 +116,7 @@ impl Drive {
                 }
                 match newer {
                     Some(found) => newest = found,
+                    None if search.passphrase_changed => return Err(Error::PassphraseChanged),
                     None => return Ok(catalog),
                 }
             }
@@ -193,6 +194,7 @@ impl Drive {
 /// A Catalog Snapshot that decrypted, with the Master Key that opened it.
 struct Restorable {
     seq: u64,
+    locked: LockedMasterKey,
     key: MasterKey,
     catalog: Vec<u8>,
 }
@@ -204,6 +206,9 @@ struct Search<'a> {
     skipped: u64,
     /// Every snapshot passed over so far failed only to unlock.
     only_wrong_passphrase: bool,
+    /// A snapshot newer than the one found is locked under another
+    /// Passphrase: this one was changed since.
+    passphrase_changed: bool,
 }
 
 impl<'a> Search<'a> {
@@ -212,12 +217,13 @@ impl<'a> Search<'a> {
             passphrase,
             skipped: 0,
             only_wrong_passphrase: true,
+            passphrase_changed: false,
         }
     }
 
     /// The newest snapshot on `provider` that decrypts and, if `than` is
-    /// given, is newer than it. Those are opened with `than`'s Master Key,
-    /// since they belong to the same drive.
+    /// given, is newer than it. Every one must open with the Passphrase:
+    /// a stale snapshot never leads to a newer one locked under another.
     fn newest(
         &mut self,
         provider: &dyn Provider,
@@ -230,11 +236,14 @@ impl<'a> Search<'a> {
                 break;
             }
             let key = match than {
-                Some(t) => t.key.clone(),
-                None => match MasterKey::unlock(self.passphrase, &header.locked_master_key) {
+                // Same lock, same Passphrase: no need to derive the key again.
+                Some(t) if t.locked == header.locked_master_key => t.key.clone(),
+                _ => match MasterKey::unlock(self.passphrase, &header.locked_master_key) {
                     Ok(key) => key,
                     Err(e) => {
-                        self.pass_over(1, matches!(e, Error::WrongPassphrase));
+                        let wrong = matches!(e, Error::WrongPassphrase);
+                        self.passphrase_changed |= wrong && than.is_some();
+                        self.pass_over(1, wrong);
                         continue;
                     }
                 },
@@ -243,6 +252,7 @@ impl<'a> Search<'a> {
                 Some(catalog) => {
                     return Ok(Some(Restorable {
                         seq: header.seq,
+                        locked: header.locked_master_key,
                         key,
                         catalog,
                     }));
