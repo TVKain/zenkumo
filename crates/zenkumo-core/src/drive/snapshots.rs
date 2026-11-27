@@ -108,7 +108,8 @@ impl Drive {
             }
         }
         if failed.is_empty() {
-            Ok(())
+            // Only now: a snapshot cut off on its way up is still owed.
+            self.catalog.set_snapshot_owed(false)
         } else {
             Err(Error::SnapshotNotStored { accounts: failed })
         }
@@ -123,11 +124,31 @@ impl Drive {
         #[cfg(not(test))]
         let at = Instant::now();
         if self.defer_snapshots {
+            // Kept in the Catalog too, so a crash before the snapshot is
+            // stored does not forget it is owed (#72).
+            if self.unsnapshotted.is_none()
+                && let Err(e) = self.catalog.set_snapshot_owed(true)
+            {
+                self.snapshot_problem = Some(e);
+            }
             let first = self.unsnapshotted.map_or(at, |u| u.first);
             self.unsnapshotted = Some(Unsnapshotted { first, latest: at });
         } else {
             self.snapshot_problem = self.snapshot().err();
         }
+    }
+
+    /// Picks up a Catalog Snapshot that was owed when the drive was last
+    /// open, as after a crash: it is due as if the changes were just made.
+    pub(super) fn resume_owed_snapshot(&mut self) -> Result<()> {
+        if self.catalog.snapshot_owed()? {
+            let now = Instant::now();
+            self.unsnapshotted = Some(Unsnapshotted {
+                first: now,
+                latest: now,
+            });
+        }
+        Ok(())
     }
 
     /// Why the Catalog Snapshot after the last change could not be stored
@@ -192,6 +213,8 @@ impl Drive {
             // Become a new Instance before the Catalog is in place, so it is
             // never found still claiming to be the Instance it came from.
             catalog.take_over(&random_id())?;
+            // It is a stored snapshot, though one sealed while owed.
+            catalog.set_snapshot_owed(false)?;
             drop(catalog);
             fs::rename(&partial, &catalog_file)?;
             let mut drive = Drive::over(Catalog::open(&catalog_file)?, newest.key)?;
