@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 
 use assert_cmd::Command;
@@ -45,7 +45,13 @@ impl Instance {
 
     /// Starts `zenkumo serve` with these arguments.
     pub fn start_with(tmp: &TempDir, args: &[&str]) -> Instance {
+        Instance::start_with_env(tmp, args, &[])
+    }
+
+    /// Starts `zenkumo serve` with these arguments and environment variables.
+    pub fn start_with_env(tmp: &TempDir, args: &[&str], env: &[(&str, &Path)]) -> Instance {
         let mut child = Process::new(zenkumo_bin())
+            .envs(env.iter().copied())
             .env("ZENKUMO_HOME", tmp.path().join("home"))
             .env_remove("ZENKUMO_PASSPHRASE")
             .current_dir(tmp.path())

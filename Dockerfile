@@ -37,6 +37,8 @@ RUN apt-get update \
 COPY --from=binary /zenkumo /usr/local/bin/zenkumo
 USER zenkumo
 ENV ZENKUMO_HOME=/data
+# Everything the Instance writes, uploads still arriving included, is in
+# /data, so the container can run with --read-only.
 VOLUME /data
 EXPOSE 7878
 ENTRYPOINT ["zenkumo"]
