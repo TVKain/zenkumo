@@ -31,7 +31,8 @@ const CATALOG_FILE: &str = "catalog.db";
 
 /// How many Replicas, on distinct Storage Accounts, every Chunk is meant to
 /// have; always at least 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct ReplicationFactor(NonZeroU32);
 
 impl ReplicationFactor {
@@ -889,7 +890,7 @@ impl Drive {
 }
 
 /// What Scrub found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScrubReport {
     /// Replicas looked at: intact, missing or corrupt. Skipped ones are
     /// not included.
@@ -915,7 +916,7 @@ pub enum Removal {
 }
 
 /// What removing a Storage Account did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemovalReport {
     /// New Replicas added on other accounts in place of the ones it held.
     pub replicas_added: u64,
@@ -929,7 +930,7 @@ pub struct RemovalReport {
 }
 
 /// What Repair did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepairReport {
     /// New Replicas made for Under-replicated Chunks.
     pub replicas_added: u64,

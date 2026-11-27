@@ -17,6 +17,7 @@ use dav_server::DavHandler;
 use dav_server::fakels::FakeLs;
 use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock, SnapshotSchedule};
 
+use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
 use crate::webdav::DriveFs;
 
@@ -55,6 +56,7 @@ pub fn serve(
     let app = Router::new()
         .route(api::UNLOCK, post(unlock))
         .route(api::STATUS, get(status))
+        .route(api::ADMIN, post(administer))
         .route(api::DEVICES, get(devices).post(add_device))
         .route(api::DEVICE, delete(revoke_device))
         .route(DAV, any(webdav))
@@ -204,13 +206,32 @@ impl Refused {
 
 impl From<Error> for Refused {
     fn from(e: Error) -> Refused {
-        let status = match e {
-            Error::WrongPassphrase => StatusCode::FORBIDDEN,
-            Error::DeviceExists(_) => StatusCode::CONFLICT,
-            Error::UnknownDevice(_) => StatusCode::NOT_FOUND,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Refused(status, e.to_string())
+        Refused(status_for(&e), e.to_string())
+    }
+}
+
+impl From<Failed> for Refused {
+    fn from(failed: Failed) -> Refused {
+        Refused(status_for(&failed.error), failed.to_string())
+    }
+}
+
+fn status_for(e: &Error) -> StatusCode {
+    match e {
+        Error::WrongPassphrase => StatusCode::FORBIDDEN,
+        Error::EmptyPassphrase | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
+        Error::UnknownDevice(_) | Error::UnknownStorageAccount(_) | Error::NotFound(_) => {
+            StatusCode::NOT_FOUND
+        }
+        Error::DeviceExists(_)
+        | Error::StorageAccountExists(_)
+        | Error::StorageAccountAlreadyAdded { .. }
+        | Error::OwnedByAnotherInstance(_)
+        | Error::NotThisStorageAccount(_)
+        | Error::NoRoomToDrain { .. }
+        | Error::RemovalWouldLoseFiles { .. }
+        | Error::StorageAccountHasGarbage { .. } => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -365,6 +386,17 @@ async fn on_drive<T: Send + 'static>(
             return Err(Refused::locked());
         };
         work(drive)
+    })
+    .await
+}
+
+async fn administer(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<Admin>,
+) -> Result<Json<Done>, Refused> {
+    on_drive(&app, &headers, move |drive| {
+        Ok(Json(admin::run(drive, request)?))
     })
     .await
 }

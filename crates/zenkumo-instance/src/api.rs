@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const UNLOCK: &str = "/api/unlock";
 pub const STATUS: &str = "/api/status";
+/// Runs one [`crate::admin::Admin`] command.
+pub const ADMIN: &str = "/api/admin";
 pub const DEVICES: &str = "/api/devices";
 /// One Device, by name, under `DEVICES`.
 pub const DEVICE: &str = "/api/devices/{name}";

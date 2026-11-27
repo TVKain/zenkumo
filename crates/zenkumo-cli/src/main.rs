@@ -4,14 +4,14 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use zenkumo_core::DeviceToken;
 use zenkumo_core::{
-    BotToken, Drive, Entry, Error, InitOptions, KdfCost, LocalWriteLock, Login, NewStorageAccount,
-    Removal, ReplicationFactor, RestoreOptions, StorageAccountEdit, StorageAccountState, Takeover,
+    BotToken, DeviceToken, Drive, Entry, InitOptions, KdfCost, LocalWriteLock, Login,
+    ReplicationFactor, RestoreOptions, StorageAccountState,
 };
 use zenkumo_instance::Client;
+use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
@@ -206,13 +206,13 @@ struct LoginArgs {
 }
 
 impl LoginArgs {
-    fn login(self, provider: ProviderKind) -> Result<Login> {
+    fn login(&self, provider: ProviderKind) -> Result<Login> {
         match provider {
             ProviderKind::LocalDir => Ok(Login::LocalDir {
-                path: self.path.context("local-dir needs --path")?,
+                path: self.path.clone().context("local-dir needs --path")?,
             }),
             ProviderKind::Discord => {
-                let channel = self.channel.context("discord needs --channel")?;
+                let channel = self.channel.clone().context("discord needs --channel")?;
                 let token = match std::env::var(DISCORD_TOKEN_ENV) {
                     Ok(token) => token,
                     Err(_) => rpassword::prompt_password("Discord bot token: ")?,
@@ -280,7 +280,7 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if let Command::Restore { provider, login } = cli.command {
-        return restore(&home, provider, login);
+        return restore(&home, provider, &login);
     }
 
     let mut drive = Drive::open(&home, &passphrase("Passphrase: ")?)?;
@@ -321,6 +321,9 @@ fn on_instance(url: &str, command: &Command) -> Result<()> {
         Err(_) => rpassword::prompt_password("Device Token: ")?,
     };
     let instance = Client::new(url, DeviceToken::new(token));
+    if let Some(request) = admin_request(command)? {
+        return print_done(instance.admin(&request)?);
+    }
     match command {
         Command::Unlock => {
             instance.unlock(&passphrase("Passphrase: ")?)?;
@@ -343,8 +346,15 @@ fn on_instance(url: &str, command: &Command) -> Result<()> {
             println!("Replication Factor: {}", status.replication_factor);
             println!("Under-replicated files: {}", status.under_replicated_files);
         }
+        Command::Put { .. }
+        | Command::Get { .. }
+        | Command::Ls { .. }
+        | Command::Mv { .. }
+        | Command::Rm { .. } => bail!(
+            "reach the files on an Instance over WebDAV at {url}/dav, signing in with the Device Token as the password; or unset ZENKUMO_INSTANCE to use the drive on this machine"
+        ),
         _ => bail!(
-            "this command does not work on an Instance yet; unset ZENKUMO_INSTANCE to use the drive on this machine"
+            "this command does not work on an Instance; unset ZENKUMO_INSTANCE to use the drive on this machine"
         ),
     }
     Ok(())
@@ -380,7 +390,7 @@ fn serve(
     Ok(())
 }
 
-fn restore(home: &Path, provider: ProviderKind, login: LoginArgs) -> Result<()> {
+fn restore(home: &Path, provider: ProviderKind, login: &LoginArgs) -> Result<()> {
     let options = RestoreOptions {
         passphrase: passphrase("Passphrase: ")?,
         login: login.login(provider)?,
@@ -416,6 +426,9 @@ fn warn_of_snapshot_problem(drive: &Drive) {
 }
 
 fn command(drive: &mut Drive, command: Command) -> Result<()> {
+    if let Some(request) = admin_request(&command)? {
+        return print_done(admin::run(drive, request)?);
+    }
     match command {
         Command::Init { .. }
         | Command::Restore { .. }
@@ -435,21 +448,12 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             drive.revoke_device(&name)?;
             println!("Revoked Device {name}.");
         }
-        Command::Snapshot => {
-            drive.snapshot()?;
-            println!("Stored a Catalog Snapshot on every Storage Account.");
-        }
-        Command::Config(ConfigCommand::ReplicationFactor { factor: None }) => {
-            println!("{}", drive.replication_factor()?);
-        }
-        Command::Config(ConfigCommand::ReplicationFactor {
-            factor: Some(factor),
-        }) => drive.set_replication_factor(factor)?,
-        Command::Account(command) => account(drive, command)?,
-        Command::Passphrase(PassphraseCommand::Change) => {
-            drive.change_passphrase(&new_passphrase(NEW_PASSPHRASE_ENV)?)?;
-            println!("Changed the Passphrase.");
-        }
+        Command::Snapshot
+        | Command::Config(_)
+        | Command::Account(_)
+        | Command::Passphrase(_)
+        | Command::Scrub
+        | Command::Repair => unreachable!("administration, run above"),
         Command::Put { source, path } => {
             if source == Path::new("-") {
                 drive.put(&path, io::stdin().lock())?;
@@ -478,16 +482,138 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
                 drive.under_replicated_files()?
             );
         }
-        Command::Scrub => {
-            let report = drive.scrub()?;
+    }
+    Ok(())
+}
+
+/// The administration request `command` is, if it is one, with whatever
+/// the user has to enter asked for here. Run on this machine's drive or
+/// sent to the Instance, it gives the same result.
+fn admin_request(command: &Command) -> Result<Option<Admin>> {
+    Ok(Some(match command {
+        Command::Snapshot => Admin::Snapshot,
+        Command::Config(ConfigCommand::ReplicationFactor { factor: None }) => {
+            Admin::ReplicationFactor
+        }
+        Command::Config(ConfigCommand::ReplicationFactor {
+            factor: Some(factor),
+        }) => Admin::SetReplicationFactor { factor: *factor },
+        Command::Passphrase(PassphraseCommand::Change) => Admin::ChangePassphrase {
+            passphrase: new_passphrase(NEW_PASSPHRASE_ENV)?,
+        },
+        Command::Account(AccountCommand::Add {
+            name,
+            provider,
+            login,
+            cap,
+            reserve,
+            take_over,
+        }) => Admin::AddAccount {
+            name: name.clone(),
+            login: login.login(*provider)?,
+            cap: *cap,
+            reserve: *reserve,
+            take_over: *take_over,
+        },
+        Command::Account(AccountCommand::Ls) => Admin::Accounts,
+        Command::Account(AccountCommand::Edit {
+            name,
+            new_name,
+            login,
+            cap,
+            no_cap,
+            reserve,
+        }) => Admin::EditAccount {
+            name: name.clone(),
+            new_name: new_name.clone(),
+            login: login.provider().map(|p| login.login(p)).transpose()?,
+            cap: match (cap, no_cap) {
+                (_, true) => CapEdit::Remove,
+                (Some(cap), false) => CapEdit::Set(*cap),
+                (None, false) => CapEdit::Keep,
+            },
+            reserve: *reserve,
+        },
+        Command::Account(AccountCommand::Rm { name, force }) => Admin::RemoveAccount {
+            name: name.clone(),
+            force: *force,
+        },
+        Command::Account(AccountCommand::Lost { name, yes }) => {
+            if !yes {
+                bail!(
+                    "marking {name} Lost cannot be undone; pass --yes if it is gone for good. Its Replicas stop counting at once."
+                );
+            }
+            Admin::MarkLost { name: name.clone() }
+        }
+        Command::Scrub => Admin::Scrub,
+        Command::Repair => Admin::Repair,
+        _ => return Ok(None),
+    }))
+}
+
+fn print_done(done: Done) -> Result<()> {
+    match done {
+        Done::Changed => {}
+        Done::Snapshot => println!("Stored a Catalog Snapshot on every Storage Account."),
+        Done::PassphraseChanged => println!("Changed the Passphrase."),
+        Done::ReplicationFactor { factor } => println!("{factor}"),
+        Done::Accounts { accounts } => {
+            let mut out = io::stdout().lock();
+            writeln!(out, "NAME\tPROVIDER\tSTATE\tUSED\tROOM\tRESERVE\tREPLICAS")?;
+            for a in accounts {
+                let state = match a.state {
+                    StorageAccountState::Available => "available",
+                    StorageAccountState::Full => "full",
+                    StorageAccountState::Unavailable => "unavailable",
+                    StorageAccountState::TakenOver => "taken over",
+                    StorageAccountState::Lost => "lost",
+                };
+                let room = a.room.map_or_else(|| "unlimited".into(), human_size);
+                writeln!(
+                    out,
+                    "{}\t{}\t{state}\t{}\t{room}\t{}\t{}",
+                    a.name,
+                    a.provider,
+                    human_size(a.used_bytes),
+                    human_size(a.reserve),
+                    a.replicas
+                )?;
+            }
+        }
+        Done::Removed { name, report } => {
+            if report.replicas_added > 0 {
+                println!("Moved {} Replica(s) off {name}.", report.replicas_added);
+            }
+            println!("Storage Account {name} removed.");
+            if report.owner_marker_left {
+                println!(
+                    "Its Owner Marker could not be deleted; another Zenkumo Instance will need --take-over to add it."
+                );
+            }
+            if report.blobs_left > 0 {
+                println!(
+                    "{} blob(s) were left on its storage; delete them there by hand if you no longer need them.",
+                    report.blobs_left
+                );
+            }
+            print_under_replicated(report.under_replicated_files);
+        }
+        Done::MarkedLost {
+            name,
+            under_replicated_files,
+        } => {
+            println!("Storage Account {name} is Lost.");
+            print_under_replicated(under_replicated_files);
+        }
+        Done::Scrubbed { report } => {
             println!(
                 "Checked {} Replica(s): {} missing, {} corrupt, {} skipped (Storage Account Unavailable).",
                 report.checked, report.missing, report.corrupt, report.skipped
             );
             print_under_replicated(report.under_replicated_files);
         }
-        Command::Repair => {
-            let report = drive.repair()?;
+        Done::Repaired { report } => {
             println!(
                 "Added {} Replica(s), removed {}.",
                 report.replicas_added, report.replicas_removed
@@ -500,40 +626,6 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-/// Removes a Storage Account, Draining it first unless `force`d.
-fn remove_account(drive: &mut Drive, name: &str, force: bool) -> Result<()> {
-    let removal = if force {
-        Removal::Force
-    } else {
-        Removal::Drain
-    };
-    let report = drive
-        .remove_storage_account(name, removal)
-        .map_err(|e| match e {
-            Error::NoRoomToDrain { .. } | Error::StorageAccountHasGarbage { .. } => {
-                anyhow!("{e}, or pass --force to remove it anyway")
-            }
-            e => e.into(),
-        })?;
-    if report.replicas_added > 0 {
-        println!("Moved {} Replica(s) off {name}.", report.replicas_added);
-    }
-    println!("Storage Account {name} removed.");
-    if report.owner_marker_left {
-        println!(
-            "Its Owner Marker could not be deleted; another Zenkumo Instance will need --take-over to add it."
-        );
-    }
-    if report.blobs_left > 0 {
-        println!(
-            "{} blob(s) were left on its storage; delete them there by hand if you no longer need them.",
-            report.blobs_left
-        );
-    }
-    print_under_replicated(report.under_replicated_files);
     Ok(())
 }
 
@@ -569,97 +661,6 @@ fn get(drive: &Drive, path: &str, destination: &Path) -> Result<()> {
         let _ = fs::remove_file(&partial);
     }
     result
-}
-
-fn account(drive: &mut Drive, command: AccountCommand) -> Result<()> {
-    match command {
-        AccountCommand::Add {
-            name,
-            provider,
-            login,
-            cap,
-            reserve,
-            take_over,
-        } => {
-            let mut account = NewStorageAccount::new(name, login.login(provider)?).reserve(reserve);
-            if let Some(cap) = cap {
-                account = account.capacity_cap(cap);
-            }
-            let takeover = if take_over {
-                Takeover::Allow
-            } else {
-                Takeover::Refuse
-            };
-            drive
-                .add_storage_account(account, takeover)
-                .map_err(|e| match e {
-                    Error::OwnedByAnotherInstance(_) => {
-                        anyhow!("{e}; pass --take-over if it should use this one instead")
-                    }
-                    e => e.into(),
-                })?;
-        }
-        AccountCommand::Ls => {
-            let mut out = io::stdout().lock();
-            writeln!(out, "NAME\tPROVIDER\tSTATE\tUSED\tROOM\tRESERVE\tREPLICAS")?;
-            for a in drive.storage_accounts()? {
-                let state = match a.state {
-                    StorageAccountState::Available => "available",
-                    StorageAccountState::Full => "full",
-                    StorageAccountState::Unavailable => "unavailable",
-                    StorageAccountState::TakenOver => "taken over",
-                    StorageAccountState::Lost => "lost",
-                };
-                let room = a.room.map_or_else(|| "unlimited".into(), human_size);
-                writeln!(
-                    out,
-                    "{}\t{}\t{state}\t{}\t{room}\t{}\t{}",
-                    a.name,
-                    a.provider,
-                    human_size(a.used_bytes),
-                    human_size(a.reserve),
-                    a.replicas
-                )?;
-            }
-        }
-        AccountCommand::Edit {
-            name,
-            new_name,
-            login,
-            cap,
-            no_cap,
-            reserve,
-        } => {
-            let mut edit = StorageAccountEdit::default();
-            if let Some(new_name) = new_name {
-                edit = edit.rename(new_name);
-            }
-            if let Some(provider) = login.provider() {
-                edit = edit.login(login.login(provider)?);
-            }
-            if no_cap {
-                edit = edit.capacity_cap(None);
-            } else if let Some(cap) = cap {
-                edit = edit.capacity_cap(Some(cap));
-            }
-            if let Some(reserve) = reserve {
-                edit = edit.reserve(reserve);
-            }
-            drive.edit_storage_account(&name, edit)?;
-        }
-        AccountCommand::Rm { name, force } => remove_account(drive, &name, force)?,
-        AccountCommand::Lost { name, yes } => {
-            if !yes {
-                bail!(
-                    "marking {name} Lost cannot be undone; pass --yes if it is gone for good. Its Replicas stop counting at once."
-                );
-            }
-            drive.mark_storage_account_lost(&name)?;
-            println!("Storage Account {name} is Lost.");
-            print_under_replicated(drive.under_replicated_files()?);
-        }
-    }
-    Ok(())
 }
 
 /// Parses sizes like `512`, `15GB` (powers of 1000) or `512MiB` (powers of

@@ -5,6 +5,7 @@ use ureq::Agent;
 use ureq::http::Response;
 use zenkumo_core::DeviceToken;
 
+use crate::admin::{Admin, Done};
 use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +60,17 @@ impl Client {
             .get(self.url(api::STATUS))
             .header("Authorization", self.authorization())
             .call();
+        let mut response = self.answer(response)?;
+        self.json(&mut response)
+    }
+
+    /// Runs an administration command on the Instance.
+    pub fn admin(&self, admin: &Admin) -> Result<Done, ClientError> {
+        let response = self
+            .agent
+            .post(self.url(api::ADMIN))
+            .header("Authorization", self.authorization())
+            .send_json(admin);
         let mut response = self.answer(response)?;
         self.json(&mut response)
     }
