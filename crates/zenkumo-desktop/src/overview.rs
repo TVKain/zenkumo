@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime};
 
 use zenkumo_core::{LastScrub, StorageAccountState};
-use zenkumo_instance::admin::{Admin, Done};
+use zenkumo_instance::admin::{Account, Admin, Done};
 use zenkumo_instance::{Client, ClientError};
 
 /// How many more bytes new Replicas can go to right now, over every
@@ -26,6 +26,8 @@ pub struct Overview {
     pub unavailable_accounts: usize,
     pub taken_over_accounts: usize,
     pub room: Room,
+    /// Every Storage Account, for the Storage Accounts page.
+    pub accounts: Vec<Account>,
 }
 
 /// What the Instance gave when asked for the Overview.
@@ -64,6 +66,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         unavailable_accounts: count(StorageAccountState::Unavailable),
         taken_over_accounts: count(StorageAccountState::TakenOver),
         room,
+        accounts,
     }))
 }
 

@@ -12,6 +12,7 @@ mod home_lock;
 mod owner_marker;
 mod path;
 pub mod provider;
+mod size;
 mod snapshot;
 #[cfg(feature = "test-providers")]
 #[doc(hidden)]
@@ -35,3 +36,4 @@ pub use home_lock::{LocalWriteLock, ServingLock};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;
 pub use provider::{BotToken, Login};
+pub use size::parse_size;

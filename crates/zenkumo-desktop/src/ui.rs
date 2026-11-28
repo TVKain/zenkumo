@@ -21,6 +21,8 @@ use crate::remember::Remembered;
 use crate::sign_in::{Field, FieldError, InstanceAddress, Reached, sign_in};
 use crate::words::{ago, size};
 
+mod accounts_page;
+
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -88,6 +90,10 @@ struct Main {
     /// Why the Instance cannot be reached right now.
     unreachable: Option<String>,
     retrying: bool,
+    /// Storage Accounts being Drained and removed.
+    removing: Vec<accounts_page::Removing>,
+    /// Why the last removal failed.
+    account_problem: Option<String>,
 }
 
 /// How often the window looks at the Instance while it is open.
@@ -292,6 +298,8 @@ impl ZenkumoApp {
             as_of: None,
             unreachable: None,
             retrying: false,
+            removing: Vec::new(),
+            account_problem: None,
         });
         cx.notify();
         self.load_overview(window, cx);
@@ -523,6 +531,7 @@ impl ZenkumoApp {
                 );
         let body = match main.page {
             Page::Overview => render_overview(main, &address, cx),
+            Page::StorageAccounts => accounts_page::render(main, &address, cx),
             page => muted(format!("{} arrives in a later release.", page.title()), cx),
         };
         h_flex()
@@ -705,7 +714,7 @@ fn status_text(id: &'static str, text: &'static str, cx: &App) -> impl IntoEleme
 }
 
 fn field(
-    label: &'static str,
+    label: impl Into<SharedString>,
     input: Input,
     error: Option<String>,
     error_id: &'static str,
@@ -713,7 +722,12 @@ fn field(
 ) -> impl IntoElement {
     let mut column = v_flex()
         .gap_1()
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(label.into()),
+        )
         .child(input);
     if let Some(error) = error {
         column = column.child(
