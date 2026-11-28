@@ -116,12 +116,6 @@ impl Client {
                 .http_status_as_error(false)
                 .timeout_connect(Some(connect))
                 .timeout_recv_response(answer)
-                // A fresh connection each time. A kept one may have died
-                // while the Instance was unreachable, and on Windows the next
-                // request on it fails instead of reconnecting (#158). Requests
-                // are seconds apart, so keeping them saves little.
-                .max_idle_connections(0)
-                .max_idle_connections_per_host(0)
                 // The system's trusted certificates, so a private CA the
                 // user installed works as well as a public one.
                 .tls_config(
