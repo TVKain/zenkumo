@@ -3,6 +3,7 @@
 
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -110,6 +111,9 @@ pub struct Relay {
     pub url: String,
     to: Arc<Mutex<Option<String>>>,
     open: Arc<Mutex<Vec<TcpStream>>>,
+    /// Connections that got through to the Instance, and that were cut.
+    passed: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
 }
 
 impl Relay {
@@ -119,17 +123,25 @@ impl Relay {
             url: format!("http://{}", listener.local_addr().unwrap()),
             to: Arc::new(Mutex::new(Some(host(url)))),
             open: Arc::default(),
+            passed: Arc::default(),
+            dropped: Arc::default(),
         };
         let (to, open) = (relay.to.clone(), relay.open.clone());
+        let (passed, dropped) = (relay.passed.clone(), relay.dropped.clone());
         thread::spawn(move || {
             for app in listener.incoming() {
                 let Ok(app) = app else { continue };
                 let target = to.lock().unwrap().clone();
                 // Cut: the app's connection closes at once.
-                let Some(target) = target else { continue };
-                let Ok(instance) = TcpStream::connect(target) else {
+                let Some(target) = target else {
+                    dropped.fetch_add(1, Ordering::SeqCst);
                     continue;
                 };
+                let Ok(instance) = TcpStream::connect(target) else {
+                    dropped.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                };
+                passed.fetch_add(1, Ordering::SeqCst);
                 let mut streams = open.lock().unwrap();
                 streams.push(app.try_clone().unwrap());
                 streams.push(instance.try_clone().unwrap());
@@ -150,6 +162,14 @@ impl Relay {
     pub fn switch(&self, url: &str) {
         *self.to.lock().unwrap() = Some(host(url));
         self.close_open();
+    }
+
+    /// How many connections got through, and how many were cut.
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.passed.load(Ordering::SeqCst),
+            self.dropped.load(Ordering::SeqCst),
+        )
     }
 
     fn close_open(&self) {
