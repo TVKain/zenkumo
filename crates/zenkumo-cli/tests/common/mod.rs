@@ -88,7 +88,22 @@ impl Instance {
 }
 
 impl Drop for Instance {
+    /// Stops the Instance cleanly where it can, so that what it ran is
+    /// counted in coverage (#83): a killed process writes no profile.
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if Process::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            for _ in 0..100 {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

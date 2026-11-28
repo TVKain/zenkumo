@@ -628,3 +628,49 @@ fn a_range_read_needs_only_the_chunks_covering_the_range() {
     }
     assert_eq!(readable, 1);
 }
+
+#[test]
+fn opening_a_home_never_initialised_says_so() {
+    let f = fixture();
+    assert!(matches!(
+        Drive::open(&f.home, "correct horse"),
+        Err(Error::NotInitialised(_))
+    ));
+}
+
+#[test]
+fn the_root_folder_cannot_be_deleted_or_moved() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a", &b"a"[..]).unwrap();
+
+    assert!(matches!(drive.rm("/"), Err(Error::InvalidPath(_))));
+    assert!(matches!(drive.mv("/", "/b"), Err(Error::InvalidPath(_))));
+    assert_eq!(get(&drive, "/a"), b"a");
+}
+
+#[test]
+fn deleting_a_path_that_is_not_there_is_refused() {
+    let f = fixture();
+    let mut drive = init(&f);
+    assert!(matches!(drive.rm("/missing"), Err(Error::NotFound(_))));
+}
+
+#[test]
+fn nothing_is_moved_to_a_path_under_a_file() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/a", &b"a"[..]).unwrap();
+    drive.put("/b", &b"b"[..]).unwrap();
+
+    assert!(matches!(drive.mv("/b", "/a/b"), Err(Error::NotAFolder(_))));
+    assert_eq!(get(&drive, "/b"), b"b");
+}
+
+#[test]
+fn listing_a_file_shows_just_that_file() {
+    let f = fixture();
+    let mut drive = init(&f);
+    drive.put("/docs/a.txt", &b"abc"[..]).unwrap();
+    assert_eq!(drive.list("/docs/a.txt").unwrap(), vec![file("a.txt", 3)]);
+}
