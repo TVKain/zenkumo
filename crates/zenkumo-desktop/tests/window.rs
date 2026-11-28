@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use zenkumo_desktop::mount::{Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
-use zenkumo_desktop::ui::ZenkumoApp;
+use zenkumo_desktop::ui::{PAGE_KEYS, ZenkumoApp};
 
 /// Long enough for a real round trip to the Instance.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -139,6 +139,11 @@ fn exists(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) ->
         window.try_find(id).is_some()
     })
     .unwrap()
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+    cx.update_window(window, |_, window, cx| window.press(key, cx))
+        .unwrap();
 }
 
 fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> String {
@@ -787,4 +792,21 @@ async fn signing_out_unmounts_the_virtual_drive(cx: &mut TestAppContext) {
         programs(&ran).iter().any(|p| p.starts_with("gio mount -u"))
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn every_page_is_reached_from_the_keyboard(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "replication-factor").await;
+
+    let [overview, accounts, devices, settings] = PAGE_KEYS;
+    press(cx, window, accounts);
+    wait_for_id(cx, window, "add-account").await;
+    press(cx, window, devices);
+    wait_for_id(cx, window, "add-device").await;
+    press(cx, window, settings);
+    wait_for_id(cx, window, "rf-lower").await;
+    press(cx, window, overview);
+    wait_for_id(cx, window, "replication-factor").await;
 }

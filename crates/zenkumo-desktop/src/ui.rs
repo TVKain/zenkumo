@@ -11,8 +11,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    Role, SharedString, Styled, Task, TestSupportExt, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyBinding,
+    ParentElement, Render, Role, SharedString, Styled, Task, TestSupportExt, Window, div,
+    prelude::*, px,
 };
 use zenkumo_instance::{Client, ClientError, Devices};
 
@@ -36,6 +37,39 @@ pub enum Page {
     Devices,
     Settings,
 }
+
+gpui_kit::actions!(
+    zenkumo,
+    [
+        /// Show the Overview.
+        GoToOverview,
+        /// Show the Storage Accounts page.
+        GoToStorageAccounts,
+        /// Show the Devices page.
+        GoToDevices,
+        /// Show the Settings page.
+        GoToSettings
+    ]
+);
+
+/// The sidebar's items can't take focus, so each page has a key: Ctrl+1 to
+/// Ctrl+4, or ⌘1 to ⌘4 on macOS, in sidebar order (#156).
+fn bind_page_keys(cx: &mut App) {
+    let [one, two, three, four] = PAGE_KEYS;
+    cx.bind_keys([
+        KeyBinding::new(one, GoToOverview, None),
+        KeyBinding::new(two, GoToStorageAccounts, None),
+        KeyBinding::new(three, GoToDevices, None),
+        KeyBinding::new(four, GoToSettings, None),
+    ]);
+}
+
+/// The keys to the four pages, in sidebar order.
+pub const PAGE_KEYS: [&str; 4] = if cfg!(target_os = "macos") {
+    ["cmd-1", "cmd-2", "cmd-3", "cmd-4"]
+} else {
+    ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"]
+};
 
 impl Page {
     const ALL: [Page; 4] = [
@@ -139,6 +173,9 @@ pub struct ZenkumoApp {
     runner: Runner,
     /// How long the Device Token stays on the clipboard for Finder.
     token_on_clipboard_for: Duration,
+    /// The window's own focus, so the page keys work before any control
+    /// has been focused.
+    focus: FocusHandle,
 }
 
 /// How long a copied Device Token stays on the clipboard.
@@ -148,6 +185,7 @@ impl ZenkumoApp {
     /// Signs in to the remembered Instance with the remembered Device Token,
     /// or asks for both.
     pub fn new(remembered: Remembered, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        bind_page_keys(cx);
         let instance = remembered.settings.instance();
         let token = remembered.tokens.get();
         let mut app = ZenkumoApp {
@@ -162,6 +200,7 @@ impl ZenkumoApp {
             os: Os::this(),
             runner: mount::for_real(),
             token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
+            focus: cx.focus_handle(),
         };
         match (instance, token) {
             (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
@@ -350,6 +389,7 @@ impl ZenkumoApp {
     }
 
     fn show_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
         self.screen = Screen::Main(Box::new(Main {
             page: Page::Overview,
             overview: None,
@@ -651,6 +691,19 @@ impl Render for ZenkumoApp {
         };
         div()
             .size_full()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &GoToOverview, window, cx| {
+                this.go_to(Page::Overview, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToStorageAccounts, window, cx| {
+                this.go_to(Page::StorageAccounts, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToDevices, window, cx| {
+                this.go_to(Page::Devices, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToSettings, window, cx| {
+                this.go_to(Page::Settings, window, cx);
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(content)
