@@ -10,6 +10,7 @@ pub mod overview;
 pub mod remember;
 pub mod settings;
 pub mod sign_in;
+pub mod transfers;
 pub mod ui;
 pub mod upkeep;
 pub mod words;

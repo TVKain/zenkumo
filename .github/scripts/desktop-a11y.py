@@ -215,6 +215,9 @@ expect(s, "Files", lambda n: n.getRoleName() == "button" and (n.name or "").star
        "the Name header doesn't say how the folder is sorted")
 # The list has the keyboard after unlocking: Down selects Photos, Enter opens it.
 key("Down")
+if find(named("Download Photos", "push button"), "", timeout=10) is None and \
+        find(named("Download Photos", "button"), "", timeout=1) is None:
+    problems.append("Files: the Download button doesn't say what it downloads")
 key("Return")
 if find(lambda n: (n.name or "").startswith("beach.jpg, "), "") is None:
     problems.append("Files: Enter on a selected folder doesn't open it")

@@ -1,10 +1,11 @@
 //! The Virtual Drive's folders and files, through the Instance's WebDAV
 //! (`/dav/`), as the desktop app's Files page uses them (#140).
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::time::SystemTime;
 
-use ureq::http::{Method, Request, Response, StatusCode};
+use ureq::BodyReader;
+use ureq::http::{Method, Request, Response, StatusCode, header};
 use xmltree::Element;
 
 use super::{Client, ClientError, percent_encode};
@@ -36,7 +37,58 @@ pub struct Entry {
     pub modified: SystemTime,
 }
 
+/// A file on the drive, read from its start as it comes from the Instance.
+pub struct FileReader {
+    size: u64,
+    body: BodyReader<'static>,
+}
+
+impl FileReader {
+    /// The file's whole size in bytes, known before any of it is read.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl std::fmt::Debug for FileReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileReader")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Read for FileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.body.read(buf)
+    }
+}
+
 impl Client {
+    /// Starts reading the file at `path`, such as `/Photos/beach.jpg`.
+    /// The Instance has answered when this returns; the bytes stream as
+    /// they are read.
+    pub fn read(&self, path: &str) -> Result<FileReader, ClientError> {
+        let request = Request::get(self.dav_url(path, false))
+            .header("Authorization", self.authorization())
+            .body(())
+            .map_err(|_| ClientError::BadUrl {
+                url: self.url.clone(),
+            })?;
+        let response = self.dav_answer(self.quick.run(request), path)?;
+        let size = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| self.garbled(format!("no Content-Length for {path}")))?;
+        Ok(FileReader {
+            size,
+            body: response.into_body().into_reader(),
+        })
+    }
+
     /// What is in the folder at `folder`, such as `/` or `/Photos`, in no
     /// particular order.
     pub fn list(&self, folder: &str) -> Result<Vec<Entry>, ClientError> {

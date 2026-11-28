@@ -29,6 +29,7 @@ mod drive_mount;
 mod files_page;
 mod notice;
 mod settings_page;
+mod transfers_panel;
 mod upkeep_panel;
 
 /// The sidebar's pages.
@@ -190,6 +191,8 @@ pub struct ZenkumoApp {
     focus: FocusHandle,
     /// The Files page's list, for its keys.
     files_focus: FocusHandle,
+    /// The downloads of this run, and the panel that shows them.
+    transfers: transfers_panel::TransferPanel,
 }
 
 /// How long a copied Device Token stays on the clipboard.
@@ -216,7 +219,13 @@ impl ZenkumoApp {
             token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
+            transfers: transfers_panel::TransferPanel::default(),
         };
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.should_close(window, cx))
+                .unwrap_or(true)
+        });
         match (instance, token) {
             (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
             _ => app.show_sign_in(None, window, cx),
@@ -501,6 +510,7 @@ impl ZenkumoApp {
     /// Forgets the Instance and the Device Token.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.unmount_on_sign_out();
+        self.transfers.list.cancel_all();
         self.remembered.forget();
         self.instance = None;
         self.client = None;
@@ -700,18 +710,24 @@ impl ZenkumoApp {
                 // min_w_0: without it a long line (an error from the
                 // system, say) widens the page past the window instead of
                 // wrapping (#158).
-                v_flex().flex_1().min_w_0().h_full().child(toolbar).child(
-                    div()
-                        .id("page")
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_6()
-                        .children(drive_mount::problem(main, cx))
-                        .child(body),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(toolbar)
+                    .child(
+                        div()
+                            .id("page")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_6()
+                            .children(drive_mount::problem(main, cx))
+                            .child(body),
+                    )
+                    .children(transfers_panel::render(&self.transfers, cx)),
             )
             .into_any_element()
     }

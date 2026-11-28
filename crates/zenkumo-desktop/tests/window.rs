@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::{Instance, PASSPHRASE, Relay, instance, instance_with_files, unlocked_then_restarted};
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Point, ScrollDelta, TestAppContext, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, Modifiers, Point, ScrollDelta, TestAppContext,
+    VisualTestContext, WindowBounds, WindowOptions, px, size,
 };
 use zenkumo_desktop::mount::{Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
@@ -964,4 +964,195 @@ async fn the_files_page_says_when_the_instance_cannot_be_reached(cx: &mut TestAp
     click(cx, window, "retry");
     wait_for_id(cx, window, "entry-beach.jpg").await;
     wait_for_gone(cx, window, "unreachable").await;
+}
+
+fn click_with(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str, m: Modifiers) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click_with_modifiers(id, m, cx);
+    })
+    .unwrap();
+}
+
+fn is_selected(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).selected() == Some(true)
+    })
+    .unwrap()
+}
+
+/// What is in `dir`, folders ending in `/`.
+fn tree(dir: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if path.is_dir() {
+                out.push(format!("{rel}/"));
+                walk(root, &path, out);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[gpui_kit::test]
+async fn one_file_downloads_to_where_the_save_dialog_says(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    let to = tempfile::tempdir().unwrap();
+    let saved = to.path().join("saved.txt");
+
+    click(cx, window, "entry-notes.txt");
+    assert_eq!(label(cx, window, "download"), "Download notes.txt");
+    click(cx, window, "download");
+    let answer = saved.clone();
+    cx.simulate_new_path_selection(move |_| Some(answer));
+
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 1 of 1 done"
+    })
+    .await;
+    assert_eq!(std::fs::read(&saved).unwrap(), b"hello");
+    assert_eq!(label(cx, window, "transfer-0"), "notes.txt, 5 B, done");
+    assert_eq!(tree(to.path()), ["saved.txt"]);
+}
+
+#[gpui_kit::test]
+async fn several_rows_download_into_the_folder_picked(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(to.path().join("notes.txt"), "mine").unwrap();
+
+    click(cx, window, "entry-Photos");
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    click_with(cx, window, "entry-notes.txt", ctrl);
+    assert!(is_selected(cx, window, "entry-Photos"));
+    assert!(is_selected(cx, window, "entry-notes.txt"));
+    assert!(!is_selected(cx, window, "entry-big.bin"));
+    assert_eq!(label(cx, window, "download"), "Download 2 items");
+    click(cx, window, "download");
+    let dir = to.path().to_owned();
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.directories && !options.files);
+        Some(vec![dir])
+    });
+
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 2 of 2 done"
+    })
+    .await;
+    assert_eq!(
+        tree(to.path()),
+        [
+            "Photos/",
+            "Photos/Summer/",
+            "Photos/beach.jpg",
+            "notes (1).txt",
+            "notes.txt"
+        ]
+    );
+    // What was there already is kept; the download takes a new name.
+    assert_eq!(std::fs::read(to.path().join("notes.txt")).unwrap(), b"mine");
+    assert_eq!(
+        std::fs::read(to.path().join("notes (1).txt")).unwrap(),
+        b"hello"
+    );
+}
+
+#[gpui_kit::test]
+async fn shift_selects_the_rows_between(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    // Empty, Photos, big.bin, notes.txt.
+    click(cx, window, "entry-Empty");
+    click_with(cx, window, "entry-big.bin", Modifiers::shift());
+    assert!(is_selected(cx, window, "entry-Photos"));
+    assert!(!is_selected(cx, window, "entry-notes.txt"));
+    assert_eq!(label(cx, window, "download"), "Download 3 items");
+    press(cx, window, "shift-down");
+    assert!(is_selected(cx, window, "entry-notes.txt"));
+    assert!(is_selected(cx, window, "entry-Empty"));
+    // A plain arrow goes back to one row.
+    press(cx, window, "up");
+    assert!(!is_selected(cx, window, "entry-notes.txt"));
+    assert!(!is_selected(cx, window, "entry-Empty"));
+    assert!(is_selected(cx, window, "entry-big.bin"));
+}
+
+#[gpui_kit::test]
+async fn a_cancelled_download_leaves_nothing_behind(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let relay = Relay::to(&instance.address.url);
+    let window = open(cx, remembered_at(&instance, &relay.url));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    let to = tempfile::tempdir().unwrap();
+
+    relay.pause();
+    click(cx, window, "entry-notes.txt");
+    click(cx, window, "download");
+    let answer = to.path().join("notes.txt");
+    cx.simulate_new_path_selection(move |_| Some(answer));
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 0 of 1 done"
+    })
+    .await;
+    click(cx, window, "cancel-transfer-0");
+    relay.resume();
+
+    wait_for_label(cx, window, "transfer-0", |l| l == "notes.txt, cancelled").await;
+    assert_eq!(tree(to.path()), Vec::<String>::new());
+    click(cx, window, "clear-transfers");
+    wait_for_gone(cx, window, "transfers-summary").await;
+}
+
+#[gpui_kit::test]
+async fn closing_with_a_download_running_warns_then_cancels(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let relay = Relay::to(&instance.address.url);
+    let window = open(cx, remembered_at(&instance, &relay.url));
+    wait_for_id(cx, window, "entry-big.bin").await;
+    let to = tempfile::tempdir().unwrap();
+
+    relay.pause();
+    click(cx, window, "entry-big.bin");
+    click(cx, window, "download");
+    let answer = to.path().join("big.bin");
+    cx.simulate_new_path_selection(move |_| Some(answer));
+    wait_for_id(cx, window, "transfer-0").await;
+
+    let mut closing = VisualTestContext::from_window(window, cx);
+    assert!(!closing.simulate_close(), "closed with a download running");
+    wait_for_id(cx, window, "keep-open").await;
+    click(cx, window, "keep-open");
+    wait_for_gone(cx, window, "keep-open").await;
+
+    let mut closing = VisualTestContext::from_window(window, cx);
+    assert!(!closing.simulate_close());
+    wait_for_id(cx, window, "cancel-and-close").await;
+    click(cx, window, "cancel-and-close");
+    relay.resume();
+
+    let mut waited = Duration::ZERO;
+    while cx.update_window(window, |_, _, _| ()).is_ok() {
+        assert!(waited < PATIENCE, "the window stayed open");
+        cx.executor().timer(Duration::from_millis(10)).await;
+        waited += Duration::from_millis(10);
+    }
+    assert_eq!(tree(to.path()), Vec::<String>::new());
 }
