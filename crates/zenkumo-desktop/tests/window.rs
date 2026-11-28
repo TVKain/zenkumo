@@ -46,6 +46,15 @@ fn remembered_at(instance: &Instance, url: &str) -> Remembered {
 }
 
 fn open(cx: &mut TestAppContext, remembered: Remembered) -> AnyWindowHandle {
+    open_polling(cx, remembered, POLL)
+}
+
+/// Opens the window, looking at the Instance every `every`.
+fn open_polling(
+    cx: &mut TestAppContext,
+    remembered: Remembered,
+    every: Duration,
+) -> AnyWindowHandle {
     cx.update(gpui_kit::init);
     cx.update(|cx| {
         let options = WindowOptions {
@@ -56,7 +65,7 @@ fn open(cx: &mut TestAppContext, remembered: Remembered) -> AnyWindowHandle {
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| ZenkumoApp::new(remembered, window, cx).polling_every(POLL))
+            cx.new(|cx| ZenkumoApp::new(remembered, window, cx).polling_every(every))
         })
         .expect("open the window")
         .0
@@ -182,11 +191,16 @@ async fn signing_out_forgets_the_instance(cx: &mut TestAppContext) {
 async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     let instance = instance(true);
     let relay = Relay::to(&instance.address.url);
-    let window = open(cx, remembered_at(&instance, &relay.url));
+    // Polls far apart, so only Retry can clear the banner in time.
+    let every = POLL * 4;
+    let window = open_polling(cx, remembered_at(&instance, &relay.url), every);
     wait_for_id(cx, window, "replication-factor").await;
 
     relay.cut();
-    wait_for_id(cx, window, "unreachable").await;
+    cx.wait_for(window, every * 3, |window, _| {
+        window.try_find("unreachable").is_some()
+    })
+    .await;
     assert!(
         label(cx, window, "unreachable")
             .starts_with(&format!("Can't reach the Instance at {}", relay.url))
@@ -199,15 +213,13 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     assert!(label(cx, window, "as-of").starts_with("As of "));
 
     relay.switch(&instance.address.url);
-    let clicked = std::time::Instant::now();
     click(cx, window, "retry");
-    cx.wait_for(window, POLL * 5, |window, _| {
+    // Sooner than the next poll could have done it. A Windows runner takes
+    // about 1.4 s.
+    cx.wait_for(window, every / 2, |window, _| {
         window.try_find("unreachable").is_none()
     })
     .await;
-    // Sooner than the next poll could have done it.
-    let took = clicked.elapsed();
-    assert!(took < POLL / 2, "Retry took {took:?}");
     assert!(!exists(cx, window, "as-of"));
 }
 
