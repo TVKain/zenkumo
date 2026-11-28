@@ -28,6 +28,7 @@ mod devices_page;
 mod drive_mount;
 mod files_page;
 mod manage;
+mod moves;
 mod notice;
 mod settings_page;
 mod transfers_panel;
@@ -195,6 +196,8 @@ pub struct ZenkumoApp {
     files_focus: FocusHandle,
     /// The New folder dialog, while it is open.
     naming: Option<manage::NewFolder>,
+    /// The Move to… dialog, while it is open.
+    picking: Option<moves::Picking>,
     /// The downloads of this run, and the panel that shows them.
     transfers: transfers_panel::TransferPanel,
 }
@@ -224,6 +227,7 @@ impl ZenkumoApp {
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
             naming: None,
+            picking: None,
             transfers: transfers_panel::TransferPanel::default(),
         };
         let this = cx.entity().downgrade();

@@ -15,6 +15,7 @@ use zenkumo_instance::ClientError;
 use zenkumo_instance::files::{Entry, Kind as EntryKind};
 
 use super::manage::{Renaming, on_app};
+use super::moves::Dragged;
 use super::notice::{Kind, notice};
 use super::{Main, Page, Screen, ZenkumoApp, muted, unreachable};
 use crate::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
@@ -136,18 +137,9 @@ pub(super) fn render(
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
     }
-    page = page.child(
-        h_flex()
-            .gap_3()
-            .justify_between()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(breadcrumb(&browser.folder, cx)),
-            )
-            .child(actions(browser, cx)),
-    );
+    page = page
+        .child(actions(browser, cx))
+        .child(breadcrumb(&browser.folder, cx));
     if let Some(problem) = &browser.problem {
         page = page.child(notice("files-problem", Kind::Problem, problem.clone(), cx));
     }
@@ -188,7 +180,16 @@ pub(super) fn render(
             .as_ref()
             .filter(|r| r.name == entry.name)
             .map(|r| &r.input);
-        list = list.child(row(entry, selected, renaming, cx));
+        // A selected row takes the other selected rows along.
+        let dragged = Dragged {
+            from: browser.folder.clone(),
+            names: if selected {
+                browser.selection.names().to_vec()
+            } else {
+                vec![entry.name.clone()]
+            },
+        };
+        list = list.child(row(entry, selected, renaming, dragged, cx));
     }
     if main.unreachable.is_some() {
         list = list.opacity(0.6);
@@ -205,7 +206,11 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         many => format!("Delete {} items", many.len()),
     };
     h_flex()
+        .id("files-actions")
+        .role(Role::Toolbar)
+        .aria_label("Files")
         .gap_2()
+        .flex_wrap()
         .child(
             Button::new("new-folder")
                 .outline()
@@ -233,6 +238,14 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                 })),
         )
         .child(download_button(browser, cx))
+        .child(
+            Button::new("move-to")
+                .outline()
+                .icon(IconName::FolderInput)
+                .label("Move to\u{2026}")
+                .disabled(picked.is_empty() || browser.listing.is_none())
+                .on_click(cx.listener(|this, _, window, cx| this.ask_move(window, cx))),
+        )
         .child(
             Button::new("delete")
                 .ghost()
@@ -295,9 +308,18 @@ fn breadcrumb(folder: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         if i == last {
             crumb = crumb.selected(true);
         }
-        trail = trail.child(crumb.on_click(cx.listener(move |this, _, window, cx| {
+        let into = path.clone();
+        let crumb = crumb.on_click(cx.listener(move |this, _, window, cx| {
             this.open_folder(path.clone(), window, cx);
-        })));
+        }));
+        trail = trail.child(drop_into(
+            div()
+                .id(SharedString::from(format!("crumb-drop-{i}")))
+                .rounded_md()
+                .child(crumb),
+            into,
+            cx,
+        ));
     }
     trail.into_any_element()
 }
@@ -353,6 +375,7 @@ fn row(
     entry: &Entry,
     selected: bool,
     renaming: Option<&Entity<InputState>>,
+    dragged: Dragged,
     cx: &mut Context<ZenkumoApp>,
 ) -> AnyElement {
     let folder = entry.kind == EntryKind::Folder;
@@ -412,20 +435,12 @@ fn row(
         row = row.border_1().border_color(gpui_kit::transparent_black());
     }
     if folder {
-        let into = name.clone();
-        let hover = theme.drop_target;
-        row = row
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                if let Screen::Main(main) = &this.screen {
-                    let folder = child(&main.files.folder, &into);
-                    this.upload(paths.paths().to_vec(), folder, window, cx);
-                }
-            }));
+        row = drop_into(row, child(&dragged.from, &name), cx);
     }
     let editing = renaming.is_some();
     let right = name.clone();
     let row = row
+        .on_drag(dragged, |dragged, _, _, cx| dragged.preview(cx))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, _, window, cx| {
@@ -455,6 +470,32 @@ fn row(
             }
         }));
     with_menu(row, cx)
+}
+
+/// `target` taking files dropped from this computer, and rows dragged from
+/// the page, into `folder`.
+fn drop_into<E: InteractiveElement + 'static>(
+    target: E,
+    folder: String,
+    cx: &mut Context<ZenkumoApp>,
+) -> E {
+    let hover = cx.theme().drop_target;
+    let into = folder.clone();
+    target
+        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover))
+        .drag_over::<Dragged>(move |style, _, _, _| style.bg(hover))
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+            this.upload(paths.paths().to_vec(), into.clone(), window, cx);
+        }))
+        .on_drop(cx.listener(move |this, dragged: &Dragged, window, cx| {
+            this.move_rows(
+                dragged.names.clone(),
+                &dragged.from,
+                folder.clone(),
+                window,
+                cx,
+            );
+        }))
 }
 
 /// A row's name, or the field its new name is typed in while it is renamed.
@@ -491,6 +532,7 @@ fn with_menu<E: ContextMenuExt + IntoElement + 'static>(
                 .on_click(on_app(&app, ZenkumoApp::download_selected)),
         )
         .item(PopupMenuItem::new("Rename").on_click(on_app(&app, ZenkumoApp::start_rename)))
+        .item(PopupMenuItem::new("Move to\u{2026}").on_click(on_app(&app, ZenkumoApp::ask_move)))
         .separator()
         .item(PopupMenuItem::new("Delete\u{2026}").on_click(on_app(&app, ZenkumoApp::ask_delete)))
     })

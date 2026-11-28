@@ -1,6 +1,6 @@
 //! Uploads from this computer to the Virtual Drive, picked with the Upload
 //! buttons or dropped onto the Files page (#165), and the question asked
-//! when a name is already in the folder.
+//! when a name is already in the folder, which moves ask too (#167).
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -26,14 +26,23 @@ enum Resolve {
     Skip,
 }
 
-/// An upload of files and folders into one folder, while it asks about
-/// the names already there.
+/// Where something going into a folder comes from.
+pub(super) enum Source {
+    /// A file or folder on this computer, to upload.
+    Here(PathBuf),
+    /// A file or folder on the drive, to move.
+    Drive(String),
+}
+
+/// Files and folders going into one folder, while it asks about the names
+/// already there.
 pub(super) struct Asking {
     folder: String,
-    /// What goes up, under the name it takes.
-    ready: Vec<(PathBuf, String)>,
+    /// What goes in, under the name it takes, and whether it replaces what
+    /// has that name.
+    ready: Vec<(Source, String, bool)>,
     /// The names already there, first the one asked about now.
-    pending: VecDeque<(PathBuf, String)>,
+    pending: VecDeque<(Source, String)>,
     /// The names in the folder, and those the upload has taken.
     taken: HashSet<String>,
     /// Whether the answer goes for the conflicts after this one too.
@@ -48,11 +57,11 @@ impl Asking {
                 break;
             };
             match how {
-                Resolve::Replace => self.ready.push((from, name)),
+                Resolve::Replace => self.ready.push((from, name, true)),
                 Resolve::KeepBoth => {
                     let name = self.free_name(&name);
                     self.taken.insert(name.clone());
-                    self.ready.push((from, name));
+                    self.ready.push((from, name, false));
                 }
                 Resolve::Skip => {}
             }
@@ -121,9 +130,6 @@ impl ZenkumoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         let mut items = Vec::new();
         for path in paths {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -133,11 +139,28 @@ impl ZenkumoApp {
                 );
                 return;
             };
-            items.push((path.clone(), name.to_owned()));
+            let name = name.to_owned();
+            items.push((Source::Here(path), name));
         }
+        self.arrive(items, folder, window, cx);
+    }
+
+    /// Puts `items` into `folder`, asking first about any name already
+    /// there.
+    pub(super) fn arrive(
+        &mut self,
+        items: Vec<(Source, String)>,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         if items.is_empty() {
             return;
         }
+        let moving = matches!(items[0].0, Source::Drive(_));
         cx.spawn_in(window, async move |this, cx| {
             let asked = folder.clone();
             let listed = cx
@@ -147,7 +170,8 @@ impl ZenkumoApp {
                 let entries = match listed {
                     Ok(entries) => entries,
                     Err(e) => {
-                        this.files_problem(format!("Nothing was uploaded: {e}"), cx);
+                        let what = if moving { "moved" } else { "uploaded" };
+                        this.files_problem(format!("Nothing was {what}: {e}"), cx);
                         return;
                     }
                 };
@@ -164,7 +188,7 @@ impl ZenkumoApp {
                         asking.pending.push_back((from, name));
                     } else {
                         taken.insert(name.clone());
-                        asking.ready.push((from, name));
+                        asking.ready.push((from, name, false));
                     }
                 }
                 asking.taken = taken;
@@ -184,7 +208,15 @@ impl ZenkumoApp {
         };
         if asking.pending.is_empty() {
             if let Some(asking) = self.transfers.asking.take() {
-                self.start_uploads(&asking.folder, asking.ready, window, cx);
+                let (mut ups, mut moves) = (Vec::new(), Vec::new());
+                for (from, name, replace) in asking.ready {
+                    match from {
+                        Source::Here(path) => ups.push((path, name)),
+                        Source::Drive(path) => moves.push((path, name, replace)),
+                    }
+                }
+                self.start_uploads(&asking.folder, ups, window, cx);
+                self.start_moves(&asking.folder, moves, window, cx);
             }
             return;
         }
@@ -212,7 +244,7 @@ impl ZenkumoApp {
             };
             let mut body = v_flex().gap_3().child(
                 div()
-                    .id("upload-conflict")
+                    .id("name-conflict")
                     .test_support()
                     .aria_label(SharedString::from(said.clone()))
                     .child(muted(said.clone(), cx)),
