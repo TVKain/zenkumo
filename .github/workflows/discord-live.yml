@@ -56,8 +56,12 @@ env:
 jobs:
   round-trip:
     name: round trip
-    # Pull requests from forks get no secrets.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Pull requests from forks get no secrets, and Dependabot's get only
+    # Dependabot's; the push to main after merging runs it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest
     environment: discord-live
     env:
