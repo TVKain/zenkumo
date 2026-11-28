@@ -1,0 +1,50 @@
+# Its own workspace: GPUI's GPU and windowing libraries stay out of the
+# CLI's and the Instance's builds (ADR 0012).
+[workspace]
+
+[package]
+name = "zenkumo-desktop"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+
+[[bin]]
+name = "zenkumo-desktop"
+path = "src/main.rs"
+
+[dependencies]
+dirs = "7.0.0"
+gpui-kit = "=0.11.0"
+keyring-core = "1.1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.149"
+zenkumo-core = { path = "../zenkumo-core" }
+zenkumo-instance = { path = "../zenkumo-instance" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+tempfile = "3.27.0"
+
+# Crypto is unbearably slow unoptimised; keep debug builds and tests fast.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.zenkumo-core]
+opt-level = 3

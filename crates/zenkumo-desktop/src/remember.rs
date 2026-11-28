@@ -1,0 +1,168 @@
+//! What the app remembers between launches: which Instance, in a settings
+//! file, and this Device's Device Token, in the OS keychain only (ADR 0012).
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use crate::sign_in::InstanceAddress;
+
+/// The keychain entry the Device Token is kept under.
+const SERVICE: &str = "Zenkumo";
+const ACCOUNT: &str = "Device Token";
+
+/// Where this Device's Device Token is kept.
+pub trait TokenStore {
+    /// The Device Token, if one is kept.
+    fn get(&self) -> Option<String>;
+    /// Keeps `token`; an error says why it could not be.
+    fn set(&self, token: &str) -> Result<(), String>;
+    fn forget(&self);
+}
+
+/// The OS keychain: Keychain on macOS, Credential Manager on Windows, the
+/// Secret Service elsewhere.
+pub struct Keychain(keyring_core::Entry);
+
+impl Keychain {
+    /// The keychain, or why there is none to use, such as a Linux desktop
+    /// with no Secret Service running.
+    pub fn open() -> Result<Keychain, String> {
+        set_default_store()?;
+        keyring_core::Entry::new(SERVICE, ACCOUNT)
+            .map(Keychain)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl TokenStore for Keychain {
+    fn get(&self) -> Option<String> {
+        self.0.get_password().ok()
+    }
+
+    fn set(&self, token: &str) -> Result<(), String> {
+        self.0.set_password(token).map_err(|e| e.to_string())
+    }
+
+    fn forget(&self) {
+        // Nothing kept is as good as forgotten.
+        let _ = self.0.delete_credential();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_default_store() -> Result<(), String> {
+    let store = apple_native_keyring_store::keychain::Store::new().map_err(|e| e.to_string())?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn set_default_store() -> Result<(), String> {
+    let store = windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn set_default_store() -> Result<(), String> {
+    let store = zbus_secret_service_keyring_store::Store::new().map_err(|e| e.to_string())?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+/// No keychain: the Device Token lasts only while the app runs, and is
+/// asked for at the next launch.
+#[derive(Default)]
+pub struct ForThisRun(std::cell::RefCell<Option<String>>);
+
+impl TokenStore for ForThisRun {
+    fn get(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
+    fn set(&self, token: &str) -> Result<(), String> {
+        *self.0.borrow_mut() = Some(token.to_owned());
+        Ok(())
+    }
+
+    fn forget(&self) {
+        *self.0.borrow_mut() = None;
+    }
+}
+
+/// The settings file, holding which Instance this app works with.
+pub struct Settings {
+    file: PathBuf,
+}
+
+impl Settings {
+    /// The settings file in the platform's config folder.
+    #[must_use]
+    pub fn in_config_folder() -> Option<Settings> {
+        dirs::config_dir().map(|d| Settings::at(d.join("zenkumo").join("desktop.json")))
+    }
+
+    #[must_use]
+    pub fn at(file: PathBuf) -> Settings {
+        Settings { file }
+    }
+
+    /// The remembered Instance; none if there is none, or the file cannot
+    /// be read.
+    #[must_use]
+    pub fn instance(&self) -> Option<InstanceAddress> {
+        let text = fs::read_to_string(&self.file).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn remember(&self, instance: &InstanceAddress) -> io::Result<()> {
+        if let Some(dir) = self.file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string_pretty(instance).map_err(io::Error::other)?;
+        fs::write(&self.file, text)
+    }
+
+    pub fn forget(&self) {
+        // Nothing kept is as good as forgotten.
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
+/// The remembered sign-in: the Instance, and the Device Token if this
+/// computer can keep one.
+pub struct Remembered {
+    pub settings: Settings,
+    pub tokens: Box<dyn TokenStore>,
+    /// Why the Device Token cannot be kept, when there is no keychain.
+    pub no_keychain: Option<String>,
+}
+
+impl Remembered {
+    /// The settings file in the config folder, and the OS keychain if
+    /// there is one.
+    #[must_use]
+    pub fn on_this_computer() -> Remembered {
+        let settings = Settings::in_config_folder()
+            .unwrap_or_else(|| Settings::at(PathBuf::from("zenkumo-desktop.json")));
+        match Keychain::open() {
+            Ok(keychain) => Remembered {
+                settings,
+                tokens: Box::new(keychain),
+                no_keychain: None,
+            },
+            Err(why) => Remembered {
+                settings,
+                tokens: Box::new(ForThisRun::default()),
+                no_keychain: Some(why),
+            },
+        }
+    }
+
+    /// Forgets the Instance and the Device Token: signing out.
+    pub fn forget(&self) {
+        self.settings.forget();
+        self.tokens.forget();
+    }
+}
