@@ -1,8 +1,10 @@
 //! A real Instance on a temp folder, for the app to reach as a Device.
 #![allow(dead_code)]
 
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tempfile::TempDir;
@@ -22,6 +24,40 @@ pub struct Instance {
 /// An Instance with one Device, "laptop", serving until the test ends.
 pub fn instance(unlocked: bool) -> Instance {
     let dir = tempfile::tempdir().unwrap();
+    let (home, token) = init(&dir);
+    let url = serve_at(home, unlocked);
+    Instance {
+        address: InstanceAddress {
+            url,
+            allow_plain_http: false,
+        },
+        token,
+        dir,
+    }
+}
+
+/// The same drive served twice, from two copies of its home: unlocked at
+/// the first address, locked at the second, as if the Instance restarted.
+pub fn unlocked_then_restarted() -> (Instance, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, token) = init(&dir);
+    let copy = dir.path().join("home-after-restart");
+    copy_dir(&home, &copy);
+    let unlocked = serve_at(home, true);
+    let locked = serve_at(copy, false);
+    let instance = Instance {
+        address: InstanceAddress {
+            url: unlocked,
+            allow_plain_http: false,
+        },
+        token,
+        dir,
+    };
+    (instance, locked)
+}
+
+/// A new drive in `dir`, with one Device; its home and Device Token.
+fn init(dir: &TempDir) -> (PathBuf, String) {
     let home = dir.path().join("home");
     let mut drive = Drive::init(
         &home,
@@ -33,7 +69,11 @@ pub fn instance(unlocked: bool) -> Instance {
     )
     .unwrap();
     let token = drive.add_device("laptop").unwrap().expose().to_owned();
-    drop(drive);
+    (home, token)
+}
+
+/// Serves `home` until the test ends; its URL.
+fn serve_at(home: PathBuf, unlocked: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (ready, started) = mpsc::channel();
@@ -48,14 +88,86 @@ pub fn instance(unlocked: bool) -> Instance {
         })
     });
     started.recv().expect("the Instance started");
-    Instance {
-        address: InstanceAddress {
-            url,
-            allow_plain_http: false,
-        },
-        token,
-        dir,
+    url
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
     }
+}
+
+/// Stands between the app and an Instance, so a test can cut the line or
+/// switch it to another Instance.
+pub struct Relay {
+    pub url: String,
+    to: Arc<Mutex<Option<String>>>,
+    open: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Relay {
+    pub fn to(url: &str) -> Relay {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = Relay {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            to: Arc::new(Mutex::new(Some(host(url)))),
+            open: Arc::default(),
+        };
+        let (to, open) = (relay.to.clone(), relay.open.clone());
+        thread::spawn(move || {
+            for app in listener.incoming() {
+                let Ok(app) = app else { continue };
+                let target = to.lock().unwrap().clone();
+                // Cut: the app's connection closes at once.
+                let Some(target) = target else { continue };
+                let Ok(instance) = TcpStream::connect(target) else {
+                    continue;
+                };
+                let mut streams = open.lock().unwrap();
+                streams.push(app.try_clone().unwrap());
+                streams.push(instance.try_clone().unwrap());
+                pump(app.try_clone().unwrap(), instance.try_clone().unwrap());
+                pump(instance, app);
+            }
+        });
+        relay
+    }
+
+    /// Nothing gets through until `switch`.
+    pub fn cut(&self) {
+        *self.to.lock().unwrap() = None;
+        self.close_open();
+    }
+
+    /// From now on, everything goes to `url`.
+    pub fn switch(&self, url: &str) {
+        *self.to.lock().unwrap() = Some(host(url));
+        self.close_open();
+    }
+
+    fn close_open(&self) {
+        for stream in self.open.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn host(url: &str) -> String {
+    url.trim_start_matches("http://").to_owned()
+}
+
+fn pump(mut from: TcpStream, mut to: TcpStream) {
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Write);
+    });
 }
 
 impl Instance {

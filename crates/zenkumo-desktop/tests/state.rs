@@ -3,7 +3,10 @@
 mod common;
 
 use common::{PASSPHRASE, instance};
-use zenkumo_desktop::overview::{Loaded, Room, load};
+use std::time::{Duration, SystemTime};
+
+use zenkumo_core::{LastScrub, ScrubReport};
+use zenkumo_desktop::overview::{Loaded, Overview, Room, attention, load};
 use zenkumo_desktop::sign_in::{Field, InstanceAddress, Reached, sign_in};
 
 #[test]
@@ -122,4 +125,84 @@ fn an_uncapped_available_storage_account_makes_room_unlimited() {
         panic!("locked")
     };
     assert_eq!(overview.room, Room::Unlimited);
+}
+
+fn ready(instance: &common::Instance) -> Overview {
+    match load(&instance.client()).unwrap() {
+        Loaded::Ready(overview) => overview,
+        Loaded::Locked => panic!("locked"),
+    }
+}
+
+#[test]
+fn a_healthy_drive_needs_no_attention() {
+    let instance = instance(true);
+    instance.add_account("a", Some(1 << 30));
+    assert_eq!(
+        attention(&ready(&instance), SystemTime::now()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_full_storage_account_needs_attention() {
+    let instance = instance(true);
+    instance.add_account("a", Some(1 << 30));
+    instance.add_account("tiny", Some(1000));
+    assert_eq!(
+        attention(&ready(&instance), SystemTime::now()),
+        ["1 Storage Account is Full: new Replicas go to the others"]
+    );
+}
+
+fn scrubbed(at: Option<SystemTime>) -> Overview {
+    Overview {
+        replication_factor: 1,
+        under_replicated_files: 0,
+        last_scrub: at.map(|at| LastScrub {
+            at,
+            report: ScrubReport::default(),
+        }),
+        storage_accounts: 0,
+        full_accounts: 0,
+        unavailable_accounts: 0,
+        taken_over_accounts: 0,
+        room: Room::Unlimited,
+    }
+}
+
+#[test]
+fn a_scrub_more_than_a_week_ago_is_overdue() {
+    const DAY: Duration = Duration::from_hours(24);
+    let now = SystemTime::now();
+    assert_eq!(
+        attention(&scrubbed(Some(now - 7 * DAY)), now),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        attention(&scrubbed(Some(now - 9 * DAY)), now),
+        [
+            "No Scrub for 9 days: the Instance Scrubs weekly, so it may not be looking after the drive"
+        ]
+    );
+    assert_eq!(
+        attention(&scrubbed(None), now),
+        ["The drive has never been Scrubbed"]
+    );
+}
+
+#[test]
+fn everything_wrong_is_said_at_once() {
+    let mut overview = scrubbed(Some(SystemTime::now()));
+    overview.under_replicated_files = 3;
+    overview.unavailable_accounts = 2;
+    overview.taken_over_accounts = 1;
+    assert_eq!(
+        attention(&overview, SystemTime::now()),
+        [
+            "3 files are Under-replicated: Repair puts the missing Replicas back",
+            "2 Storage Accounts are Unavailable: their Replicas cannot be reached",
+            "1 Storage Account is Taken Over by another Instance: nothing more is written to it",
+        ]
+    );
 }

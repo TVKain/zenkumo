@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Instance, PASSPHRASE, instance};
+use common::{Instance, PASSPHRASE, Relay, instance, unlocked_then_restarted};
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{
     AnyWindowHandle, AppContext, Bounds, Point, TestAppContext, WindowBounds, WindowOptions, px,
@@ -32,6 +32,19 @@ fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
     }
 }
 
+/// How often the app looks at the Instance in these tests.
+const POLL: Duration = Duration::from_secs(2);
+
+/// Remembers the Instance at `url`, with `instance`'s Device Token.
+fn remembered_at(instance: &Instance, url: &str) -> Remembered {
+    let mut address = instance.address.clone();
+    url.clone_into(&mut address.url);
+    let r = remembered(instance, false);
+    r.settings.remember(&address).unwrap();
+    r.tokens.set(&instance.token).unwrap();
+    r
+}
+
 fn open(cx: &mut TestAppContext, remembered: Remembered) -> AnyWindowHandle {
     cx.update(gpui_kit::init);
     cx.update(|cx| {
@@ -43,7 +56,7 @@ fn open(cx: &mut TestAppContext, remembered: Remembered) -> AnyWindowHandle {
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| ZenkumoApp::new(remembered, window, cx))
+            cx.new(|cx| ZenkumoApp::new(remembered, window, cx).polling_every(POLL))
         })
         .expect("open the window")
         .0
@@ -66,6 +79,14 @@ fn type_into(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str,
 fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
     cx.update_window(window, |_, window, cx| window.click(id, cx))
         .unwrap();
+}
+
+fn exists(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
 }
 
 fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> String {
@@ -93,7 +114,6 @@ async fn unlocking_a_locked_instance_shows_the_overview(cx: &mut TestAppContext)
         label(cx, window, "under-replicated"),
         "Under-replicated files: 0"
     );
-    assert!(label(cx, window, "health").starts_with("Health: Healthy"));
 }
 
 #[gpui_kit::test]
@@ -125,6 +145,10 @@ async fn signing_in_remembers_the_instance_and_the_device_token(cx: &mut TestApp
     wait_for_id(cx, window, "replication-factor").await;
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     assert_eq!(settings.instance(), Some(instance.address.clone()));
+    assert_eq!(
+        label(cx, window, "health"),
+        "Health: Healthy: nothing needs you"
+    );
 }
 
 #[gpui_kit::test]
@@ -152,4 +176,57 @@ async fn signing_out_forgets_the_instance(cx: &mut TestAppContext) {
     wait_for_id(cx, window, "address").await;
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     assert_eq!(settings.instance(), None);
+}
+
+#[gpui_kit::test]
+async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let relay = Relay::to(&instance.address.url);
+    let window = open(cx, remembered_at(&instance, &relay.url));
+    wait_for_id(cx, window, "replication-factor").await;
+
+    relay.cut();
+    wait_for_id(cx, window, "unreachable").await;
+    assert!(
+        label(cx, window, "unreachable")
+            .starts_with(&format!("Can't reach the Instance at {}", relay.url))
+    );
+    // What was last known stays, said to be old.
+    assert_eq!(
+        label(cx, window, "replication-factor"),
+        "Replication Factor: 1"
+    );
+    assert!(label(cx, window, "as-of").starts_with("As of "));
+
+    relay.switch(&instance.address.url);
+    click(cx, window, "retry");
+    cx.wait_for(window, POLL / 2, |window, _| {
+        window.try_find("unreachable").is_none()
+    })
+    .await;
+    assert!(!exists(cx, window, "as-of"));
+}
+
+#[gpui_kit::test]
+async fn an_instance_that_restarted_locked_asks_to_unlock_again(cx: &mut TestAppContext) {
+    let (instance, after_restart) = unlocked_then_restarted();
+    let relay = Relay::to(&instance.address.url);
+    let window = open(cx, remembered_at(&instance, &relay.url));
+    wait_for_id(cx, window, "replication-factor").await;
+
+    relay.switch(&after_restart);
+    wait_for_id(cx, window, "passphrase").await;
+}
+
+#[gpui_kit::test]
+async fn what_needs_attention_is_said_on_the_overview(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    instance.add_account("tiny", Some(1000));
+    let window = open(cx, remembered(&instance, true));
+
+    wait_for_id(cx, window, "attention-0").await;
+    assert_eq!(
+        label(cx, window, "attention-0"),
+        "1 Storage Account is Full: new Replicas go to the others"
+    );
 }
