@@ -274,3 +274,21 @@ fn a_taken_over_account_shows_as_taken_over_even_if_its_free_space_cannot_be_rea
 
     assert_eq!(f.state("gone"), StorageAccountState::TakenOver);
 }
+
+#[test]
+fn a_chunk_corrupt_on_one_account_and_unreachable_on_the_other_is_reported_corrupt() {
+    let mut f = Fixture::new(2);
+    replicated_file(&mut f);
+    for blob in f.blobs("a") {
+        let path = f.dir("a").join(blob);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[30] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+    }
+    fs::rename(f.dir("b"), f.dir("b-away")).unwrap();
+
+    // Corruption says more than an unreachable account: it will not come
+    // back by itself.
+    let err = f.get("/f").unwrap_err();
+    assert!(matches!(err, Error::Integrity { index: 0, .. }), "{err:?}");
+}
