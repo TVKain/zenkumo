@@ -3,6 +3,8 @@
 mod common;
 
 use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use std::path::Path;
+
 use predicates::str::contains;
 use tempfile::TempDir;
 
@@ -156,6 +158,29 @@ fn the_instance_serves_plain_http_beyond_localhost_only_when_told_to() {
         .arg("unlock")
         .assert()
         .success();
+}
+
+#[test]
+fn plain_http_is_allowed_from_the_environment_as_a_yes_or_no_is_usually_written() {
+    let tmp = TempDir::new().unwrap();
+    drive_with_a_device(&tmp);
+    for no in ["0", "no", "off", "false"] {
+        on_the_box(&tmp)
+            .args(["serve", "--listen", "0.0.0.0:0"])
+            .env("ZENKUMO_ALLOW_PLAIN_HTTP", no)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(contains("--allow-plain-http"));
+    }
+    for yes in ["1", "yes", "on", "true"] {
+        let instance = Instance::start_with_env(
+            &tmp,
+            &["--listen", "0.0.0.0:0"],
+            &[("ZENKUMO_ALLOW_PLAIN_HTTP", Path::new(yes))],
+        );
+        assert!(instance.url.starts_with("http://"), "{yes}");
+    }
 }
 
 #[test]
