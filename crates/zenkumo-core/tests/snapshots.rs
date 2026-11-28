@@ -83,8 +83,9 @@ fn the_drive_is_restored_from_any_one_storage_account() {
     let big = content(2);
     f.drive.put("/big", &big[..]).unwrap();
     f.drive.put("/docs/small", &b"small"[..]).unwrap();
-    std::fs::remove_dir_all(f.dir("home")).unwrap();
 
+    // Each restore makes a fresh home from one account alone; the original
+    // stays open, to see it taken over (Windows would not delete it open).
     for from in ["a", "b"] {
         let home = format!("home-from-{from}");
         let drive = restore(&f, &home, from, PASSPHRASE).unwrap();
