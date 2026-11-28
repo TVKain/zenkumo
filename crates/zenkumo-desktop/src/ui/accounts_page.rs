@@ -1,0 +1,904 @@
+//! The Storage Accounts page: the table, the Add and Edit dialog, and the
+//! confirmations for removing one or marking it Lost.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, WindowExt, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
+};
+use zenkumo_core::StorageAccountState;
+use zenkumo_instance::Client;
+use zenkumo_instance::admin::Account;
+
+use super::{Main, ZenkumoApp, field, muted, unreachable};
+use crate::accounts::{
+    self, AccountForm, Field, FormError, Provider, force_remove, mark_lost, names_match,
+};
+use crate::words::size;
+
+/// A Storage Account being Drained and removed, and since when.
+pub(super) struct Removing {
+    pub name: String,
+    pub since: Instant,
+}
+
+fn state_word(state: StorageAccountState) -> &'static str {
+    match state {
+        StorageAccountState::Available => "Available",
+        StorageAccountState::Full => "Full",
+        StorageAccountState::Unavailable => "Unavailable",
+        StorageAccountState::TakenOver => "Taken Over",
+        StorageAccountState::Lost => "Lost",
+    }
+}
+
+fn state_tag(state: StorageAccountState) -> Tag {
+    let tag = match state {
+        StorageAccountState::Available => Tag::success(),
+        StorageAccountState::Full => Tag::warning(),
+        StorageAccountState::Unavailable
+        | StorageAccountState::TakenOver
+        | StorageAccountState::Lost => Tag::danger(),
+    };
+    tag.child(state_word(state))
+}
+
+fn provider_title(account: &Account) -> String {
+    Provider::of(account).map_or_else(|| account.provider.clone(), |p| p.title().to_owned())
+}
+
+/// `1:05` for 65 seconds.
+fn elapsed(since: Instant) -> String {
+    let s = since.elapsed().as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// The row's figures, said in words, the way a screen reader reads it.
+fn row_label(a: &Account) -> String {
+    let used = match a.capacity_cap {
+        Some(cap) => format!("{} used of {}", size(a.used_bytes), size(cap)),
+        None => format!("{} used, no Capacity Cap", size(a.used_bytes)),
+    };
+    let room = a.room.map_or_else(|| "unlimited".to_owned(), size);
+    let reserve = match a.reserve {
+        0 => "none".to_owned(),
+        r => size(r),
+    };
+    format!(
+        "{}, {}, {}, {used}, Room {room}, Reserve {reserve}",
+        a.name,
+        provider_title(a),
+        state_word(a.state)
+    )
+}
+
+// Fits a 960 px window beside the sidebar: the Provider shows under the
+// name, and the Reserve under the Room.
+const STATE_W: f32 = 104.;
+const USED_W: f32 = 136.;
+const ROOM_W: f32 = 100.;
+const ACTIONS_W: f32 = 104.;
+
+pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let mut page = v_flex().gap_4();
+    if let Some(why) = &main.unreachable {
+        page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
+    }
+    page = page.child(
+        h_flex()
+            .gap_4()
+            .justify_between()
+            .child(div().flex_1().min_w_0().child(muted(
+                "Where the drive keeps its Replicas. Each file is kept on as many of them as the Replication Factor says.",
+                cx,
+            )))
+            .child(
+                Button::new("add-account")
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label("Add Storage Account")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_account_dialog(None, window, cx);
+                    })),
+            ),
+    );
+    if let Some(problem) = &main.account_problem {
+        page = page.child(
+            div()
+                .id("account-problem")
+                .role(Role::Alert)
+                .test_support()
+                .aria_label(SharedString::from(problem.clone()))
+                .child(Alert::error("account-problem-alert", problem.clone())),
+        );
+    }
+    let Some(overview) = &main.overview else {
+        if main.unreachable.is_none() {
+            page = page.child(muted("Loading\u{2026}", cx));
+        }
+        return page.into_any_element();
+    };
+    if overview.accounts.is_empty() {
+        return page
+            .child(div().id("no-accounts").child(muted(
+                "No Storage Accounts yet. Add one to give the drive somewhere to keep Replicas.",
+                cx,
+            )))
+            .into_any_element();
+    }
+    let header = |text: &'static str, w: Option<f32>| {
+        let cell = div()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(cx.theme().muted_foreground)
+            .child(text);
+        match w {
+            Some(w) => cell.w(px(w)).flex_shrink_0(),
+            None => cell.flex_1().min_w_0(),
+        }
+    };
+    let mut table = v_flex().child(
+        h_flex()
+            .py_2()
+            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(header("Name", None))
+            .child(header("State", Some(STATE_W)))
+            .child(header("Used / Cap", Some(USED_W)))
+            .child(header("Room", Some(ROOM_W)))
+            .child(div().w(px(ACTIONS_W)).flex_shrink_0()),
+    );
+    for account in &overview.accounts {
+        let removing = main.removing.iter().find(|r| r.name == account.name);
+        table = table.child(row(account, removing, cx));
+    }
+    if main.unreachable.is_some() {
+        table = table.opacity(0.6);
+    }
+    page.child(table).into_any_element()
+}
+
+fn row(account: &Account, removing: Option<&Removing>, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let name = account.name.clone();
+    let used = match account.capacity_cap {
+        Some(cap) => format!("{} / {}", size(account.used_bytes), size(cap)),
+        None => format!("{} / no cap", size(account.used_bytes)),
+    };
+    let room = account.room.map_or_else(|| "unlimited".to_owned(), size);
+    let reserve = match account.reserve {
+        0 => "no Reserve".to_owned(),
+        r => format!("{} Reserve", size(r)),
+    };
+    let small = |text: String, cx: &App| {
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(text)
+    };
+    let mut label = row_label(account);
+    let actions = if let Some(removing) = removing {
+        let busy = format!("Draining {}", elapsed(removing.since));
+        label = format!("{label}, Draining for {}", elapsed(removing.since));
+        h_flex()
+            .id(SharedString::from(format!("busy-{name}")))
+            .w(px(ACTIONS_W))
+            .flex_shrink_0()
+            .gap_2()
+            .text_sm()
+            .child(Spinner::new())
+            .child(busy)
+            .into_any_element()
+    } else {
+        let app = cx.entity().downgrade();
+        let edit = account.clone();
+        h_flex()
+            .w(px(ACTIONS_W))
+            .flex_shrink_0()
+            .gap_1()
+            .justify_end()
+            .child(
+                Button::new(SharedString::from(format!("edit-{name}")))
+                    .ghost()
+                    .label("Edit")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_account_dialog(Some(edit.clone()), window, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("more-{name}")))
+                    .ghost()
+                    .icon(IconName::Ellipsis)
+                    .tooltip(format!("More for {name}"))
+                    .dropdown_menu(move |menu, _, _| more_menu(menu, &app, &name)),
+            )
+            .into_any_element()
+    };
+    h_flex()
+        .id(SharedString::from(format!("account-{}", account.name)))
+        .test_support()
+        .aria_label(SharedString::from(label))
+        .py_2()
+        .gap_3()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(account.name.clone()),
+                )
+                .child(small(provider_title(account), cx)),
+        )
+        .child(
+            div()
+                .w(px(STATE_W))
+                .flex_shrink_0()
+                .child(state_tag(account.state)),
+        )
+        .child(div().w(px(USED_W)).flex_shrink_0().child(used))
+        .child(
+            v_flex()
+                .w(px(ROOM_W))
+                .flex_shrink_0()
+                .child(room)
+                .child(small(reserve, cx)),
+        )
+        .child(actions)
+        .into_any_element()
+}
+
+/// Remove…, then the two that can lose Replicas, in red.
+fn more_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    app: &WeakEntity<ZenkumoApp>,
+    name: &str,
+) -> gpui_kit::component::menu::PopupMenu {
+    let on = |danger: Option<Danger>| {
+        let (app, name) = (app.clone(), name.to_owned());
+        move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| match danger {
+            None => ZenkumoApp::confirm_remove(app.clone(), name.clone(), window, cx),
+            Some(danger) => {
+                app.update(cx, |this, cx| {
+                    this.confirm_by_name(name.clone(), danger, window, cx);
+                })
+                .ok();
+            }
+        }
+    };
+    let red = |text: &'static str| {
+        move |_: &mut Window, cx: &mut App| div().text_color(cx.theme().danger).child(text)
+    };
+    menu.item(PopupMenuItem::new("Remove\u{2026}").on_click(on(None)))
+        .separator()
+        .item(PopupMenuItem::element(red("Mark Lost\u{2026}")).on_click(on(Some(Danger::MarkLost))))
+        .item(
+            PopupMenuItem::element(red("Force remove\u{2026}"))
+                .on_click(on(Some(Danger::ForceRemove))),
+        )
+}
+
+impl ZenkumoApp {
+    pub(super) fn open_account_dialog(
+        &mut self,
+        editing: Option<Account>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let app = cx.entity().downgrade();
+        let title: SharedString = match &editing {
+            Some(a) => format!("Edit {}", a.name).into(),
+            None => "Add a Storage Account".into(),
+        };
+        let form = cx.new(|cx| AccountDialog::new(app, client, editing, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title(title.clone()).w(px(520.)).child(form.clone())
+        });
+    }
+
+    fn confirm_remove(
+        app: WeakEntity<ZenkumoApp>,
+        name: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (app, name) = (app.clone(), name.clone());
+            dialog
+                .title(SharedString::from(format!("Remove {name}?")))
+                .w(px(480.))
+                .child(muted(
+                    format!("Its Replicas are first copied to the other Storage Accounts (Drained), which may take a while; then {name} is removed. Nothing on it is lost."),
+                    cx,
+                ))
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-remove")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("confirm-remove")
+                                .primary()
+                                .label("Drain and remove")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    app.update(cx, |this, cx| {
+                                        this.start_remove(name.clone(), window, cx);
+                                    })
+                                    .ok();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn start_remove(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (super::Screen::Main(main), Some(client)) = (&mut self.screen, self.client.clone())
+        else {
+            return;
+        };
+        if main.removing.iter().any(|r| r.name == name) {
+            return;
+        }
+        main.removing.push(Removing {
+            name: name.clone(),
+            since: Instant::now(),
+        });
+        main.account_problem = None;
+        cx.notify();
+        // Moves the elapsed time on while it Drains.
+        let ticking = name.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let still = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.is_removing(&ticking)
+                });
+                if !matches!(still, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let drained = name.clone();
+            let result = cx
+                .background_spawn(async move { accounts::remove(&client, &drained) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if let super::Screen::Main(main) = &mut this.screen {
+                    main.removing.retain(|r| r.name != name);
+                    if let Err(e) = result {
+                        main.account_problem = Some(format!("Couldn't remove {name}: {e}"));
+                    }
+                }
+                this.load_overview(window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn is_removing(&self, name: &str) -> bool {
+        matches!(&self.screen, super::Screen::Main(main) if main.removing.iter().any(|r| r.name == name))
+    }
+
+    fn confirm_by_name(
+        &mut self,
+        name: String,
+        danger: Danger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let app = cx.entity().downgrade();
+        let title: SharedString = match danger {
+            Danger::MarkLost => format!("Mark {name} Lost?").into(),
+            Danger::ForceRemove => format!("Remove {name} without Draining?").into(),
+        };
+        let confirm = cx.new(|cx| ConfirmByName::new(app, client, name, danger, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(title.clone())
+                .w(px(480.))
+                .child(confirm.clone())
+        });
+    }
+}
+
+/// The two steps that can lose Replicas, so are confirmed by typing the
+/// Storage Account's name.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Danger {
+    MarkLost,
+    ForceRemove,
+}
+
+/// The Add or Edit dialog's form.
+struct AccountDialog {
+    app: WeakEntity<ZenkumoApp>,
+    client: Arc<Client>,
+    /// The Storage Account being edited, or `None` when adding.
+    editing: Option<Account>,
+    provider: Provider,
+    name: Entity<InputState>,
+    folder: Entity<InputState>,
+    bot_token: Entity<InputState>,
+    channel: Entity<InputState>,
+    cap: Entity<InputState>,
+    reserve: Entity<InputState>,
+    error: Option<FormError>,
+    busy: bool,
+}
+
+impl AccountDialog {
+    fn new(
+        app: WeakEntity<ZenkumoApp>,
+        client: Arc<Client>,
+        editing: Option<Account>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let start = editing.as_ref().map_or_default(AccountForm::editing);
+        let mut input = |value: &str, placeholder: &str, masked: bool| {
+            let (value, placeholder) = (value.to_owned(), placeholder.to_owned());
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(masked)
+                    .default_value(value)
+            });
+            cx.subscribe_in(&input, window, |this: &mut Self, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save(window, cx);
+                }
+            })
+            .detach();
+            input
+        };
+        let dialog = AccountDialog {
+            name: input(&start.name, "e.g. backup-disk", false),
+            folder: input("", "/srv/zenkumo/replicas", false),
+            bot_token: input("", "Bot token", true),
+            channel: input("", "e.g. 1234567890123456789", false),
+            cap: input(&start.cap, "e.g. 50 GB", false),
+            reserve: input(&start.reserve, "e.g. 1 GB", false),
+            provider: start.provider,
+            app,
+            client,
+            editing,
+            error: None,
+            busy: false,
+        };
+        dialog.name.update(cx, |input, cx| input.focus(window, cx));
+        dialog
+    }
+
+    fn form(&self, cx: &App) -> AccountForm {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        AccountForm {
+            provider: self.provider,
+            name: text(&self.name),
+            folder: text(&self.folder),
+            bot_token: text(&self.bot_token),
+            channel: text(&self.channel),
+            cap: text(&self.cap),
+            reserve: text(&self.reserve),
+        }
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let form = self.form(cx);
+        let (client, current) = (
+            self.client.clone(),
+            self.editing.as_ref().map(|a| a.name.clone()),
+        );
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    match current {
+                        Some(current) => accounts::edit(&client, &current, &form),
+                        None => accounts::add(&client, &form),
+                    }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        window.close_dialog(cx);
+                        this.app
+                            .update(cx, |app, cx| app.load_overview(window, cx))
+                            .ok();
+                    }
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn error_on(&self, field: Field) -> Option<String> {
+        self.error
+            .as_ref()
+            .filter(|e| e.field == Some(field))
+            .map(|e| e.message.clone())
+    }
+
+    /// The fields for the Provider's login.
+    fn login_fields(&self, cx: &App) -> AnyElement {
+        let keeps = self.editing.is_some();
+        let keep_note = |cx: &App| {
+            muted(
+                "Leave empty to keep the login it has; it is never shown back.",
+                cx,
+            )
+        };
+        match self.provider {
+            Provider::LocalDir => v_flex()
+                .gap_1()
+                .child(field(
+                    "Folder on the Instance's machine",
+                    Input::new(&self.folder)
+                        .id("account-folder")
+                        .aria_label("Folder on the Instance's machine"),
+                    self.error_on(Field::Folder),
+                    "account-folder-error",
+                    cx,
+                ))
+                .child(muted(
+                    "A folder on the computer the Instance runs on, not necessarily this one.",
+                    cx,
+                ))
+                .when(keeps, |c| c.child(keep_note(cx)))
+                .into_any_element(),
+            Provider::Discord => v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(field(
+                            "Bot token",
+                            Input::new(&self.bot_token)
+                                .id("account-bot-token")
+                                .aria_label("Bot token")
+                                .mask_toggle(),
+                            self.error_on(Field::BotToken),
+                            "account-bot-token-error",
+                            cx,
+                        ))
+                        .child(muted(
+                            "From the Discord Developer Portal: your application, Bot, Reset Token.",
+                            cx,
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(field(
+                            "Channel ID",
+                            Input::new(&self.channel)
+                                .id("account-channel")
+                                .aria_label("Channel ID"),
+                            self.error_on(Field::Channel),
+                            "account-channel-error",
+                            cx,
+                        ))
+                        .child(muted(
+                            "The channel the bot posts Replicas in. With Developer Mode on, right-click it and Copy Channel ID.",
+                            cx,
+                        )),
+                )
+                .when(keeps, |c| c.child(keep_note(cx)))
+                .into_any_element(),
+        }
+    }
+}
+
+impl Render for AccountDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = v_flex()
+            .gap_4()
+            .child(self.provider_choice(cx))
+            .child(field(
+                "Name",
+                Input::new(&self.name).id("account-name").aria_label("Name"),
+                self.error_on(Field::Name),
+                "account-name-error",
+                cx,
+            ));
+        let login_editable = self
+            .editing
+            .as_ref()
+            .is_none_or(|a| Provider::of(a).is_some());
+        let mut form = if login_editable {
+            form.child(self.login_fields(cx))
+        } else {
+            form.child(muted(
+                "This Provider's login is changed with the zenkumo CLI.",
+                cx,
+            ))
+        };
+        form = form.child(self.limits(cx));
+        if let Some(e) = self.error.as_ref().filter(|e| e.field.is_none()) {
+            form = form.child(
+                div()
+                    .id("account-form-error")
+                    .role(Role::Alert)
+                    .test_support()
+                    .aria_label(SharedString::from(e.message.clone()))
+                    .child(Alert::error("account-form-error-alert", e.message.clone())),
+            );
+        }
+        form.child(
+            h_flex()
+                .gap_2()
+                .justify_end()
+                .child(
+                    Button::new("cancel-account")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(
+                    Button::new("save-account")
+                        .primary()
+                        .label(if self.editing.is_some() {
+                            "Save"
+                        } else {
+                            "Add"
+                        })
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                ),
+        )
+    }
+}
+
+impl AccountDialog {
+    /// Which Provider to add on; an edit keeps the one it has.
+    fn provider_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        match &self.editing {
+            None => {
+                let mut choices = h_flex().gap_2();
+                for provider in Provider::ALL {
+                    choices = choices.child(
+                        Button::new(SharedString::from(format!(
+                            "provider-{}",
+                            provider.title().to_lowercase()
+                        )))
+                        .outline()
+                        .label(provider.title())
+                        .selected(self.provider == provider)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.provider = provider;
+                            this.error = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Provider"),
+                    )
+                    .child(choices)
+                    .into_any_element()
+            }
+            Some(account) => muted(format!("Provider: {}", provider_title(account)), cx),
+        }
+    }
+
+    /// The Capacity Cap and the Reserve.
+    fn limits(&self, cx: &App) -> AnyElement {
+        v_flex()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(field(
+                        "Capacity Cap (optional)",
+                        Input::new(&self.cap)
+                            .id("account-cap")
+                            .aria_label("Capacity Cap"),
+                        self.error_on(Field::Cap),
+                        "account-cap-error",
+                        cx,
+                    ))
+                    .child(muted(
+                        "The most the drive may keep here. Empty for no cap.",
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(field(
+                        "Reserve (optional)",
+                        Input::new(&self.reserve)
+                            .id("account-reserve")
+                            .aria_label("Reserve"),
+                        self.error_on(Field::Reserve),
+                        "account-reserve-error",
+                        cx,
+                    ))
+                    .child(muted(
+                        "Room the drive leaves free here, for other things.",
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+/// Confirms a step that can lose Replicas by having the name typed.
+struct ConfirmByName {
+    app: WeakEntity<ZenkumoApp>,
+    client: Arc<Client>,
+    name: String,
+    danger: Danger,
+    typed: Entity<InputState>,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl ConfirmByName {
+    fn new(
+        app: WeakEntity<ZenkumoApp>,
+        client: Arc<Client>,
+        name: String,
+        danger: Danger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let typed = cx.new(|cx| InputState::new(window, cx).placeholder(name.clone()));
+        cx.subscribe_in(
+            &typed,
+            window,
+            |this: &mut Self, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                _ => cx.notify(),
+            },
+        )
+        .detach();
+        typed.update(cx, |input, cx| input.focus(window, cx));
+        ConfirmByName {
+            app,
+            client,
+            name,
+            danger,
+            typed,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn typed(&self, cx: &App) -> String {
+        self.typed.read(cx).value().to_string()
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.typed(cx);
+        if self.busy || !names_match(&self.name, &typed) {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (client, name, danger) = (self.client.clone(), self.name.clone(), self.danger);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    match danger {
+                        Danger::MarkLost => mark_lost(&client, &name, &typed).map(|_| ()),
+                        Danger::ForceRemove => force_remove(&client, &name, &typed),
+                    }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        window.close_dialog(cx);
+                        this.app
+                            .update(cx, |app, cx| app.load_overview(window, cx))
+                            .ok();
+                    }
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for ConfirmByName {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = &self.name;
+        let (what, button) = match self.danger {
+            Danger::MarkLost => (
+                format!(
+                    "Do this only when {name} is gone for good. Its Replicas stop counting, so files with too few left become Under-replicated until a Repair copies them to the other Storage Accounts."
+                ),
+                "Mark Lost",
+            ),
+            Danger::ForceRemove => (
+                format!(
+                    "{name} is removed without Draining first. Its Replicas stop counting, so files with too few left become Under-replicated until a Repair."
+                ),
+                "Remove without Draining",
+            ),
+        };
+        let matched = names_match(name, &self.typed(cx));
+        v_flex()
+            .gap_4()
+            .child(muted(what, cx))
+            .child(field(
+                format!("To confirm, type {name}"),
+                Input::new(&self.typed)
+                    .id("typed-name")
+                    .aria_label(SharedString::from(format!("To confirm, type {name}"))),
+                self.error.clone(),
+                "typed-name-error",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("cancel-by-name")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("confirm-by-name")
+                            .danger()
+                            .label(button)
+                            .disabled(!matched)
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                    ),
+            )
+    }
+}

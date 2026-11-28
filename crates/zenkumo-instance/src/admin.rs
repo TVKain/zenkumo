@@ -94,13 +94,15 @@ pub enum Done {
 }
 
 /// A Storage Account as `zenkumo account ls` shows it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub name: String,
     pub provider: String,
     pub state: StorageAccountState,
     pub used_bytes: u64,
     pub replicas: u64,
+    /// `None` means it has none.
+    pub capacity_cap: Option<u64>,
     pub reserve: u64,
     /// `None` means unlimited.
     pub room: Option<u64>,
@@ -256,6 +258,7 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
                     state: a.state,
                     used_bytes: a.used_bytes,
                     replicas: a.replicas,
+                    capacity_cap: a.capacity_cap,
                     reserve: a.reserve,
                     room: a.room,
                 })

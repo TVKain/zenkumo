@@ -268,3 +268,142 @@ async fn what_needs_attention_is_said_on_the_overview(cx: &mut TestAppContext) {
         "1 Storage Account is Full: new Replicas go to the others"
     );
 }
+
+/// Opens the Storage Accounts page of a signed-in, unlocked window.
+async fn storage_accounts(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
+    let window = open(cx, remembered(instance, true));
+    wait_for_id(cx, window, "replication-factor").await;
+    // The sidebar numbers its items: menu 0, item 1.
+    cx.update_window(window, |_, window, cx| {
+        window.within("sidebar").click("0-1", cx);
+    })
+    .unwrap();
+    wait_for_id(cx, window, "add-account").await;
+    window
+}
+
+async fn wait_for_label(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    id: &'static str,
+    wanted: impl Fn(&str) -> bool,
+) {
+    cx.wait_for(window, PATIENCE, |window, _| {
+        window
+            .try_find(id)
+            .and_then(|e| e.label().map(&wanted))
+            .unwrap_or(false)
+    })
+    .await;
+}
+
+async fn wait_for_gone(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+    cx.wait_for(window, PATIENCE, |window, _| window.try_find(id).is_none())
+        .await;
+}
+
+/// Picks the `nth` item, counting separators, of the open menu.
+fn pick(cx: &mut TestAppContext, window: AnyWindowHandle, nth: usize) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(nth, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_storage_account_added_in_the_dialog_is_listed(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let folder = instance.dir.path().join("a");
+    std::fs::create_dir_all(&folder).unwrap();
+    let window = storage_accounts(cx, &instance).await;
+
+    click(cx, window, "add-account");
+    wait_for_id(cx, window, "account-name").await;
+    type_into(cx, window, "account-name", "a");
+    type_into(cx, window, "account-folder", &folder.display().to_string());
+    type_into(cx, window, "account-cap", "1 GB");
+    click(cx, window, "save-account");
+
+    wait_for_id(cx, window, "account-a").await;
+    assert_eq!(
+        label(cx, window, "account-a"),
+        "a, Folder, Available, 0 B used of 1.0 GB, Room 1.0 GB, Reserve none"
+    );
+    assert!(!exists(cx, window, "account-name"), "the dialog closed");
+}
+
+#[gpui_kit::test]
+async fn a_missing_folder_is_said_next_to_its_field(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = storage_accounts(cx, &instance).await;
+
+    click(cx, window, "add-account");
+    wait_for_id(cx, window, "account-name").await;
+    type_into(cx, window, "account-name", "a");
+    click(cx, window, "save-account");
+
+    wait_for_id(cx, window, "account-folder-error").await;
+    assert!(
+        label(cx, window, "account-folder-error").contains("on the Instance's machine"),
+        "{}",
+        label(cx, window, "account-folder-error")
+    );
+}
+
+#[gpui_kit::test]
+async fn removing_a_storage_account_drains_it_then_it_goes(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    instance.add_account("a", None);
+    instance.add_account("b", None);
+    let window = storage_accounts(cx, &instance).await;
+    wait_for_id(cx, window, "account-a").await;
+
+    click(cx, window, "more-a");
+    pick(cx, window, 0);
+    wait_for_id(cx, window, "confirm-remove").await;
+    click(cx, window, "confirm-remove");
+
+    wait_for_gone(cx, window, "account-a").await;
+    assert!(exists(cx, window, "account-b"));
+}
+
+#[gpui_kit::test]
+async fn marking_lost_waits_for_the_name_to_be_typed(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    instance.add_account("a", None);
+    let window = storage_accounts(cx, &instance).await;
+    wait_for_id(cx, window, "account-a").await;
+
+    click(cx, window, "more-a");
+    pick(cx, window, 2);
+    wait_for_id(cx, window, "typed-name").await;
+    click(cx, window, "confirm-by-name");
+    assert!(exists(cx, window, "typed-name"), "nothing happens yet");
+    type_into(cx, window, "typed-name", "a");
+    click(cx, window, "confirm-by-name");
+
+    wait_for_label(cx, window, "account-a", |l| l.contains(", Lost,")).await;
+}
+
+#[gpui_kit::test]
+async fn an_edit_renames_the_storage_account(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    instance.add_account("a", None);
+    let window = storage_accounts(cx, &instance).await;
+    wait_for_id(cx, window, "account-a").await;
+
+    click(cx, window, "edit-a");
+    wait_for_id(cx, window, "account-name").await;
+    cx.update_window(window, |_, window, cx| {
+        window.click("account-name", cx);
+        window.press("ctrl-a", cx);
+        window.press("cmd-a", cx);
+        window.input("b", cx);
+    })
+    .unwrap();
+    click(cx, window, "save-account");
+
+    wait_for_id(cx, window, "account-b").await;
+    assert!(!exists(cx, window, "account-a"));
+}
