@@ -620,3 +620,28 @@ async fn signing_out_from_settings_forgets_the_instance(cx: &mut TestAppContext)
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     assert_eq!(settings.instance(), None);
 }
+
+#[gpui_kit::test]
+async fn a_scrub_run_from_the_overview_says_what_it_checked(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    instance.add_account("a", None);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "run-scrub").await;
+
+    click(cx, window, "run-scrub");
+
+    wait_for_label(cx, window, "upkeep-done", |l| l.contains("checked")).await;
+    wait_for_label(cx, window, "last-scrub", |l| l.contains("just now")).await;
+}
+
+#[gpui_kit::test]
+async fn a_repair_run_from_the_overview_says_what_it_did(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    instance.add_account("a", None);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "replication-factor").await;
+
+    click(cx, window, "run-repair");
+
+    wait_for_label(cx, window, "upkeep-done", |l| l.contains("Repair done")).await;
+}

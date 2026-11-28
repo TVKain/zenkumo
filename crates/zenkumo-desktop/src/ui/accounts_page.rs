@@ -58,7 +58,7 @@ fn provider_title(account: &Account) -> String {
 }
 
 /// `1:05` for 65 seconds.
-fn elapsed(since: Instant) -> String {
+pub(super) fn elapsed(since: Instant) -> String {
     let s = since.elapsed().as_secs();
     format!("{}:{:02}", s / 60, s % 60)
 }
