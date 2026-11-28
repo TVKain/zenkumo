@@ -196,6 +196,7 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     let window = open_polling(cx, remembered_at(&instance, &relay.url), every);
     wait_for_id(cx, window, "replication-factor").await;
 
+    let started = std::time::Instant::now();
     relay.cut();
     cx.wait_for(window, every * 3, |window, _| {
         window.try_find("unreachable").is_some()
@@ -213,6 +214,8 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     assert!(label(cx, window, "as-of").starts_with("As of "));
 
     relay.switch(&instance.address.url);
+    let before = relay.counts();
+    eprintln!("banner after {:?}; through, cut: {before:?}", started.elapsed());
     click(cx, window, "retry");
     // Sooner than the next poll could have done it. A Windows runner takes
     // about 1.4 s.
@@ -223,9 +226,10 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     }
     assert!(
         !exists(cx, window, "unreachable"),
-        "after {:?}, Retry left: {:?}",
+        "after {:?}, Retry left: {:?}. Through, cut: {before:?} before Retry, {:?} after",
         clicked.elapsed(),
         label(cx, window, "unreachable"),
+        relay.counts(),
     );
     assert!(!exists(cx, window, "as-of"));
 }
