@@ -1,21 +1,39 @@
 //! A Device's side: reaching the Instance with its Device Token.
 
+use std::io;
+use std::net::IpAddr;
+use std::time::Duration;
+
 use serde::de::DeserializeOwned;
 use ureq::Agent;
-use ureq::http::Response;
+use ureq::http::{Response, Uri};
+use ureq::tls::{RootCerts, TlsConfig};
 use zenkumo_core::DeviceToken;
 
 use crate::admin::{Admin, Done};
 use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
+
+/// How long the Instance has to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the Instance has to answer a request that does no long work.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// The Instance answered, and said no.
     #[error("{0}")]
     Refused(String),
-    #[error("cannot reach the Instance at {url}: {source}")]
-    Unreachable { url: String, source: ureq::Error },
-    #[error("the Instance at {url} gave an answer this Zenkumo does not understand: {detail}")]
+    #[error("`{url}` is not the URL of an Instance; give one such as https://zenkumo.example.com")]
+    BadUrl { url: String },
+    #[error(
+        "{url} is plain HTTP to another machine, so the Device Token and Passphrase would cross the network unprotected; use https:// through a reverse proxy, or on a private network such as Tailscale pass --allow-plain-http"
+    )]
+    PlainHttp { url: String },
+    #[error("cannot reach the Instance at {url}: {why}")]
+    Unreachable { url: String, why: String },
+    #[error(
+        "the server at {url} is not a Zenkumo Instance, or not one this Zenkumo understands ({detail}); is the URL right?"
+    )]
     Garbled { url: String, detail: String },
 }
 
@@ -23,21 +41,81 @@ pub enum ClientError {
 pub struct Client {
     url: String,
     token: DeviceToken,
-    agent: Agent,
+    /// For requests answered at once.
+    quick: Agent,
+    /// For administration, which may run as long as a scrub of the drive.
+    patient: Agent,
+    connect: Duration,
+    answer: Duration,
 }
 
 impl Client {
-    #[must_use]
-    pub fn new(url: &str, token: DeviceToken) -> Client {
-        let agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into();
-        Client {
-            url: url.trim_end_matches('/').to_owned(),
+    /// A connection to the Instance at `url`. Plain `http://` is refused
+    /// unless the Instance is on this machine or `allow_plain_http`.
+    pub fn new(
+        url: &str,
+        token: DeviceToken,
+        allow_plain_http: bool,
+    ) -> Result<Client, ClientError> {
+        Client::with_timeouts(
+            url,
             token,
-            agent,
+            allow_plain_http,
+            CONNECT_TIMEOUT,
+            ANSWER_TIMEOUT,
+        )
+    }
+
+    /// Whether `url` is one [`Client::new`] takes.
+    pub fn check_url(url: &str, allow_plain_http: bool) -> Result<(), ClientError> {
+        let url = url.trim_end_matches('/');
+        let bad_url = || ClientError::BadUrl {
+            url: url.to_owned(),
+        };
+        let uri: Uri = url.parse().map_err(|_| bad_url())?;
+        let host = uri.host().filter(|h| !h.is_empty()).ok_or_else(bad_url)?;
+        match uri.scheme_str() {
+            Some("https") => Ok(()),
+            Some("http") if allow_plain_http || on_this_machine(host) => Ok(()),
+            Some("http") => Err(ClientError::PlainHttp {
+                url: url.to_owned(),
+            }),
+            _ => Err(bad_url()),
         }
+    }
+
+    fn with_timeouts(
+        url: &str,
+        token: DeviceToken,
+        allow_plain_http: bool,
+        connect: Duration,
+        answer: Duration,
+    ) -> Result<Client, ClientError> {
+        Client::check_url(url, allow_plain_http)?;
+        let url = url.trim_end_matches('/').to_owned();
+        let agent = |answer: Option<Duration>| -> Agent {
+            Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_connect(Some(connect))
+                .timeout_recv_response(answer)
+                // The system's trusted certificates, so a private CA the
+                // user installed works as well as a public one.
+                .tls_config(
+                    TlsConfig::builder()
+                        .root_certs(RootCerts::PlatformVerifier)
+                        .build(),
+                )
+                .build()
+                .into()
+        };
+        Ok(Client {
+            quick: agent(Some(answer)),
+            patient: agent(None),
+            url,
+            token,
+            connect,
+            answer,
+        })
     }
 
     /// Unlocks the Instance with the Passphrase.
@@ -46,7 +124,7 @@ impl Client {
             passphrase: passphrase.to_owned(),
         };
         let response = self
-            .agent
+            .quick
             .post(self.url(api::UNLOCK))
             .header("Authorization", self.authorization())
             .send_json(&request);
@@ -56,7 +134,7 @@ impl Client {
     /// The drive's health.
     pub fn status(&self) -> Result<Status, ClientError> {
         let response = self
-            .agent
+            .quick
             .get(self.url(api::STATUS))
             .header("Authorization", self.authorization())
             .call();
@@ -66,8 +144,11 @@ impl Client {
 
     /// Runs an administration command on the Instance.
     pub fn admin(&self, admin: &Admin) -> Result<Done, ClientError> {
+        // A quick check first, since the command itself may rightly take
+        // hours: a wrong or silent Instance fails here, in seconds.
+        self.status()?;
         let response = self
-            .agent
+            .patient
             .post(self.url(api::ADMIN))
             .header("Authorization", self.authorization())
             .send_json(admin);
@@ -78,7 +159,7 @@ impl Client {
     /// Allows a new Device, returning its Device Token.
     pub fn add_device(&self, name: &str) -> Result<DeviceToken, ClientError> {
         let response = self
-            .agent
+            .quick
             .post(self.url(api::DEVICES))
             .header("Authorization", self.authorization())
             .send_json(&AddDevice {
@@ -92,7 +173,7 @@ impl Client {
     /// The names of the Devices allowed to reach the Instance.
     pub fn devices(&self) -> Result<Vec<String>, ClientError> {
         let response = self
-            .agent
+            .quick
             .get(self.url(api::DEVICES))
             .header("Authorization", self.authorization())
             .call();
@@ -105,7 +186,7 @@ impl Client {
     pub fn revoke_device(&self, name: &str) -> Result<(), ClientError> {
         let path = api::DEVICE.replace("{name}", &percent_encode(name));
         let response = self
-            .agent
+            .quick
             .delete(self.url(&path))
             .header("Authorization", self.authorization())
             .call();
@@ -125,15 +206,46 @@ impl Client {
         &self,
         response: Result<Response<ureq::Body>, ureq::Error>,
     ) -> Result<Response<ureq::Body>, ClientError> {
-        let mut response = response.map_err(|source| ClientError::Unreachable {
+        let mut response = response.map_err(|e| ClientError::Unreachable {
             url: self.url.clone(),
-            source,
+            why: self.why_unreachable(&e),
         })?;
-        if response.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
             return Ok(response);
         }
-        let refusal: Refusal = self.json(&mut response)?;
+        // An Instance says why it refuses; anything else is the wrong server.
+        let refusal: Refusal = self.json(&mut response).map_err(|_| ClientError::Garbled {
+            url: self.url.clone(),
+            detail: format!("it answered {status}"),
+        })?;
         Err(ClientError::Refused(refusal.error))
+    }
+
+    /// Why a request got no answer, in words that say what to check.
+    fn why_unreachable(&self, error: &ureq::Error) -> String {
+        match error {
+            ureq::Error::HostNotFound => "no such host".to_owned(),
+            ureq::Error::Io(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                "nothing is listening there; is the Instance running?".to_owned()
+            }
+            ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => {
+                format!("no connection within {} s", self.connect.as_secs())
+            }
+            ureq::Error::Timeout(_) => format!(
+                "it did not answer within {} s; is it busy, or is something else at that URL?",
+                self.answer.as_secs()
+            ),
+            ureq::Error::Tls(_) | ureq::Error::Rustls(_) => insecure(error),
+            // What a server that does not speak TLS sends looks garbled.
+            ureq::Error::Protocol(_) | ureq::Error::Io(_) if self.url.starts_with("https:") => {
+                insecure(error)
+            }
+            ureq::Error::Protocol(_) => {
+                format!("it does not answer in HTTP ({error}); is something else at that URL?")
+            }
+            _ => error.to_string(),
+        }
     }
 
     fn json<T: DeserializeOwned>(
@@ -150,6 +262,23 @@ impl Client {
     }
 }
 
+/// Whether `host`, from a URL, is this machine.
+fn on_this_machine(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Why a TLS connection failed, in words that say what to check.
+fn insecure(error: &ureq::Error) -> String {
+    format!(
+        "no secure connection ({error}); is it served over HTTPS, with a certificate this Device trusts?"
+    )
+}
+
 /// `text` made safe as one segment of a URL path.
 fn percent_encode(text: &str) -> String {
     text.bytes()
@@ -161,4 +290,162 @@ fn percent_encode(text: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use zenkumo_core::DeviceToken;
+
+    use super::{Client, ClientError};
+    use crate::admin::{Admin, Done};
+
+    /// Given a request line, how long to wait and the JSON to answer with,
+    /// or `None` to never answer.
+    type Answer = fn(&str) -> Option<(Duration, &'static str)>;
+
+    /// A server on localhost that answers each request with `answer`.
+    fn server(answer: Answer) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                thread::spawn(move || serve(&stream, answer));
+            }
+        });
+        url
+    }
+
+    fn serve(mut stream: &TcpStream, answer: Answer) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+            let Some((delay, body)) = answer(&request_line) else {
+                thread::sleep(Duration::from_secs(60));
+                return;
+            };
+            thread::sleep(delay);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    }
+
+    const STATUS: &str = r#"{"replication_factor":2,"under_replicated_files":0,"last_scrub":null}"#;
+
+    fn client(url: &str) -> Client {
+        Client::with_timeouts(
+            url,
+            DeviceToken::new("token".to_owned()),
+            false,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_instance_that_never_answers_is_given_up_on() {
+        let url = server(|_| None);
+        let started = Instant::now();
+        let error = client(&url).status().unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            error.to_string().contains("did not answer within 1 s"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn administration_on_an_instance_that_never_answers_is_given_up_on() {
+        let url = server(|_| None);
+        let started = Instant::now();
+        let error = client(&url).admin(&Admin::Scrub).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(error, ClientError::Unreachable { .. }), "{error}");
+    }
+
+    #[test]
+    fn administration_may_take_longer_than_a_quick_answer() {
+        let url = server(|request| {
+            Some(if request.contains("/api/admin") {
+                (Duration::from_secs(2), r#"{"done":"changed"}"#)
+            } else {
+                (Duration::ZERO, STATUS)
+            })
+        });
+        let done = client(&url).admin(&Admin::Scrub).unwrap();
+        assert!(matches!(done, Done::Changed), "{done:?}");
+    }
+
+    #[test]
+    fn only_an_instance_on_this_machine_may_be_reached_over_plain_http() {
+        for (url, allowed) in [
+            ("https://zenkumo.example.com", true),
+            ("https://192.168.1.5:8443/", true),
+            ("http://127.0.0.1:7878", true),
+            ("http://127.8.9.10:7878", true),
+            ("http://localhost:7878", true),
+            ("http://LOCALHOST", true),
+            ("http://[::1]:7878", true),
+            ("http://192.168.1.5:7878", false),
+            ("http://zenkumo.example.com", false),
+            ("http://localhost.example.com", false),
+            ("http://[fe80::1]:7878", false),
+        ] {
+            let checked = Client::check_url(url, false);
+            assert_eq!(checked.is_ok(), allowed, "{url}: {checked:?}");
+            if !allowed {
+                assert!(
+                    matches!(checked, Err(ClientError::PlainHttp { .. })),
+                    "{url}"
+                );
+                assert!(Client::check_url(url, true).is_ok(), "{url}, allowed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_must_say_http_or_https_and_name_a_host() {
+        for url in [
+            "zenkumo.example.com",
+            "127.0.0.1:7878",
+            "ftp://zenkumo.example.com",
+            "https://",
+            "",
+            "https://exa mple.com",
+        ] {
+            assert!(
+                matches!(
+                    Client::check_url(url, true),
+                    Err(ClientError::BadUrl { .. })
+                ),
+                "{url}: {:?}",
+                Client::check_url(url, true)
+            );
+        }
+    }
 }
