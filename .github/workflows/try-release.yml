@@ -1,0 +1,58 @@
+name: Try release end to end (temporary, #80)
+on: pull_request
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --bin zenkumo --target ${{ matrix.target }}
+      - run: mkdir up && cp target/${{ matrix.target }}/release/zenkumo* up/ && rm -f up/*.d up/*.pdb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenkumo-${{ matrix.target }}
+          path: up/*
+  others:
+    name: end to end (${{ matrix.target }})
+    needs: [build]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, exe: "" }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, exe: .exe }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: zenkumo-${{ matrix.target }}
+          path: artifact
+      # pwd -W: on Windows, a path such as D:/a/... that the tests can use.
+      - run: |
+          BIN=$(pwd -W 2>/dev/null || pwd)/dist/zenkumo${{ matrix.exe }}
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp artifact/* "$BIN"
+          chmod +x "$BIN"
+          "$BIN" --version
+      # The CLI's end-to-end tests, run on the very binary to be shipped.
+      - name: End-to-end tests of the release binary
+        run: cargo test --locked -p zenkumo-cli --tests
+        env:
+          ZENKUMO_TEST_BIN: ${{ env.BIN }}
+
