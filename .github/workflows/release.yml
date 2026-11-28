@@ -2,9 +2,10 @@ name: Release
 
 # Pushing a v* tag publishes that version (#45): binaries for each target on
 # a GitHub Release, and the container image on GHCR. Nothing is published
-# unless the version matches Cargo.toml, the whole CI gate and the live
-# Discord round trip pass, the binaries about to be shipped pass the
-# end-to-end tests on Linux, macOS and Windows, and so do the images. Once published, what can be downloaded
+# unless the version matches Cargo.toml, the whole CI gate passes, the live
+# Discord round trip passes, also with the Linux binary to be shipped, the
+# binaries about to be shipped pass the end-to-end tests on Linux, macOS
+# and Windows, and so do the images. Once published, what can be downloaded
 # is tested again.
 
 on:
@@ -45,7 +46,10 @@ jobs:
 
   discord:
     name: gate
+    needs: binaries
     uses: ./.github/workflows/discord-live.yml
+    with:
+      binary-artifact: zenkumo-x86_64-unknown-linux-musl
     secrets: inherit
 
   binaries:
