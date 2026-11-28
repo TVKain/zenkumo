@@ -116,6 +116,12 @@ impl Client {
                 .http_status_as_error(false)
                 .timeout_connect(Some(connect))
                 .timeout_recv_response(answer)
+                // A fresh connection each time. A kept one may have died
+                // while the Instance was unreachable, and on Windows the next
+                // request on it fails instead of reconnecting (#158). Requests
+                // are seconds apart, so keeping them saves little.
+                .max_idle_connections(0)
+                .max_idle_connections_per_host(0)
                 // The system's trusted certificates, so a private CA the
                 // user installed works as well as a public one.
                 .tls_config(
@@ -388,6 +394,46 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap()
+    }
+
+    /// A server on localhost that answers each connection's first request
+    /// with `STATUS`, keeping it alive, then closes it a moment later.
+    fn server_that_drops_each_connection() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                        line.clear();
+                    }
+                    write!(
+                        &stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{STATUS}",
+                        STATUS.len()
+                    )
+                    .unwrap();
+                    thread::sleep(Duration::from_millis(100));
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        url
+    }
+
+    /// The Instance restarted, or the network went away and came back: a
+    /// connection from before is dead, and the next request still gets
+    /// through (#158).
+    #[test]
+    fn a_request_after_the_instance_dropped_the_connection_is_answered() {
+        let url = server_that_drops_each_connection();
+        let client = client(&url);
+        client.status().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        client.status().unwrap();
     }
 
     #[test]
