@@ -703,3 +703,24 @@ fn a_get_of_a_file_no_storage_account_can_serve_fails_with_bad_gateway() {
     std::fs::rename(tmp.path().join("away"), tmp.path().join("blobs")).unwrap();
     assert_eq!(dav.get("/f").body, b"on the disk");
 }
+
+#[test]
+fn a_put_that_cannot_be_buffered_fails_and_keeps_the_old_file() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
+    // Where uploads are buffered can't be written to, as on a full disk.
+    let uploads = tmp.path().join("home").join("uploads");
+    std::fs::remove_dir(&uploads).unwrap();
+    std::fs::write(&uploads, b"").unwrap();
+
+    assert_eq!(dav.put("/notes.txt", b"the new notes").status, 500);
+    assert_eq!(dav.put("/new.txt", b"a new file").status, 500);
+    assert_eq!(dav.get("/notes.txt").body, b"the old notes");
+    assert_eq!(dav.ls("/"), ["notes.txt"]);
+
+    std::fs::remove_file(&uploads).unwrap();
+    std::fs::create_dir(&uploads).unwrap();
+    assert_eq!(dav.put("/new.txt", b"a new file").status, 201);
+}
