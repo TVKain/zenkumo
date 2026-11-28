@@ -1,0 +1,47 @@
+name: Bench
+
+# Large files and large drives (#78): a file of several GB and a drive of
+# 50,000 files, timed. The numbers are in the run's summary and kept as an
+# artifact, so a slowdown shows against earlier runs. CI runs the same
+# script small, so it keeps working.
+on:
+  workflow_dispatch:
+    inputs:
+      big_file:
+        description: Size of the large file, as head -c takes it
+        default: 4G
+      files:
+        description: Files in the large drive
+        default: "50000"
+  schedule:
+    - cron: "0 7 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin zenkumo
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q rclone time
+      - name: Bench
+        env:
+          BIG_FILE: ${{ inputs.big_file || '4G' }}
+          FILES: ${{ inputs.files || '50000' }}
+          RESULTS: bench.json
+        run: .github/scripts/bench.sh target/release/zenkumo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ github.sha }}
+          path: bench.json
+          retention-days: 90

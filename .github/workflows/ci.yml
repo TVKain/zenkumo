@@ -95,3 +95,12 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q litmus rclone
           .github/scripts/dav-clients-test.sh zenkumo:ci target/debug/zenkumo
+      # Small, so the Bench workflow's script keeps working.
+      - name: Bench, small
+        env:
+          BIG_FILE: 128M
+          FILES: "1000"
+          RESULTS: /dev/null
+        run: |
+          sudo apt-get install -y -q time
+          .github/scripts/bench.sh target/debug/zenkumo
