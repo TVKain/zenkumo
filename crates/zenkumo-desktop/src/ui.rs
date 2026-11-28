@@ -24,6 +24,7 @@ use crate::words::{ago, size};
 mod accounts_page;
 mod devices_page;
 mod settings_page;
+mod upkeep_panel;
 
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +103,12 @@ struct Main {
     device_problem: Option<String>,
     /// The Settings page, once it has been shown.
     settings: Option<Entity<settings_page::SettingsPage>>,
+    /// Scrub or Repair, while one runs.
+    upkeep: Option<upkeep_panel::Running>,
+    /// What the last Scrub or Repair found or did.
+    upkeep_done: Option<String>,
+    /// Why the last Scrub or Repair failed.
+    upkeep_problem: Option<String>,
 }
 
 /// How often the window looks at the Instance while it is open.
@@ -328,6 +335,9 @@ impl ZenkumoApp {
             devices: None,
             device_problem: None,
             settings: None,
+            upkeep: None,
+            upkeep_done: None,
+            upkeep_problem: None,
         }));
         cx.notify();
         self.load_overview(window, cx);
@@ -695,7 +705,9 @@ fn render_overview(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> 
                 .child(as_of),
         );
     }
-    page.child(figures).into_any_element()
+    page.child(figures)
+        .child(upkeep_panel::render(main, cx))
+        .into_any_element()
 }
 
 /// Says the Instance cannot be reached, since when, and offers Retry.
