@@ -29,11 +29,11 @@ Release build, local-dir Storage Account on a tmpfs, 20-core WSL2 machine, 2026-
 | put peak memory, 64 MiB file | 39 MiB |
 | put peak memory, 4 GiB file | 39 MiB |
 | get peak memory, 4 GiB file | 26 MiB |
-| put 50,000 files over WebDAV | 86 s |
+| put 50,000 files over WebDAV | 46 s |
 | list them over WebDAV, recursively | 0.8 s |
 | list a folder of 1,000 from the CLI | 0.02 s |
 | Catalog, and Catalog Snapshot size | 14.5 MiB |
 | Catalog Snapshot | 0.04 s |
 | restore | 0.06 s |
 
-Uploads get slower as the drive grows: about 1 ms a file into a drive of 5,000 files, and 1.7 ms a file on average up to 50,000.
+Putting a file takes about 0.9 ms however big the drive is. Before #96, finding room on a Storage Account added up every Replica on it, on every put. That made a put into a drive of 50,000 files take 2.7 ms, and the whole run 86 s.
