@@ -648,3 +648,39 @@ fn a_lock_stops_holding_its_file_once_it_times_out() {
     assert_eq!(dav.put("/notes.txt", b"new").status, 204);
     assert_eq!(dav.get("/notes.txt").body, b"new");
 }
+
+#[test]
+fn a_put_onto_a_folder_or_a_new_only_put_onto_a_file_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/docs/a", b"abc").status, 409);
+    assert_eq!(dav.mkcol("/docs").status, 201);
+    assert_eq!(dav.put("/docs/a", b"abc").status, 201);
+
+    assert_eq!(dav.put("/docs", b"x").status, 403);
+    let new_only = dav.send("PUT", "/docs/a", &[("If-None-Match", "*")], b"x");
+    assert_eq!(new_only.status, 412);
+
+    assert_eq!(dav.ls("/docs"), ["a"]);
+    assert_eq!(dav.get("/docs/a").body, b"abc");
+}
+
+#[test]
+fn a_folder_is_listed_not_downloaded() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.mkcol("/docs").status, 201);
+    assert_eq!(dav.get("/docs/").status, 405);
+}
+
+#[test]
+fn a_path_that_is_not_utf8_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/%FF", b"x").status, 403);
+    assert_eq!(dav.get("/%FF").status, 403);
+    assert_eq!(dav.ls("/"), Vec::<String>::new());
+}
