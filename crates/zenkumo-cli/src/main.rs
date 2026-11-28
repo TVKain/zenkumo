@@ -527,6 +527,7 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             factor: Some(factor),
         }) => Admin::SetReplicationFactor { factor: *factor },
         Command::Passphrase(PassphraseCommand::Change) => Admin::ChangePassphrase {
+            current: passphrase("Current Passphrase: ")?,
             passphrase: new_passphrase(NEW_PASSPHRASE_ENV)?,
         },
         Command::Account(AccountCommand::Add {

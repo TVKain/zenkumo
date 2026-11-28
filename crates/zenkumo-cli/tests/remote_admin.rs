@@ -133,3 +133,28 @@ fn a_login_entered_on_a_device_is_used_on_the_instance_and_kept_only_there() {
     assert_eq!(std::fs::read_dir(&device).unwrap().count(), 0);
     assert!(!tmp.path().join("no-home-here").exists());
 }
+
+#[test]
+fn the_instance_refuses_a_passphrase_change_without_the_current_one() {
+    let served = TempDir::new().unwrap();
+    let token = drive_with_a_file(&served);
+    let instance = Instance::start(&served);
+    on_a_device(&served, &instance.url, &token, "pw")
+        .arg("unlock")
+        .assert()
+        .success();
+
+    on_a_device(&served, &instance.url, &token, "guessed")
+        .env("ZENKUMO_NEW_PASSPHRASE", "taken over")
+        .args(["passphrase", "change"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("wrong Passphrase"));
+
+    drop(instance);
+    on_the_box(&served)
+        .env("ZENKUMO_PASSPHRASE", "pw")
+        .arg("status")
+        .assert()
+        .success();
+}
