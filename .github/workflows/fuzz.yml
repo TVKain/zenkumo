@@ -1,0 +1,61 @@
+name: Fuzz
+
+# What comes back from Storage Accounts may hold anything (#81): fuzz the
+# decoding of Catalog Snapshots, Owner Markers and blobs for a while each
+# night. The corpus is kept between runs, so each run starts where the
+# last left off; a crash's input is kept as an artifact. By hand, any
+# length of run.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        default: "600"
+  schedule:
+    - cron: "0 3 * * *"
+  pull_request:
+    paths: ["fuzz/**", "crates/zenkumo-core/src/fuzzing.rs"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [owner_marker, snapshot_header, snapshot_part, chunk_blob]
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        env:
+          # A pull request only checks the targets still build and run.
+          SECONDS_EACH: ${{ github.event_name == 'pull_request' && '30' || inputs.seconds || '600' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "corpus/$TARGET" "seeds/$TARGET"
+          cargo fuzz run "$TARGET" "corpus/$TARGET" "seeds/$TARGET" -- \
+            -max_total_time="$SECONDS_EACH" -timeout=10
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

@@ -20,3 +20,7 @@ missing_errors_doc = "allow"
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+# The cipher's generic code is compiled into zenkumo-core, which puts and
+# gets every Chunk through it: unoptimised, 8 MB/s rather than 500.
+[profile.dev.package.zenkumo-core]
+opt-level = 3
