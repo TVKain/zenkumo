@@ -658,8 +658,10 @@ fn a_put_onto_a_folder_or_a_new_only_put_onto_a_file_is_refused() {
     assert_eq!(dav.mkcol("/docs").status, 201);
     assert_eq!(dav.put("/docs/a", b"abc").status, 201);
 
-    assert_eq!(dav.put("/docs", b"x").status, 403);
-    let new_only = dav.send("PUT", "/docs/a", &[("If-None-Match", "*")], b"x");
+    // Refused before the body is read, so none is sent: the Instance may
+    // close the connection while a body is still on its way.
+    assert_eq!(dav.put("/docs", b"").status, 403);
+    let new_only = dav.send("PUT", "/docs/a", &[("If-None-Match", "*")], b"");
     assert_eq!(new_only.status, 412);
 
     assert_eq!(dav.ls("/docs"), ["a"]);
@@ -680,7 +682,9 @@ fn a_path_that_is_not_utf8_is_refused() {
     let tmp = TempDir::new().unwrap();
     let (instance, token) = unlocked_instance(&tmp, true);
     let dav = Dav::new(&instance, Some(&token));
-    assert_eq!(dav.put("/%FF", b"x").status, 403);
+    // Refused before the body is read, so none is sent: the Instance may
+    // close the connection while a body is still on its way.
+    assert_eq!(dav.put("/%FF", b"").status, 403);
     assert_eq!(dav.get("/%FF").status, 403);
     assert_eq!(dav.ls("/"), Vec::<String>::new());
 }
