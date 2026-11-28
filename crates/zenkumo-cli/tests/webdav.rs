@@ -306,6 +306,41 @@ fn an_upload_of_several_chunks_cut_off_over_a_file_keeps_the_old_file_and_no_new
 }
 
 #[test]
+fn a_chunked_upload_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
+    let blobs = tmp.path().join("blobs");
+    let before = chunk_blobs(&blobs);
+
+    // As curl sends from a pipe, and Finder does: no Content-Length, so
+    // only the missing last chunk tells that the upload was cut off.
+    let address = instance.url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).unwrap();
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    write!(
+        stream,
+        "PUT /dav/notes.txt HTTP/1.1\r\nHost: {address}\r\n\
+         Authorization: Basic {auth}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    .unwrap();
+    let part = vec![7u8; 1024 * 1024];
+    for _ in 0..9 {
+        write!(stream, "{:x}\r\n", part.len()).unwrap();
+        stream.write_all(&part).unwrap();
+        stream.write_all(b"\r\n").unwrap();
+    }
+    stream.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(1000));
+
+    assert_eq!(dav.get("/notes.txt").body, b"the old notes");
+    assert_eq!(chunk_blobs(&blobs), before);
+}
+
+#[test]
 fn an_upload_stores_each_chunk_as_it_arrives_not_once_it_ends() {
     let tmp = TempDir::new().unwrap();
     let (instance, token) = unlocked_instance(&tmp, true);

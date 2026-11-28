@@ -234,7 +234,10 @@ record_latency "WebDAV 1 MiB Range read during a $(numfmt --to=iec "$concurrent_
 # An upload cut off halfway: the Chunks it stored are deleted, and no file
 # is left.
 before=$(blobs "$home-blobs" | wc -l)
-head -c 512M /dev/urandom | dav --limit-rate 32M -T - "$url/dav/cut.bin" -o /dev/null &
+# curl itself, not the dav function: killing the subshell a function runs
+# in would leave curl to finish the upload.
+head -c 512M /dev/urandom |
+  curl -sS -K "$work/curl.auth" --limit-rate 32M -T - "$url/dav/cut.bin" -o /dev/null &
 cut=$!
 sleep 3
 kill "$cut"
