@@ -724,3 +724,43 @@ fn a_put_that_cannot_be_buffered_fails_and_keeps_the_old_file() {
     std::fs::create_dir(&uploads).unwrap();
     assert_eq!(dav.put("/new.txt", b"a new file").status, 201);
 }
+
+/// What Windows sends after each upload (#114).
+const WIN32_PROPPATCH: &str = r#"<?xml version="1.0" encoding="utf-8" ?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop>
+<Z:Win32CreationTime>Sat, 28 Nov 2026 07:00:00 GMT</Z:Win32CreationTime>
+<Z:Win32LastAccessTime>Sat, 28 Nov 2026 07:00:01 GMT</Z:Win32LastAccessTime>
+<Z:Win32LastModifiedTime>Sat, 28 Nov 2026 07:00:02 GMT</Z:Win32LastModifiedTime>
+<Z:Win32FileAttributes>00000020</Z:Win32FileAttributes>
+</D:prop></D:set></D:propertyupdate>"#;
+
+#[test]
+fn the_win32_properties_explorer_sets_after_an_upload_are_acknowledged() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/copied.txt", b"from explorer").status, 201);
+
+    let patch = dav.send("PROPPATCH", "/copied.txt", &[], WIN32_PROPPATCH.as_bytes());
+    assert_eq!(patch.status, 207, "{}", patch.text());
+    assert!(patch.text().contains("200 OK"), "{}", patch.text());
+    assert!(!patch.text().contains("403"), "{}", patch.text());
+    assert_eq!(dav.get("/copied.txt").body, b"from explorer");
+}
+
+#[test]
+fn a_property_the_drive_cannot_keep_is_refused_by_itself() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/f", b"x").status, 201);
+
+    let patch = dav.send(
+        "PROPPATCH",
+        "/f",
+        &[],
+        br#"<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:example:"><D:set><D:prop><X:colour>red</X:colour></D:prop></D:set></D:propertyupdate>"#,
+    );
+    assert_eq!(patch.status, 207, "{}", patch.text());
+    assert!(patch.text().contains("403 Forbidden"), "{}", patch.text());
+}

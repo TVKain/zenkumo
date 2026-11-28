@@ -17,11 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use axum::http::StatusCode;
 use bytes::{Buf, Bytes};
 use dav_server::davpath::DavPath;
 use dav_server::fs::{
-    DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream,
-    OpenOptions, ReadDirMeta,
+    DavDirEntry, DavFile, DavFileSystem, DavMetaData, DavProp, FsError, FsFuture, FsResult,
+    FsStream, OpenOptions, ReadDirMeta,
 };
 use futures_util::{FutureExt, stream};
 use zenkumo_core::{CHUNK_SIZE, Drive, Error, PinnedFile, Stat};
@@ -237,6 +238,22 @@ impl DavFileSystem for DriveFs {
             .await
         }
         .boxed()
+    }
+
+    /// The drive keeps no properties of its own, so each one a PROPPATCH
+    /// sets or removes is refused by itself. The Win32 times and attributes
+    /// Windows sets after each upload never reach here: dav-server
+    /// acknowledges them, and Windows gives up on the file if they fail.
+    fn patch_props<'a>(
+        &'a self,
+        _path: &'a DavPath,
+        patch: Vec<(bool, DavProp)>,
+    ) -> FsFuture<'a, Vec<(StatusCode, DavProp)>> {
+        let refused = patch
+            .into_iter()
+            .map(|(_, prop)| (StatusCode::FORBIDDEN, prop))
+            .collect();
+        async move { Ok(refused) }.boxed()
     }
 }
 
