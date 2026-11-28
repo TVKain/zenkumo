@@ -4,8 +4,14 @@ name: Discord live
 # CI so a Discord outage never turns it red.
 
 on:
-  # The release workflow runs the round trip as part of its gate.
+  # The release workflow runs the round trip as part of its gate, the
+  # second time with the Linux binary it is about to ship.
   workflow_call:
+    inputs:
+      binary-artifact:
+        description: The artifact holding the binary to test, instead of building one
+        type: string
+        default: ""
   push:
     branches: [main]
     paths:
@@ -14,6 +20,7 @@ on:
       - crates/zenkumo-core/tests/discord.rs
       - .github/workflows/discord-live.yml
       - .github/scripts/discord.py
+      - .github/scripts/discord-binary-test.sh
   pull_request:
     paths:
       - crates/zenkumo-core/src/provider/**
@@ -21,6 +28,7 @@ on:
       - crates/zenkumo-core/tests/discord.rs
       - .github/workflows/discord-live.yml
       - .github/scripts/discord.py
+      - .github/scripts/discord-binary-test.sh
   schedule:
     # Daily, a day after the last upload: the day-later check, then the
     # next upload.
@@ -67,6 +75,37 @@ jobs:
       - name: Clear the channel
         if: ${{ !cancelled() }}
         run: python3 -I .github/scripts/discord.py clear "$ZENKUMO_DISCORD_CHANNEL"
+
+  # The CLI, as shipped, with a file of several Chunks: real rate limits and
+  # attachment sizes, and a restore from the channel alone (#84).
+  binary:
+    name: binary round trip
+    needs: round-trip
+    runs-on: ubuntu-latest
+    environment: discord-live
+    env:
+      ZENKUMO_DISCORD_CHANNEL: ${{ vars.ZENKUMO_DISCORD_CHANNEL }}
+      ARTIFACT: ${{ inputs.binary-artifact }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: env.ARTIFACT != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: artifact
+      - if: env.ARTIFACT != ''
+        run: |
+          cp artifact/* zenkumo
+          chmod +x zenkumo
+      - if: env.ARTIFACT == ''
+        uses: dtolnay/rust-toolchain@stable
+      - if: env.ARTIFACT == ''
+        uses: Swatinem/rust-cache@v2
+      - if: env.ARTIFACT == ''
+        run: |
+          cargo build --release --locked --bin zenkumo
+          cp target/release/zenkumo zenkumo
+      - run: .github/scripts/discord-binary-test.sh ./zenkumo
 
   day-later:
     name: day later
