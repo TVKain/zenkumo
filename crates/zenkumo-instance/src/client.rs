@@ -37,6 +37,9 @@ pub enum ClientError {
     /// Nothing is at this path on the drive.
     #[error("there is nothing at {0} on the drive")]
     NotFound(String),
+    /// Something is already at this path on the drive.
+    #[error("there is already something at {0} on the drive")]
+    AlreadyThere(String),
     #[error("`{url}` is not the URL of an Instance; give one such as https://zenkumo.example.com")]
     BadUrl { url: String },
     #[error(

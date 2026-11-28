@@ -1,6 +1,7 @@
-//! The downloads the Files page starts, and the panel at the bottom of the
-//! window that shows them (#164).
+//! The downloads and uploads the Files page starts, and the panel at the
+//! bottom of the window that shows them (#164, #165).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -42,6 +43,10 @@ pub(super) struct TransferPanel {
     /// Set once the window is to close when the transfers have stopped:
     /// the refreshes waited so far.
     closing: Option<u32>,
+    /// Each upload's id, and the folder on the drive it goes into.
+    pub into: HashMap<u64, String>,
+    /// An upload asking about the names already in its folder.
+    pub asking: Option<super::uploads::Asking>,
 }
 
 impl Default for TransferPanel {
@@ -52,6 +57,8 @@ impl Default for TransferPanel {
             ended: channel(),
             watching: false,
             closing: None,
+            into: HashMap::new(),
+            asking: None,
         }
     }
 }
@@ -70,6 +77,13 @@ fn start_dir() -> PathBuf {
     dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+impl TransferPanel {
+    /// Where a transfer's thread says how it ended.
+    pub(super) fn ended_sender(&self) -> Sender<Ended> {
+        self.ended.0.clone()
+    }
 }
 
 impl ZenkumoApp {
@@ -149,7 +163,7 @@ impl ZenkumoApp {
         }
     }
 
-    fn files_problem(&mut self, problem: String, cx: &mut Context<Self>) {
+    pub(super) fn files_problem(&mut self, problem: String, cx: &mut Context<Self>) {
         if let Screen::Main(main) = &mut self.screen {
             main.files.problem = Some(problem);
             cx.notify();
@@ -186,7 +200,7 @@ impl ZenkumoApp {
 
     /// Redraws the panel while any transfer runs, and closes the window
     /// once they have stopped if it was asked to.
-    fn watch_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn watch_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transfers.watching {
             return;
         }
@@ -197,9 +211,17 @@ impl ZenkumoApp {
                 let more = this
                     .update_in(cx, |this, window, cx| {
                         let panel = &mut this.transfers;
+                        let mut reload = false;
                         while let Ok((id, result)) = panel.ended.1.try_recv() {
                             panel.list.finish(id, result);
+                            if let Some(folder) = panel.into.get(&id) {
+                                reload |= matches!(&this.screen, Screen::Main(m) if m.files.folder == *folder);
+                            }
                         }
+                        if reload {
+                            this.load_files(window, cx);
+                        }
+                        let panel = &mut this.transfers;
                         cx.notify();
                         if let Some(waited) = &mut panel.closing {
                             *waited += 1;
@@ -356,14 +378,14 @@ pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Opt
             .overflow_y_scroll()
             .pb_2();
         for t in panel.list.iter() {
-            rows = rows.child(row(t, cx));
+            rows = rows.child(row(t, panel.into.contains_key(&t.id), cx));
         }
         el = el.child(rows);
     }
     Some(el.into_any_element())
 }
 
-fn row(t: &Transfer, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let (done, total) = (t.progress.done(), t.progress.total());
     let name = &t.name;
     let (said, shown) = match &t.state {
@@ -391,9 +413,13 @@ fn row(t: &Transfer, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         .py_1()
         .gap_3()
         .child(
-            Icon::new(IconName::Download)
-                .size_4()
-                .text_color(theme.muted_foreground),
+            Icon::new(if up {
+                IconName::Upload
+            } else {
+                IconName::Download
+            })
+            .size_4()
+            .text_color(theme.muted_foreground),
         )
         .child(
             div()
@@ -407,7 +433,10 @@ fn row(t: &Transfer, cx: &mut Context<ZenkumoApp>) -> AnyElement {
             div().flex_1().min_w_0().child(
                 Progress::new(SharedString::from(format!("transfer-progress-{id}")))
                     .value(percent)
-                    .accessibility_label(SharedString::from(format!("{name} downloaded"))),
+                    .accessibility_label(SharedString::from(format!(
+                        "{name} {}",
+                        if up { "uploaded" } else { "downloaded" }
+                    ))),
             ),
         )
         .child(

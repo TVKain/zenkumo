@@ -4,8 +4,8 @@
 use std::io::{self, Read};
 use std::time::SystemTime;
 
-use ureq::BodyReader;
 use ureq::http::{Method, Request, Response, StatusCode, header};
+use ureq::{BodyReader, SendBody};
 use xmltree::Element;
 
 use super::{Client, ClientError, percent_encode};
@@ -87,6 +87,58 @@ impl Client {
             size,
             body: response.into_body().into_reader(),
         })
+    }
+
+    /// Writes `size` bytes from `body` as the file at `path`, replacing any
+    /// file there once the whole of it has arrived. Should `body` fail
+    /// partway, the upload is cut off and the drive is left as it was.
+    pub fn write(
+        &self,
+        path: &str,
+        body: impl Read + Send + 'static,
+        size: u64,
+    ) -> Result<(), ClientError> {
+        let request = Request::put(self.dav_url(path, false))
+            .header("Authorization", self.authorization())
+            .header(header::CONTENT_LENGTH, size)
+            .body(SendBody::from_owned_reader(body))
+            .map_err(|_| ClientError::BadUrl {
+                url: self.url.clone(),
+            })?;
+        // Storing the last Chunk may take a while once the bytes are sent.
+        self.dav_answer(self.patient.run(request), path)?;
+        Ok(())
+    }
+
+    /// Makes the folder at `path`; the folder it is in must be there.
+    pub fn make_folder(&self, path: &str) -> Result<(), ClientError> {
+        let mkcol = Method::from_bytes(b"MKCOL").map_err(|e| self.garbled(e.to_string()))?;
+        let request = Request::builder()
+            .method(mkcol)
+            .uri(self.dav_url(path, true))
+            .header("Authorization", self.authorization())
+            .body(())
+            .map_err(|_| ClientError::BadUrl {
+                url: self.url.clone(),
+            })?;
+        match self.quick.run(request) {
+            Ok(r) if r.status() == StatusCode::METHOD_NOT_ALLOWED => {
+                Err(ClientError::AlreadyThere(path.to_owned()))
+            }
+            answer => self.dav_answer(answer, path).map(drop),
+        }
+    }
+
+    /// Deletes the file at `path`, or the folder and all that is in it.
+    pub fn delete(&self, path: &str) -> Result<(), ClientError> {
+        let request = Request::delete(self.dav_url(path, false))
+            .header("Authorization", self.authorization())
+            .body(())
+            .map_err(|_| ClientError::BadUrl {
+                url: self.url.clone(),
+            })?;
+        self.dav_answer(self.patient.run(request), path)?;
+        Ok(())
     }
 
     /// What is in the folder at `folder`, such as `/` or `/Photos`, in no

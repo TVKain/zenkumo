@@ -1,5 +1,6 @@
-//! Downloads from the Virtual Drive to this computer, each on a thread of
-//! its own, and the list the transfer panel shows (#164).
+//! Downloads from the Virtual Drive to this computer (#164) and uploads to
+//! it (#165), each on a thread of its own, and the list the transfer panel
+//! shows.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -185,6 +186,145 @@ fn fetch(client: &Client, remote: &str, local: &Path, progress: &Progress) -> Re
         let _ = fs::remove_file(&part);
     }
     result
+}
+
+/// One thing an upload does, in order.
+enum Up {
+    Folder(String),
+    File {
+        local: PathBuf,
+        remote: String,
+        size: u64,
+    },
+}
+
+/// Uploads the file or folder at `from` on this computer into `folder` on
+/// the drive as `name`; a folder goes up with everything in it. Anything
+/// already at `name` is replaced: a file once the new one is whole, a
+/// folder before the upload starts. Stopped, it leaves nothing of itself
+/// on the drive.
+pub fn upload(
+    client: &Client,
+    from: &Path,
+    folder: &str,
+    name: &str,
+    progress: &Arc<Progress>,
+) -> Result<(), Stopped> {
+    let remote = child(folder, name);
+    let mut steps = Vec::new();
+    plan_up(from, &remote, &mut steps)?;
+    let total = steps
+        .iter()
+        .map(|s| match s {
+            Up::File { size, .. } => *size,
+            Up::Folder(_) => 0,
+        })
+        .sum();
+    progress.total.store(total, Ordering::Relaxed);
+
+    let is_folder = matches!(steps.first(), Some(Up::Folder(_)));
+    let there = client
+        .list(folder)
+        .map_err(|e| failed(folder, &e))?
+        .into_iter()
+        .find(|e| e.name == name)
+        .map(|e| e.kind);
+    // A file is replaced by writing over it; anything else must go first.
+    if there.is_some_and(|kind| kind == Kind::Folder || is_folder) {
+        stop_if_cancelled(progress)?;
+        client.delete(&remote).map_err(|e| failed(&remote, &e))?;
+    }
+
+    let result = steps.iter().try_for_each(|step| {
+        stop_if_cancelled(progress)?;
+        match step {
+            Up::Folder(remote) => client.make_folder(remote).map_err(|e| failed(remote, &e)),
+            Up::File {
+                local,
+                remote,
+                size,
+            } => send(client, local, remote, *size, progress),
+        }
+    });
+    if result.is_err() && is_folder {
+        // A file cut off is never stored; a folder made stays until deleted.
+        let _ = client.delete(&remote);
+    }
+    result
+}
+
+/// Lists what an upload of `from` does, walking a folder's tree.
+fn plan_up(from: &Path, remote: &str, steps: &mut Vec<Up>) -> Result<(), Stopped> {
+    let meta = fs::metadata(from).map_err(|e| unreadable(from, &e))?;
+    if meta.is_dir() {
+        steps.push(Up::Folder(remote.to_owned()));
+        let mut entries: Vec<_> = fs::read_dir(from)
+            .map_err(|e| unreadable(from, &e))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| unreadable(from, &e))?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(Stopped::Failed(format!(
+                    "{} has a name the drive cannot take",
+                    entry.path().display()
+                )));
+            };
+            plan_up(&entry.path(), &child(remote, name), steps)?;
+        }
+    } else {
+        steps.push(Up::File {
+            local: from.to_owned(),
+            remote: remote.to_owned(),
+            size: meta.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Writes the local file to `remote`, counting what goes and stopping when
+/// cancelled.
+fn send(
+    client: &Client,
+    local: &Path,
+    remote: &str,
+    size: u64,
+    progress: &Arc<Progress>,
+) -> Result<(), Stopped> {
+    let file = File::open(local).map_err(|e| unreadable(local, &e))?;
+    let body = Counted {
+        file: file.take(size),
+        progress: progress.clone(),
+    };
+    client.write(remote, body, size).map_err(|e| {
+        if progress.is_cancelled() {
+            Stopped::Cancelled
+        } else {
+            failed(remote, &e)
+        }
+    })
+}
+
+/// A local file read for an upload, its bytes counted as they go.
+struct Counted {
+    file: std::io::Take<File>,
+    progress: Arc<Progress>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.progress.is_cancelled() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = self.file.read(buf)?;
+        self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn unreadable(path: &Path, error: &std::io::Error) -> Stopped {
+    Stopped::Failed(format!("cannot read {}: {error}", path.display()))
 }
 
 /// Where `local` is written until it is whole: `notes.txt.part`.

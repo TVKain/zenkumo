@@ -31,6 +31,7 @@ mod notice;
 mod settings_page;
 mod transfers_panel;
 mod upkeep_panel;
+mod uploads;
 
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

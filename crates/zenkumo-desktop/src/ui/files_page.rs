@@ -5,8 +5,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyBinding,
-    ParentElement, Role, SharedString, Styled, TestSupportExt, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, ExternalPaths, FocusHandle, FontWeight, IntoElement,
+    KeyBinding, ParentElement, Role, SharedString, Styled, TestSupportExt, Window, div, prelude::*,
+    px,
 };
 use zenkumo_instance::ClientError;
 use zenkumo_instance::files::{Entry, Kind as EntryKind};
@@ -96,6 +97,12 @@ pub(super) fn render(
         .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| {
             this.select_next(-1, true, cx);
         }))
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            if let Screen::Main(main) = &this.screen {
+                let folder = main.files.folder.clone();
+                this.upload(paths.paths().to_vec(), folder, window, cx);
+            }
+        }))
         .gap_4();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
@@ -110,7 +117,7 @@ pub(super) fn render(
                     .min_w_0()
                     .child(breadcrumb(&browser.folder, cx)),
             )
-            .child(download_button(browser, cx)),
+            .child(actions(browser, cx)),
     );
     if let Some(problem) = &browser.problem {
         page = page.child(notice("files-problem", Kind::Problem, problem.clone(), cx));
@@ -138,6 +145,7 @@ pub(super) fn render(
     let mut list = v_flex()
         .id("files-list")
         .role(Role::ListBox)
+        .test_support()
         .aria_label(SharedString::from(format!(
             "{}, {} item{}",
             folder_name(&browser.folder),
@@ -152,6 +160,32 @@ pub(super) fn render(
         list = list.opacity(0.6);
     }
     page.child(list).into_any_element()
+}
+
+/// Upload files, Upload folder, and Download.
+fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .child(
+            Button::new("upload-files")
+                .outline()
+                .icon(IconName::Upload)
+                .label("Upload files")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.upload_picked(false, window, cx);
+                })),
+        )
+        .child(
+            Button::new("upload-folder")
+                .outline()
+                .icon(IconName::FolderUp)
+                .label("Upload folder")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.upload_picked(true, window, cx);
+                })),
+        )
+        .child(download_button(browser, cx))
+        .into_any_element()
 }
 
 /// Downloads the selected rows; said with what it downloads.
@@ -321,6 +355,18 @@ fn row(entry: &Entry, selected: bool, cx: &mut Context<ZenkumoApp>) -> AnyElemen
             .border_color(theme.list_active_border);
     } else {
         row = row.border_1().border_color(gpui_kit::transparent_black());
+    }
+    if folder {
+        let into = name.clone();
+        let hover = theme.drop_target;
+        row = row
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                if let Screen::Main(main) = &this.screen {
+                    let folder = child(&main.files.folder, &into);
+                    this.upload(paths.paths().to_vec(), folder, window, cx);
+                }
+            }));
     }
     row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
         let modifiers = event.modifiers();
