@@ -254,30 +254,6 @@ fn a_get_with_a_range_answers_with_just_those_bytes() {
 }
 
 #[test]
-fn an_upload_is_buffered_in_the_zenkumo_home_not_the_system_temp_folder() {
-    let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
-    on_the_box(&tmp)
-        .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
-        .assert()
-        .success();
-    // As in a container, where the system temp folder is on the
-    // container's own disk rather than the volume holding the home (#77).
-    let no_temp = tmp.path().join("no-system-temp-folder");
-    let instance =
-        Instance::start_with_env(&tmp, &["--listen", "127.0.0.1:0"], &[("TMPDIR", &no_temp)]);
-    on_a_device(&tmp, &instance.url, &token, "pw")
-        .arg("unlock")
-        .assert()
-        .success();
-    let dav = Dav::new(&instance, Some(&token));
-
-    let put = dav.put("/big.bin", b"buffered in the home");
-    assert_eq!(put.status, 201, "{}", put.text());
-    assert_eq!(dav.get("/big.bin").body, b"buffered in the home");
-}
-
-#[test]
 fn an_upload_whose_client_hangs_up_leaves_no_file_and_no_chunks() {
     let tmp = TempDir::new().unwrap();
     let (instance, token) = unlocked_instance(&tmp, true);
@@ -309,6 +285,70 @@ fn an_interrupted_upload_over_a_file_keeps_the_old_file() {
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"the old notes");
     assert_eq!(chunk_blobs(&blobs), before);
+}
+
+#[test]
+fn an_upload_of_several_chunks_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
+    let blobs = tmp.path().join("blobs");
+    let before = chunk_blobs(&blobs);
+
+    // Two whole Chunks and some, each stored as it arrives.
+    let sent = vec![7u8; 17 * 1024 * 1024];
+    put_and_hang_up(&instance, &token, "/notes.txt", 40 * 1024 * 1024, &sent);
+
+    assert_eq!(dav.get("/notes.txt").body, b"the old notes");
+    assert_eq!(dav.ls("/"), ["notes.txt"]);
+    assert_eq!(chunk_blobs(&blobs), before);
+}
+
+#[test]
+fn an_upload_stores_each_chunk_as_it_arrives_not_once_it_ends() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let blobs = tmp.path().join("blobs");
+    let before = chunk_blobs(&blobs).len();
+    let address = instance.url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).unwrap();
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    write!(
+        stream,
+        "PUT /dav/big.bin HTTP/1.1\r\nHost: {address}\r\n\
+         Authorization: Basic {auth}\r\nContent-Length: {}\r\n\r\n",
+        40 * 1024 * 1024
+    )
+    .unwrap();
+    stream.write_all(&pattern(5, 17 * 1024 * 1024)).unwrap();
+    stream.flush().unwrap();
+
+    // Two whole Chunks have come; the upload is still open.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while chunk_blobs(&blobs).len() < before + 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(chunk_blobs(&blobs).len(), before + 2);
+
+    drop(stream);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while chunk_blobs(&blobs).len() > before && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(chunk_blobs(&blobs).len(), before);
+}
+
+#[test]
+fn an_upload_of_exactly_two_chunks_reads_back_whole_as_two_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    let data = pattern(3, 2 * zenkumo_core::CHUNK_SIZE);
+
+    assert_eq!(dav.put("/two.bin", &data).status, 201);
+    assert_eq!(dav.get("/two.bin").body, data);
+    assert_eq!(chunk_blobs(&tmp.path().join("blobs")).len(), 2);
 }
 
 #[test]
@@ -702,27 +742,6 @@ fn a_get_of_a_file_no_storage_account_can_serve_fails_with_bad_gateway() {
     assert_eq!(dav.get("/f").status, 502);
     std::fs::rename(tmp.path().join("away"), tmp.path().join("blobs")).unwrap();
     assert_eq!(dav.get("/f").body, b"on the disk");
-}
-
-#[test]
-fn a_put_that_cannot_be_buffered_fails_and_keeps_the_old_file() {
-    let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
-    assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
-    // Where uploads are buffered can't be written to, as on a full disk.
-    let uploads = tmp.path().join("home").join("uploads");
-    std::fs::remove_dir(&uploads).unwrap();
-    std::fs::write(&uploads, b"").unwrap();
-
-    assert_eq!(dav.put("/notes.txt", b"the new notes").status, 500);
-    assert_eq!(dav.put("/new.txt", b"a new file").status, 500);
-    assert_eq!(dav.get("/notes.txt").body, b"the old notes");
-    assert_eq!(dav.ls("/"), ["notes.txt"]);
-
-    std::fs::remove_file(&uploads).unwrap();
-    std::fs::create_dir(&uploads).unwrap();
-    assert_eq!(dav.put("/new.txt", b"a new file").status, 201);
 }
 
 /// What Windows sends after each upload (#114).

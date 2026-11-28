@@ -1,20 +1,17 @@
 //! The Virtual Drive as a WebDAV filesystem, so a Device's file manager can
 //! reach it (ADR 0007).
 //!
-//! A Put is written to an unnamed temporary file in the Instance's home as
-//! it arrives (not the system temp folder, which in a container is not on
-//! the volume, #77), and stored in the Virtual Drive only when the upload
-//! ends, a Chunk at a time so other requests are served meanwhile (#118).
-//! Being unnamed, it is gone
-//! once closed, even if the Instance crashes. The Put completes once every
-//! Chunk is fully replicated, or fails and leaves no file. A Get fetches
+//! A Put is stored as it arrives, each Chunk once enough of it has come,
+//! taking the Drive a Chunk at a time so other requests are served
+//! meanwhile (#118, #123). Until the upload ends its file is in no listing,
+//! and any file it replaces stays as it was. The Put completes once every
+//! Chunk is fully replicated; if it fails, or the client hangs up, it
+//! leaves no file and its Chunks are deleted. A Get fetches
 //! one Chunk at a time, only those covering what the client reads, so a
 //! `Range` request touches just the Chunks it needs.
 
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, SeekFrom};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -26,7 +23,7 @@ use dav_server::fs::{
     FsStream, OpenOptions, ReadDirMeta,
 };
 use futures_util::{FutureExt, stream};
-use zenkumo_core::{CHUNK_SIZE, Drive, Error, PinnedFile, Stat};
+use zenkumo_core::{CHUNK_SIZE, Drive, Error, PinnedFile, PutInProgress, Stat};
 
 use crate::server::{Instance, Phase};
 
@@ -34,8 +31,6 @@ use crate::server::{Instance, Phase};
 #[derive(Clone)]
 pub(crate) struct DriveFs {
     instance: Arc<Instance>,
-    /// Where uploads are kept until they end.
-    uploads: Arc<PathBuf>,
     /// Whether a Get fetches its first Chunk before answering, so a file
     /// that cannot be read is refused with a status instead of cut off.
     /// Not for a range read, which may never touch the first Chunk.
@@ -43,10 +38,9 @@ pub(crate) struct DriveFs {
 }
 
 impl DriveFs {
-    pub(crate) fn new(instance: Arc<Instance>, uploads: PathBuf) -> DriveFs {
+    pub(crate) fn new(instance: Arc<Instance>) -> DriveFs {
         DriveFs {
             instance,
-            uploads: Arc::new(uploads),
             first_chunk_up_front: false,
         }
     }
@@ -70,36 +64,6 @@ impl DriveFs {
             })
             .await?;
         Ok(Bytes::from(plain))
-    }
-
-    /// Stores the upload in `spool` at `path`, taking the Drive a Chunk at
-    /// a time, so other requests are served between Chunks instead of
-    /// waiting for all of it (#118).
-    async fn store(&self, path: String, mut spool: File) -> FsResult<()> {
-        let mut put = self.with_drive(move |drive| drive.begin_put(&path)).await?;
-        spool.rewind().map_err(|e| io_error(&e))?;
-        loop {
-            let (back, plain) = tokio::task::spawn_blocking(move || {
-                let mut plain = Vec::with_capacity(CHUNK_SIZE);
-                (&mut spool)
-                    .take(CHUNK_SIZE as u64)
-                    .read_to_end(&mut plain)
-                    .map(|_| (spool, plain))
-            })
-            .await
-            .map_err(|_| FsError::GeneralFailure)?
-            .map_err(|e| io_error(&e))?;
-            spool = back;
-            let last = plain.len() < CHUNK_SIZE;
-            if !plain.is_empty() {
-                put = self
-                    .with_drive(move |drive| drive.put_chunk(put, &plain))
-                    .await?;
-            }
-            if last {
-                return self.with_drive(move |drive| drive.finish_put(put)).await;
-            }
-        }
     }
 
     /// Runs `work` on the unlocked Drive, on a blocking thread.
@@ -158,11 +122,6 @@ fn fs_error(e: Error) -> FsError {
             FsError::GeneralFailure
         }
     }
-}
-
-fn io_error(e: &io::Error) -> FsError {
-    eprintln!("zenkumo: temporary file: {e}");
-    FsError::GeneralFailure
 }
 
 impl DavFileSystem for DriveFs {
@@ -333,20 +292,22 @@ impl DriveFs {
                     .await?;
                 return Ok(Box::new(Upload {
                     fs: self.clone(),
-                    path,
-                    spool: None,
+                    put: None,
+                    chunk: Vec::new(),
                     written: 0,
+                    failed: false,
                 }));
             }
             Some(Stat::File { .. }) if !options.truncate => return Err(FsError::NotImplemented),
             _ => {}
         }
-        let spool = tempfile::tempfile_in(&*self.uploads).map_err(|e| io_error(&e))?;
+        let put = self.with_drive(move |drive| drive.begin_put(&path)).await?;
         Ok(Box::new(Upload {
             fs: self.clone(),
-            path,
-            spool: Some(spool),
+            put: Some(put),
+            chunk: Vec::with_capacity(CHUNK_SIZE),
             written: 0,
+            failed: false,
         }))
     }
 
@@ -427,29 +388,79 @@ impl DavDirEntry for Child {
     }
 }
 
-/// A Put on its way in, stored in the Virtual Drive when it is flushed.
+/// A Put on its way in, stored a Chunk at a time as it comes, and made to
+/// appear when it is flushed.
 struct Upload {
     fs: DriveFs,
-    path: String,
-    /// Taken when the upload is stored.
-    spool: Option<File>,
+    /// Taken when the upload is finished. `None` for the empty file a LOCK
+    /// makes, which takes no writes.
+    put: Option<PutInProgress>,
+    /// What has come of the Chunk being received.
+    chunk: Vec<u8>,
     written: u64,
+    /// A Chunk could not be stored, so the Put was given up.
+    failed: bool,
 }
 
 impl fmt::Debug for Upload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Upload")
-            .field("path", &self.path)
+            .field("put", &self.put)
             .finish_non_exhaustive()
     }
 }
 
 impl Upload {
-    fn write(&mut self, data: &[u8]) -> FsResult<()> {
-        let spool = self.spool.as_mut().ok_or(FsError::GeneralFailure)?;
-        spool.write_all(data).map_err(|e| io_error(&e))?;
+    async fn write(&mut self, mut data: &[u8]) -> FsResult<()> {
+        if self.put.is_none() {
+            return Err(FsError::GeneralFailure);
+        }
         self.written += data.len() as u64;
+        while !data.is_empty() {
+            let n = (CHUNK_SIZE - self.chunk.len()).min(data.len());
+            self.chunk.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.chunk.len() == CHUNK_SIZE {
+                self.store_chunk().await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Stores the Chunk received so far, and starts the next.
+    async fn store_chunk(&mut self) -> FsResult<()> {
+        let put = self.put.take().ok_or(FsError::GeneralFailure)?;
+        let mut chunk = std::mem::take(&mut self.chunk);
+        // Given up on failing, so a later flush must not report it stored.
+        self.failed = true;
+        let (put, chunk) = self
+            .fs
+            .with_drive(move |drive| {
+                let put = drive.put_chunk(put, &chunk)?;
+                chunk.clear();
+                Ok((put, chunk))
+            })
+            .await?;
+        self.failed = false;
+        self.put = Some(put);
+        // The same memory, for the next Chunk.
+        self.chunk = chunk;
+        Ok(())
+    }
+}
+
+impl Drop for Upload {
+    /// An upload never flushed, as when the client hangs up, is given up at
+    /// once, deleting the Chunks it stored.
+    fn drop(&mut self) {
+        let Some(put) = self.put.take() else { return };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let abandon = self.fs.with_drive(move |drive| {
+                drive.abandon_put(put);
+                Ok(())
+            });
+            runtime.spawn(abandon);
+        }
     }
 }
 
@@ -463,18 +474,19 @@ impl DavFile for Upload {
     }
 
     fn write_buf(&'_ mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
-        let mut result = Ok(());
-        while buf.has_remaining() && result.is_ok() {
-            let chunk = buf.chunk();
-            let n = chunk.len();
-            result = self.write(chunk);
-            buf.advance(n);
+        async move {
+            while buf.has_remaining() {
+                let n = buf.chunk().len();
+                self.write(buf.chunk()).await?;
+                buf.advance(n);
+            }
+            Ok(())
         }
-        futures_util::future::ready(result).boxed()
+        .boxed()
     }
 
     fn write_bytes(&'_ mut self, buf: Bytes) -> FsFuture<'_, ()> {
-        futures_util::future::ready(self.write(&buf)).boxed()
+        async move { self.write(&buf).await }.boxed()
     }
 
     fn read_bytes(&'_ mut self, _count: usize) -> FsFuture<'_, Bytes> {
@@ -487,10 +499,19 @@ impl DavFile for Upload {
 
     fn flush(&'_ mut self) -> FsFuture<'_, ()> {
         async move {
-            let Some(spool) = self.spool.take() else {
+            if self.failed {
+                return Err(FsError::GeneralFailure);
+            }
+            if self.put.is_none() {
+                return Ok(());
+            }
+            if !self.chunk.is_empty() {
+                self.store_chunk().await?;
+            }
+            let Some(put) = self.put.take() else {
                 return Ok(());
             };
-            self.fs.store(self.path.clone(), spool).await
+            self.fs.with_drive(move |drive| drive.finish_put(put)).await
         }
         .boxed()
     }

@@ -65,8 +65,6 @@ pub fn serve(
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
-    let uploads = home.join("uploads");
-    std::fs::create_dir_all(&uploads)?;
     let phase = match &options.passphrase {
         Some(passphrase) => Phase::Unlocked(unlocked(locked.unlock(passphrase)?)),
         None => Phase::Locked(locked),
@@ -77,7 +75,7 @@ pub fn serve(
     });
     ready()?;
     // Locks are enforced, and expire (ADR 0009).
-    let fs = DriveFs::new(Arc::clone(&instance), uploads);
+    let fs = DriveFs::new(Arc::clone(&instance));
     let dav = DavHandler::builder()
         .filesystem(Box::new(fs.clone()))
         .locksystem(Box::new(ExpiringLocks::new()))

@@ -55,8 +55,8 @@ trap cleanup EXIT
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 
-# The largest scenario keeps its upload buffered and stored at once.
-need=$((2 * big_bytes + 2 * concurrent_bytes + 1024 * MIB))
+# Each scenario's files are stored once, and deleted before the next.
+need=$((big_bytes + concurrent_bytes + 1024 * MIB))
 multi_need=$((6 * account_mib * MIB))
 [ "$multi_need" -gt "$need" ] && need=$multi_need
 avail=$(df --output=avail -B1 "$work" | tail -1)
@@ -231,7 +231,8 @@ grep -qx 201 "$work/busy.code" || fail "the upload alongside the Range reads fai
 [ -s "$work/ranges.busy" ] || fail "the upload ended before any Range read; make CONCURRENT bigger"
 record_latency "WebDAV 1 MiB Range read during a $(numfmt --to=iec "$concurrent_bytes") upload" "$work/ranges.busy"
 
-# An upload cut off halfway: nothing is stored, nor left buffered.
+# An upload cut off halfway: the Chunks it stored are deleted, and no file
+# is left.
 before=$(blobs "$home-blobs" | wc -l)
 head -c 512M /dev/urandom | dav --limit-rate 32M -T - "$url/dav/cut.bin" -o /dev/null &
 cut=$!
@@ -239,10 +240,9 @@ sleep 3
 kill "$cut"
 wait "$cut" 2>/dev/null || true
 for _ in $(seq 50); do
-  [ -z "$(find "$home/uploads" -type f)" ] && break
+  [ "$(blobs "$home-blobs" | wc -l)" = "$before" ] && break
   sleep 0.2
 done
-[ -z "$(find "$home/uploads" -type f)" ] || fail "a cut-off upload stayed buffered"
 [ "$(dav -I "$url/dav/cut.bin" -o /dev/null -w '%{http_code}')" = 404 ] || fail "a cut-off upload left a file"
 [ "$(blobs "$home-blobs" | wc -l)" = "$before" ] || fail "a cut-off upload left Chunks"
 unserve
