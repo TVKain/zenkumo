@@ -1,0 +1,445 @@
+//! Scrub, Repair and Drain made a Chunk at a time (#143), so that whoever
+//! holds the Drive can let other work run between Chunks. Each can take
+//! hours on a large drive, and an Instance would otherwise keep every other
+//! request waiting until it ends.
+//!
+//! Each begins with the Chunks there are now, and each step looks again at
+//! the Chunk it reaches: one whose file went meanwhile is passed over, and
+//! one added meanwhile is left for the next run, as a whole run would.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use super::accounts::Ownership;
+use super::{
+    DrainedReplica, Drive, FetchedChunk, LastScrub, PlacementTarget, Removal, RemovalReport,
+    RepairReport, ReplicaRead, ScrubReport, Shortfall, held_by,
+};
+use crate::catalog::{HeldReplica, ReplicaRef};
+use crate::provider::ProviderError;
+use crate::{Error, Result, owner_marker, snapshot};
+
+/// The Storage Accounts being Drained, which take no new Replicas.
+#[derive(Clone, Default)]
+pub(super) struct Draining(Arc<Mutex<HashSet<i64>>>);
+
+impl Draining {
+    pub(super) fn holds(&self, account_id: i64) -> bool {
+        self.lock().contains(&account_id)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A Scrub begun with [`Drive::begin_scrub`].
+pub struct ScrubInProgress {
+    chunks: VecDeque<String>,
+    report: ScrubReport,
+}
+
+/// A Repair begun with [`Drive::begin_repair`].
+pub struct RepairInProgress {
+    chunks: VecDeque<String>,
+    report: RepairReport,
+    /// Storage Accounts a Provider call failed on; this Repair places
+    /// nothing more on them.
+    excluded: HashSet<i64>,
+    /// Each account's ownership check, made once.
+    ownership: HashMap<i64, bool>,
+}
+
+/// A removal begun with [`Drive::begin_removal`]. Dropping it unfinished
+/// leaves the account in place, taking new Replicas again; the Replicas
+/// already moved stay where they went.
+pub struct RemovalInProgress {
+    account_id: i64,
+    name: String,
+    removal: Removal,
+    /// Replicas still to move, for a Drain.
+    replicas: VecDeque<HeldReplica>,
+    replicas_added: u64,
+    excluded: HashSet<i64>,
+    draining: Draining,
+}
+
+impl fmt::Debug for ScrubInProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScrubInProgress")
+            .field("chunks_left", &self.chunks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for RepairInProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepairInProgress")
+            .field("chunks_left", &self.chunks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for RemovalInProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemovalInProgress")
+            .field("name", &self.name)
+            .field("replicas_left", &self.replicas.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RemovalInProgress {
+    fn drop(&mut self) {
+        self.draining.lock().remove(&self.account_id);
+    }
+}
+
+impl Drive {
+    /// Checks that every Replica in the Catalog still exists and passes its
+    /// integrity check. Missing and corrupt Replicas are dropped, which may
+    /// leave their Chunks Under-replicated; Replicas on Unavailable Storage
+    /// Accounts are skipped and still count.
+    pub fn scrub(&mut self) -> Result<ScrubReport> {
+        let mut scrub = self.begin_scrub()?;
+        while self.scrub_step(&mut scrub)? {}
+        self.finish_scrub(scrub)
+    }
+
+    /// Begins a [`Drive::scrub`], to be made with [`Drive::scrub_step`] and
+    /// [`Drive::finish_scrub`].
+    pub fn begin_scrub(&self) -> Result<ScrubInProgress> {
+        let chunks = self.catalog.chunk_replicas()?;
+        Ok(ScrubInProgress {
+            chunks: chunks.into_iter().map(|c| c.id).collect(),
+            report: ScrubReport::default(),
+        })
+    }
+
+    /// Checks the Replicas of the next Chunk. Returns whether any Chunk is
+    /// left.
+    pub fn scrub_step(&mut self, scrub: &mut ScrubInProgress) -> Result<bool> {
+        let Some(chunk_id) = scrub.chunks.pop_front() else {
+            return Ok(false);
+        };
+        let report = &mut scrub.report;
+        for account_id in self.catalog.holders_of(&chunk_id)? {
+            let Some(account) = self.storage_account(account_id) else {
+                continue;
+            };
+            let replica = ReplicaRef {
+                chunk_id: &chunk_id,
+                account_id,
+            };
+            match self.fetch_replica(account, &chunk_id) {
+                ReplicaRead::Intact(_) => {}
+                ReplicaRead::Corrupt => {
+                    report.corrupt += 1;
+                    self.catalog.discard_replica(replica)?;
+                }
+                ReplicaRead::Failed(ProviderError::NotFound(_)) => {
+                    report.missing += 1;
+                    self.catalog.forget_replica(replica)?;
+                }
+                ReplicaRead::Failed(_) => {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+            report.checked += 1;
+        }
+        Ok(!scrub.chunks.is_empty())
+    }
+
+    /// Ends a Scrub, checking whatever Chunks it has left, and remembers
+    /// its report as the last Scrub.
+    pub fn finish_scrub(&mut self, mut scrub: ScrubInProgress) -> Result<ScrubReport> {
+        while self.scrub_step(&mut scrub)? {}
+        let mut report = scrub.report;
+        self.collect_garbage();
+        report.under_replicated_files = self.under_replicated_files()?;
+        let last = LastScrub {
+            at: SystemTime::now(),
+            report: report.clone(),
+        };
+        let last = serde_json::to_vec(&last)
+            .map_err(|e| Error::CorruptCatalog(format!("the last Scrub: {e}")))?;
+        self.catalog.set_last_scrub(&last)?;
+        self.snapshot_after_change();
+        Ok(report)
+    }
+
+    /// Makes new Replicas, following the usual placement rules and Room,
+    /// until every Chunk meets the Replication Factor, and removes Replicas
+    /// beyond it. Chunks that cannot be repaired now (no readable Replica,
+    /// or nowhere to put one) are left and counted in the report.
+    pub fn repair(&mut self) -> Result<RepairReport> {
+        let mut repair = self.begin_repair()?;
+        while self.repair_step(&mut repair)? {}
+        self.finish_repair(repair)
+    }
+
+    /// Begins a [`Drive::repair`], to be made with [`Drive::repair_step`]
+    /// and [`Drive::finish_repair`].
+    pub fn begin_repair(&self) -> Result<RepairInProgress> {
+        let wanted = self.catalog.replication_factor()?.get() as usize;
+        let chunks = self.catalog.chunk_replicas()?;
+        Ok(RepairInProgress {
+            chunks: chunks
+                .into_iter()
+                .filter(|c| c.holders.len() != wanted)
+                .map(|c| c.id)
+                .collect(),
+            report: RepairReport::default(),
+            excluded: HashSet::new(),
+            ownership: HashMap::new(),
+        })
+    }
+
+    /// Repairs the next Chunk that had too few or too many Replicas.
+    /// Returns whether any Chunk is left.
+    pub fn repair_step(&mut self, repair: &mut RepairInProgress) -> Result<bool> {
+        let Some(chunk_id) = repair.chunks.pop_front() else {
+            return Ok(false);
+        };
+        let factor = self.catalog.replication_factor()?;
+        let wanted = factor.get() as usize;
+        let holders = sorted(self.catalog.holders_of(&chunk_id)?);
+        if holders.len() > wanted {
+            for account_id in self.extra_replicas(&holders, wanted, &mut repair.ownership) {
+                self.catalog.discard_replica(ReplicaRef {
+                    chunk_id: &chunk_id,
+                    account_id,
+                })?;
+                repair.report.replicas_removed += 1;
+            }
+        } else if holders.len() < wanted
+            && let Ok(FetchedChunk { blob, .. }) = self.read_chunk(&chunk_id, &holders)
+        {
+            let mut targets = self.placement_targets()?;
+            exclude(&mut targets, &repair.excluded);
+            let placed = held_by(&targets, &holders);
+            // Whatever cannot be placed now, the next Repair tries again.
+            let added = self.place_replicas(
+                &mut targets,
+                factor,
+                &chunk_id,
+                &blob,
+                placed,
+                Shortfall::Accept,
+            )?;
+            repair.excluded.extend(failed(&targets));
+            drop(targets);
+            repair.report.replicas_added += self.record_replicas(&chunk_id, &added, &blob)?;
+        }
+        Ok(!repair.chunks.is_empty())
+    }
+
+    /// Ends a Repair, repairing whatever Chunks it has left.
+    pub fn finish_repair(&mut self, mut repair: RepairInProgress) -> Result<RepairReport> {
+        while self.repair_step(&mut repair)? {}
+        let mut report = repair.report;
+        // Uploads that were not recorded are garbage.
+        self.collect_garbage();
+        self.snapshot_after_change();
+        report.under_replicated_files = self.under_replicated_files()?;
+        Ok(report)
+    }
+
+    /// Removes a Storage Account, first Draining its Replicas onto others
+    /// or, with [`Removal::Force`], forgetting them. Its Owner Marker is
+    /// deleted if it is still ours.
+    pub fn remove_storage_account(
+        &mut self,
+        name: &str,
+        removal: Removal,
+    ) -> Result<RemovalReport> {
+        let removal = self.begin_removal(name, removal)?;
+        self.finish_removal(removal)
+    }
+
+    /// Begins a [`Drive::remove_storage_account`], to be made with
+    /// [`Drive::drain_step`] and [`Drive::finish_removal`]. A Drain is
+    /// planned against live Room first, and refused before anything moves
+    /// if its Replicas would not all fit. Until it ends, the account takes
+    /// no new Replicas.
+    pub fn begin_removal(&mut self, name: &str, removal: Removal) -> Result<RemovalInProgress> {
+        let index = self.storage_account_index(name)?;
+        let account_id = self.accounts[index].id;
+        let mut replicas = VecDeque::new();
+        match removal {
+            Removal::Drain => {
+                let drained = self.drained_replicas(account_id)?;
+                let factor = self.catalog.replication_factor()?;
+                let chunks_without_room = self.plan_drain(account_id, factor, &drained)?;
+                if chunks_without_room > 0 {
+                    return Err(Error::NoRoomToDrain {
+                        name: name.to_owned(),
+                        chunks: chunks_without_room,
+                    });
+                }
+                replicas = drained.into_iter().map(|d| d.replica).collect();
+            }
+            Removal::Force => {
+                let files = self.catalog.files_only_on(account_id)?;
+                if files > 0 {
+                    return Err(Error::RemovalWouldLoseFiles {
+                        name: name.to_owned(),
+                        files,
+                    });
+                }
+            }
+        }
+        self.draining.lock().insert(account_id);
+        Ok(RemovalInProgress {
+            account_id,
+            name: name.to_owned(),
+            removal,
+            replicas,
+            replicas_added: 0,
+            excluded: HashSet::new(),
+            draining: self.draining.clone(),
+        })
+    }
+
+    /// Moves the next of a Drain's Replicas onto other Storage Accounts,
+    /// read from any good Replica, the draining account's first. Returns
+    /// whether any is left. Fails if it cannot be moved; Replicas already
+    /// added stay.
+    pub fn drain_step(&mut self, removal: &mut RemovalInProgress) -> Result<bool> {
+        if removal.removal == Removal::Force {
+            return Ok(false);
+        }
+        let account_id = removal.account_id;
+        if self.storage_account(account_id).is_none() {
+            return Err(Error::UnknownStorageAccount(removal.name.clone()));
+        }
+        if let Some(replica) = removal.replicas.pop_front() {
+            let holders = sorted(self.catalog.holders_of(&replica.chunk_id)?);
+            // Not there any more: its file went meanwhile.
+            if holders.contains(&account_id) {
+                let others: Vec<i64> = holders.into_iter().filter(|&h| h != account_id).collect();
+                let factor = self.catalog.replication_factor()?;
+                let mut targets = self.drain_targets(account_id)?;
+                exclude(&mut targets, &removal.excluded);
+                let moved = self.move_replica(&mut targets, factor, account_id, &replica, &others);
+                removal.excluded.extend(failed(&targets));
+                drop(targets);
+                match moved {
+                    Ok(added) => removal.replicas_added += added,
+                    Err(source) => {
+                        return Err(Error::DrainInterrupted {
+                            name: removal.name.clone(),
+                            replicas_added: removal.replicas_added,
+                            source: Box::new(source),
+                        });
+                    }
+                }
+            }
+        }
+        if removal.replicas.is_empty() {
+            // Any a Put placed before the Drain began, and finished since.
+            removal.replicas = self.catalog.replicas_on(account_id)?.into();
+        }
+        Ok(!removal.replicas.is_empty())
+    }
+
+    /// Ends a removal, Draining whatever Replicas are left, and removes the
+    /// account.
+    pub fn finish_removal(&mut self, mut removal: RemovalInProgress) -> Result<RemovalReport> {
+        while self.drain_step(&mut removal)? {}
+        let id = removal.account_id;
+        let name = removal.name.clone();
+        let index = self
+            .accounts
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| Error::UnknownStorageAccount(name.clone()))?;
+        let mut report = RemovalReport {
+            replicas_added: removal.replicas_added,
+            ..RemovalReport::default()
+        };
+        // Only a Drain waits until every blob on the account is deleted.
+        let refuse_leftover_blobs = match removal.removal {
+            Removal::Drain => true,
+            Removal::Force => {
+                let files = self.catalog.files_only_on(id)?;
+                if files > 0 {
+                    return Err(Error::RemovalWouldLoseFiles { name, files });
+                }
+                self.catalog.discard_replicas_on(id)?;
+                false
+            }
+        };
+        self.collect_garbage();
+        let account = &self.accounts[index];
+        let ownership = account.ownership(&self.instance_id);
+        // Blobs left on a Taken Over account are no longer ours to delete
+        // (a Lost one has none); anywhere else, removing now would leak them.
+        let blobs = self.catalog.garbage_count(id)?;
+        if blobs > 0
+            && refuse_leftover_blobs
+            && matches!(ownership, Ownership::Ours | Ownership::Unavailable)
+        {
+            return Err(Error::StorageAccountHasGarbage { name, blobs });
+        }
+        if matches!(ownership, Ownership::Ours) {
+            snapshot::remove_all(account.provider()?)?;
+            owner_marker::remove(account.provider()?)?;
+        }
+        report.blobs_left = blobs;
+        report.owner_marker_left = matches!(ownership, Ownership::Unavailable);
+        self.catalog.remove_storage_account(id)?;
+        self.accounts.remove(index);
+        self.snapshot_after_change();
+        report.under_replicated_files = self.under_replicated_files()?;
+        Ok(report)
+    }
+
+    /// The Replicas on `account_id`, each with its Chunk's other holders.
+    fn drained_replicas(&self, account_id: i64) -> Result<Vec<DrainedReplica>> {
+        let mut holders: HashMap<String, Vec<i64>> = self
+            .catalog
+            .chunk_replicas()?
+            .into_iter()
+            .map(|c| (c.id, c.holders))
+            .collect();
+        Ok(self
+            .catalog
+            .replicas_on(account_id)?
+            .into_iter()
+            .map(|replica| {
+                let mut other_holders = holders.remove(&replica.chunk_id).unwrap_or_default();
+                other_holders.retain(|&h| h != account_id);
+                DrainedReplica {
+                    replica,
+                    other_holders,
+                }
+            })
+            .collect())
+    }
+}
+
+fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
+    ids.sort_unstable();
+    ids
+}
+
+/// Places nothing more on the `excluded` accounts.
+fn exclude(targets: &mut [PlacementTarget<'_>], excluded: &HashSet<i64>) {
+    for target in targets {
+        if excluded.contains(&target.account.id) {
+            target.excluded = true;
+        }
+    }
+}
+
+/// The accounts a Provider call failed on.
+fn failed<'a>(targets: &'a [PlacementTarget<'_>]) -> impl Iterator<Item = i64> + 'a {
+    targets
+        .iter()
+        .filter(|t| t.failure.is_some())
+        .map(|t| t.account.id)
+}

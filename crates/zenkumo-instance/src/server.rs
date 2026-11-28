@@ -72,6 +72,7 @@ pub fn serve(
     let instance = Arc::new(Instance {
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
+        jobs: tokio::sync::Mutex::new(()),
     });
     ready()?;
     // Locks are enforced, and expire (ADR 0009).
@@ -146,31 +147,57 @@ async fn snapshot_when_due(instance: Arc<Instance>) {
 
 /// Looks after the drive while it is unlocked: every `check_every`, uses
 /// Storage Accounts that are reachable again, runs Scrub once it has not
-/// for `scrub_every`, and Repairs whatever is Under-replicated.
+/// for `scrub_every`, and Repairs whatever is Under-replicated. Problems
+/// are reported, and tried again next round.
 async fn look_after(instance: Arc<Instance>, scrub_every: Duration, check_every: Duration) {
     let mut ticks = tokio::time::interval(check_every);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        let instance = Arc::clone(&instance);
-        let _ = tokio::task::spawn_blocking(move || {
-            on_unlocked(&instance, |drive| {
-                check(drive, scrub_every);
-                true
-            });
+        let _turn = instance.jobs.lock().await;
+        let Some(scrub_due) = with_unlocked(&instance, move |drive| {
+            let back = drive.reconnect_unavailable();
+            if back > 0 {
+                eprintln!("zenkumo: {back} Unavailable Storage Account(s) can be reached again");
+            }
+            scrub_due(drive, scrub_every)
         })
-        .await;
+        .await
+        else {
+            continue;
+        };
+        if scrub_due {
+            match in_steps(&instance, Admin::Scrub).await {
+                Some(Ok(Done::Scrubbed { report: r })) => eprintln!(
+                    "zenkumo: Scrub checked {} Replica(s): {} missing, {} corrupt, {} skipped",
+                    r.checked, r.missing, r.corrupt, r.skipped
+                ),
+                Some(Err(e)) => eprintln!("zenkumo: warning: Scrub failed: {e}"),
+                _ => {}
+            }
+        }
+        match with_unlocked(&instance, |drive| drive.under_replicated_files()).await {
+            Some(Ok(0)) | None => {}
+            Some(Ok(_)) => match in_steps(&instance, Admin::Repair).await {
+                Some(Ok(Done::Repaired { report: r }))
+                    if r.replicas_added + r.replicas_removed > 0 =>
+                {
+                    eprintln!(
+                        "zenkumo: Repair added {} Replica(s), removed {}",
+                        r.replicas_added, r.replicas_removed
+                    );
+                }
+                Some(Err(e)) => eprintln!("zenkumo: warning: Repair failed: {e}"),
+                _ => {}
+            },
+            Some(Err(e)) => eprintln!("zenkumo: warning: {e}"),
+        }
     }
 }
 
-/// One round of [`look_after`]. Problems are reported, and tried again
-/// next round.
-fn check(drive: &mut Drive, scrub_every: Duration) {
-    let back = drive.reconnect_unavailable();
-    if back > 0 {
-        eprintln!("zenkumo: {back} Unavailable Storage Account(s) can be reached again");
-    }
-    let scrub_due = match drive.last_scrub() {
+/// Whether Scrub has not run for `scrub_every`.
+fn scrub_due(drive: &Drive, scrub_every: Duration) -> bool {
+    match drive.last_scrub() {
         Ok(None) => true,
         // A last Scrub in the future means the clock moved back: scrub.
         Ok(Some(last)) => last.at.elapsed().map_or(true, |since| since >= scrub_every),
@@ -178,28 +205,44 @@ fn check(drive: &mut Drive, scrub_every: Duration) {
             eprintln!("zenkumo: warning: {e}");
             false
         }
-    };
-    if scrub_due {
-        match drive.scrub() {
-            Ok(r) => eprintln!(
-                "zenkumo: Scrub checked {} Replica(s): {} missing, {} corrupt, {} skipped",
-                r.checked, r.missing, r.corrupt, r.skipped
-            ),
-            Err(e) => eprintln!("zenkumo: warning: Scrub failed: {e}"),
+    }
+}
+
+/// Runs `admin` on the drive, taking it once per step so other requests
+/// run between steps; `None` if the drive is locked.
+async fn in_steps(instance: &Arc<Instance>, admin: Admin) -> Option<Result<Done, Failed>> {
+    let mut next = with_unlocked(instance, move |drive| admin::start(drive, admin)).await?;
+    loop {
+        match next {
+            Ok(admin::Step::More(job)) => {
+                next = with_unlocked(instance, move |drive| admin::step(drive, job)).await?;
+            }
+            Ok(admin::Step::Done(done)) => {
+                with_unlocked(instance, |drive| report_snapshot_problem(drive)).await;
+                return Some(Ok(done));
+            }
+            Err(e) => return Some(Err(e)),
         }
     }
-    match drive.under_replicated_files() {
-        Ok(0) => {}
-        Ok(_) => match drive.repair() {
-            Ok(r) if r.replicas_added + r.replicas_removed > 0 => eprintln!(
-                "zenkumo: Repair added {} Replica(s), removed {}",
-                r.replicas_added, r.replicas_removed
-            ),
-            Ok(_) => {}
-            Err(e) => eprintln!("zenkumo: warning: Repair failed: {e}"),
-        },
-        Err(e) => eprintln!("zenkumo: warning: {e}"),
-    }
+}
+
+/// Runs `work` on a blocking thread on the drive, if it is unlocked.
+async fn with_unlocked<T: Send + 'static>(
+    instance: &Arc<Instance>,
+    work: impl FnOnce(&mut Drive) -> T + Send + 'static,
+) -> Option<T> {
+    let instance = Arc::clone(instance);
+    tokio::task::spawn_blocking(move || {
+        let mut out = None;
+        on_unlocked(&instance, |drive| {
+            out = Some(work(drive));
+            false
+        });
+        out
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Runs `work` on the drive if it is unlocked, reporting a Catalog Snapshot
@@ -207,8 +250,13 @@ fn check(drive: &mut Drive, scrub_every: Duration) {
 fn on_unlocked(instance: &Instance, work: impl FnOnce(&mut Drive) -> bool) {
     if let Phase::Unlocked(drive) = &mut *instance.phase()
         && work(drive)
-        && let Some(problem) = drive.snapshot_problem()
     {
+        report_snapshot_problem(drive);
+    }
+}
+
+fn report_snapshot_problem(drive: &Drive) {
+    if let Some(problem) = drive.snapshot_problem() {
         eprintln!("zenkumo: warning: {problem}");
     }
 }
@@ -244,6 +292,9 @@ struct App {
 pub(crate) struct Instance {
     phase: Mutex<Phase>,
     guard: Mutex<UnlockGuard>,
+    /// Held while a command that runs in steps does, so such commands run
+    /// one at a time, though other requests run between their steps.
+    jobs: tokio::sync::Mutex<()>,
 }
 
 pub(crate) enum Phase {
@@ -494,10 +545,25 @@ async fn administer(
     headers: HeaderMap,
     Json(request): Json<Admin>,
 ) -> Result<Json<Done>, Refused> {
-    on_drive(&app, &headers, move |drive| {
-        Ok(Json(admin::run(drive, request)?))
+    // Other requests run between a long command's steps; another long
+    // command waits until it ends (#143).
+    let _turn = if request.runs_in_steps() {
+        Some(app.instance.jobs.lock().await)
+    } else {
+        None
+    };
+    let mut next = on_drive(&app, &headers, move |drive| {
+        Ok(admin::start(drive, request)?)
     })
-    .await
+    .await?;
+    loop {
+        match next {
+            admin::Step::Done(done) => return Ok(Json(done)),
+            admin::Step::More(job) => {
+                next = on_drive(&app, &headers, move |drive| Ok(admin::step(drive, job)?)).await?;
+            }
+        }
+    }
 }
 
 async fn devices(

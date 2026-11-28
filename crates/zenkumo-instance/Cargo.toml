@@ -20,6 +20,7 @@ tokio = { version = "1.54.1", default-features = false, features = [
   "net",
   "rt",
   "signal",
+  "sync",
   "time",
 ] }
 xmltree = "0.12.0"
@@ -32,3 +33,4 @@ zenkumo-core = { version = "0.1.0", path = "../zenkumo-core" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+zenkumo-core = { version = "0.1.0", path = "../zenkumo-core", features = ["test-providers"] }

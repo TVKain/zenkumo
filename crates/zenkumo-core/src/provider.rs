@@ -126,11 +126,15 @@ pub(crate) fn connect(login: &Login, mode: Connect) -> Result<Box<dyn Provider>,
     match login {
         #[cfg(feature = "test-providers")]
         Login::Fake { path, .. } => {
-            let mut free_space_file = path.as_os_str().to_owned();
-            free_space_file.push(".free-space");
+            let beside = |suffix: &str| {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                PathBuf::from(file)
+            };
             Ok(Box::new(FakeProvider {
                 inner: LocalDirProvider::connect(path, mode)?,
-                free_space_file: free_space_file.into(),
+                free_space_file: beside(".free-space"),
+                read_delay_file: beside(".read-delay"),
             }))
         }
         Login::LocalDir { path } => Ok(Box::new(LocalDirProvider::connect(path, mode)?)),
@@ -276,11 +280,14 @@ impl Provider for LocalDirProvider {
 
 /// A local folder posing as another Provider, for tests. Its free space is
 /// whatever number is in `<folder>.free-space` (unlimited if there is none),
-/// and uploads larger than that fail as out of space.
+/// and uploads larger than that fail as out of space. Each read first waits
+/// the milliseconds in `<folder>.read-delay`, if there is one, as a slow
+/// Provider would.
 #[cfg(feature = "test-providers")]
 struct FakeProvider {
     inner: LocalDirProvider,
     free_space_file: PathBuf,
+    read_delay_file: PathBuf,
 }
 
 #[cfg(feature = "test-providers")]
@@ -297,6 +304,12 @@ impl Provider for FakeProvider {
     }
 
     fn get_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<Vec<u8>, ProviderError> {
+        if let Some(millis) = fs::read_to_string(&self.read_delay_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(millis));
+        }
         self.inner.get_blob(id, at)
     }
 
