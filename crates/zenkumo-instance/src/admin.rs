@@ -24,6 +24,8 @@ pub enum Admin {
         factor: ReplicationFactor,
     },
     ChangePassphrase {
+        /// The Passphrase now, which the change must give.
+        current: String,
         passphrase: String,
     },
     AddAccount {
@@ -219,10 +221,12 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
             drive.set_replication_factor(factor)?;
             Done::Changed
         }
-        Admin::ChangePassphrase { passphrase } => {
-            drive.change_passphrase(&passphrase)?;
-            Done::PassphraseChanged
-        }
+        Admin::ChangePassphrase {
+            current,
+            passphrase,
+        } => drive
+            .change_passphrase(&current, &passphrase)
+            .map(|()| Done::PassphraseChanged)?,
         Admin::AddAccount {
             name,
             login,

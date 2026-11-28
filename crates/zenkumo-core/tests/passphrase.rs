@@ -22,7 +22,7 @@ fn close(f: Fixture) -> (tempfile::TempDir, std::path::PathBuf) {
 fn only_the_new_passphrase_opens_the_drive_after_a_change() {
     let mut f = Fixture::new(1);
 
-    f.drive.change_passphrase(NEW).unwrap();
+    f.drive.change_passphrase(OLD, NEW).unwrap();
     let (_tmp, home) = close(f);
 
     assert!(matches!(
@@ -50,7 +50,7 @@ fn the_drive_restores_with_the_new_passphrase() {
     f.add_local("a");
     f.drive.put("/file", &b"data"[..]).unwrap();
 
-    f.drive.change_passphrase(NEW).unwrap();
+    f.drive.change_passphrase(OLD, NEW).unwrap();
 
     let drive = restore(&f, "restored", "a", NEW).unwrap();
     let mut out = Vec::new();
@@ -64,7 +64,7 @@ fn no_kept_snapshot_opens_with_the_old_passphrase() {
     f.add_local("a");
     f.drive.put("/file", &b"data"[..]).unwrap();
 
-    f.drive.change_passphrase(NEW).unwrap();
+    f.drive.change_passphrase(OLD, NEW).unwrap();
 
     assert!(
         matches!(
@@ -96,17 +96,28 @@ fn changing_the_passphrase_reuploads_no_chunk() {
     f.drive.put("/big", &common::content(2)[..]).unwrap();
     let before = chunk_blobs(&f, "a");
 
-    f.drive.change_passphrase(NEW).unwrap();
+    f.drive.change_passphrase(OLD, NEW).unwrap();
 
     assert_eq!(before.len(), 2);
     assert_eq!(chunk_blobs(&f, "a"), before);
 }
 
 #[test]
+fn a_wrong_current_passphrase_is_refused_and_changes_nothing() {
+    let mut f = Fixture::new(1);
+
+    let changed = f.drive.change_passphrase("guessed", NEW);
+
+    assert!(matches!(changed, Err(Error::WrongPassphrase)));
+    let (_tmp, home) = close(f);
+    Drive::open(&home, OLD).unwrap();
+}
+
+#[test]
 fn an_empty_passphrase_is_refused_and_the_old_one_still_works() {
     let mut f = Fixture::new(1);
 
-    let changed = f.drive.change_passphrase("");
+    let changed = f.drive.change_passphrase(OLD, "");
 
     assert!(matches!(changed, Err(Error::EmptyPassphrase)));
     let (_tmp, home) = close(f);
@@ -121,7 +132,7 @@ fn an_account_unreachable_during_the_change_is_relocked_once_reachable() {
     f.drive.put("/file", &b"data"[..]).unwrap();
     let away = f.dir("b-away");
     std::fs::rename(f.dir("b"), &away).unwrap();
-    f.drive.change_passphrase(NEW).unwrap();
+    f.drive.change_passphrase(OLD, NEW).unwrap();
     assert!(f.drive.snapshot_problem().is_some());
     std::fs::rename(away, f.dir("b")).unwrap();
 
@@ -142,7 +153,7 @@ fn the_old_passphrase_cannot_restore_through_an_account_that_missed_the_change()
     f.drive.put("/file", &b"data"[..]).unwrap();
     let away = f.dir("b-away");
     std::fs::rename(f.dir("b"), &away).unwrap();
-    f.drive.change_passphrase(NEW).unwrap();
+    f.drive.change_passphrase(OLD, NEW).unwrap();
     std::fs::rename(away, f.dir("b")).unwrap();
 
     let restored = restore(&f, "restored", "b", OLD);
