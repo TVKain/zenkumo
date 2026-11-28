@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::{Instance, PASSPHRASE, Relay, instance, instance_with_files, unlocked_then_restarted};
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Modifiers, Point, ScrollDelta, TestAppContext,
-    VisualTestContext, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, ExternalPaths, FileDropEvent, Modifiers, Point,
+    ScrollDelta, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size,
 };
 use zenkumo_desktop::mount::{Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
@@ -1158,4 +1158,199 @@ async fn closing_with_a_download_running_warns_then_cancels(cx: &mut TestAppCont
         waited += Duration::from_millis(10);
     }
     assert_eq!(tree(to.path()), Vec::<String>::new());
+}
+
+/// Drops `paths` from the desktop onto the middle of `id`.
+fn drop_onto(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    id: &'static str,
+    paths: Vec<std::path::PathBuf>,
+) {
+    let position = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds().center()
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(paths.into()),
+    });
+    visual.simulate_event(FileDropEvent::Pending { position });
+    visual.simulate_event(FileDropEvent::Submit { position });
+}
+
+fn on_drive(instance: &Instance, path: &str) -> Vec<u8> {
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut instance.client().read(path).unwrap(), &mut got).unwrap();
+    got
+}
+
+#[gpui_kit::test]
+async fn files_picked_to_upload_go_into_the_folder_shown(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("a.txt"), "first").unwrap();
+    std::fs::write(here.path().join("bé.jpg"), "second").unwrap();
+
+    double_click(cx, window, "entry-Photos");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+    click(cx, window, "upload-files");
+    let picked = vec![here.path().join("a.txt"), here.path().join("bé.jpg")];
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.files && !options.directories && options.multiple);
+        Some(picked)
+    });
+
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 2 of 2 done"
+    })
+    .await;
+    // The folder shown lists them once they are up.
+    wait_for_id(cx, window, "entry-bé.jpg").await;
+    assert!(exists(cx, window, "entry-a.txt"));
+    assert_eq!(on_drive(&instance, "/Photos/a.txt"), b"first");
+    assert_eq!(on_drive(&instance, "/Photos/bé.jpg"), b"second");
+}
+
+#[gpui_kit::test]
+async fn a_folder_picked_to_upload_goes_up_whole(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+    let here = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(here.path().join("Trip/Day 1")).unwrap();
+    std::fs::write(here.path().join("Trip/Day 1/sea.jpg"), "waves").unwrap();
+
+    click(cx, window, "upload-folder");
+    let picked = vec![here.path().join("Trip")];
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.directories && !options.files);
+        Some(picked)
+    });
+
+    wait_for_id(cx, window, "entry-Trip").await;
+    assert_eq!(on_drive(&instance, "/Trip/Day 1/sea.jpg"), b"waves");
+}
+
+#[gpui_kit::test]
+async fn files_dropped_on_the_page_or_on_a_folder_row_go_there(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("dropped.txt"), "on the page").unwrap();
+    std::fs::create_dir_all(here.path().join("Trip")).unwrap();
+    std::fs::write(here.path().join("Trip/sea.jpg"), "waves").unwrap();
+
+    drop_onto(
+        cx,
+        window,
+        "files-list",
+        vec![here.path().join("dropped.txt")],
+    );
+    wait_for_id(cx, window, "entry-dropped.txt").await;
+    drop_onto(cx, window, "entry-Empty", vec![here.path().join("Trip")]);
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 2 of 2 done"
+    })
+    .await;
+
+    assert_eq!(on_drive(&instance, "/dropped.txt"), b"on the page");
+    assert_eq!(on_drive(&instance, "/Empty/Trip/sea.jpg"), b"waves");
+}
+
+#[gpui_kit::test]
+async fn a_name_already_there_asks_to_replace_keep_both_or_skip(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    let here = tempfile::tempdir().unwrap();
+    for (name, content) in [
+        ("notes.txt", "new notes"),
+        ("big.bin", "new big"),
+        ("c.txt", "c"),
+    ] {
+        std::fs::write(here.path().join(name), content).unwrap();
+    }
+    let all = |here: &std::path::Path| {
+        ["notes.txt", "big.bin", "c.txt"]
+            .map(|n| here.join(n))
+            .to_vec()
+    };
+
+    // One at a time: keep both, then skip.
+    drop_onto(cx, window, "files-list", all(here.path()));
+    wait_for_id(cx, window, "upload-conflict").await;
+    assert_eq!(
+        label(cx, window, "upload-conflict"),
+        "“notes.txt” is already in this folder."
+    );
+    assert_eq!(
+        label(cx, window, "conflict-apply-all"),
+        "Do this for the other 1 conflict"
+    );
+    click(cx, window, "keep-both");
+    wait_for_label(cx, window, "upload-conflict", |l| {
+        l == "“big.bin” is already in this folder."
+    })
+    .await;
+    assert!(!exists(cx, window, "conflict-apply-all"));
+    click(cx, window, "skip");
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 2 of 2 done"
+    })
+    .await;
+    assert_eq!(on_drive(&instance, "/notes.txt"), b"hello");
+    assert_eq!(on_drive(&instance, "/notes (1).txt"), b"new notes");
+    assert_eq!(on_drive(&instance, "/big.bin"), [7; 2500]);
+    assert_eq!(on_drive(&instance, "/c.txt"), b"c");
+
+    // Replace, for all of them at once.
+    drop_onto(cx, window, "files-list", all(here.path()));
+    wait_for_id(cx, window, "upload-conflict").await;
+    assert_eq!(
+        label(cx, window, "conflict-apply-all"),
+        "Do this for the other 2 conflicts"
+    );
+    click(cx, window, "conflict-apply-all");
+    click(cx, window, "replace");
+    wait_for_label(cx, window, "transfers-summary", |l| {
+        l == "Transfers: 5 of 5 done"
+    })
+    .await;
+    assert!(!exists(cx, window, "upload-conflict"));
+    assert_eq!(on_drive(&instance, "/notes.txt"), b"new notes");
+    assert_eq!(on_drive(&instance, "/big.bin"), b"new big");
+    assert_eq!(on_drive(&instance, "/notes (1).txt"), b"new notes");
+}
+
+#[gpui_kit::test]
+async fn a_cancelled_upload_leaves_nothing_on_the_drive(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let relay = Relay::to(&instance.address.url);
+    let window = open(cx, remembered_at(&instance, &relay.url));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("huge.bin"), vec![1u8; 24 * 1024 * 1024]).unwrap();
+
+    drop_onto(cx, window, "files-list", vec![here.path().join("huge.bin")]);
+    wait_for_id(cx, window, "cancel-transfer-0").await;
+    relay.pause();
+    click(cx, window, "cancel-transfer-0");
+    relay.resume();
+
+    wait_for_label(cx, window, "transfer-0", |l| l == "huge.bin, cancelled").await;
+    let names: Vec<String> = instance
+        .client()
+        .list("/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(!names.contains(&"huge.bin".to_owned()), "{names:?}");
 }

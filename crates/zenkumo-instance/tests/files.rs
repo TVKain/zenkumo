@@ -1,4 +1,5 @@
-//! A Device lists the Virtual Drive's folders through its Client (#163).
+//! A Device lists, reads and writes the Virtual Drive through its Client
+//! (#163, #164, #165).
 
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -160,4 +161,108 @@ fn reading_a_file_that_is_not_there_is_said() {
         matches!(&error, ClientError::NotFound(path) if path == "/Gone.txt"),
         "{error:?}"
     );
+}
+
+fn read_all(client: &Client, path: &str) -> Vec<u8> {
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut client.read(path).unwrap(), &mut got).unwrap();
+    got
+}
+
+#[test]
+fn a_file_is_written_whole_and_a_second_write_replaces_it() {
+    let big: Vec<u8> = (0..9 * 1024 * 1024).map(|i| (i % 249) as u8).collect();
+    let (_dir, client) = instance_with(&["/Ảnh"], &[]);
+
+    client
+        .write(
+            "/Ảnh/bé #1.bin",
+            std::io::Cursor::new(big.clone()),
+            big.len() as u64,
+        )
+        .unwrap();
+    assert!(
+        read_all(&client, "/Ảnh/bé #1.bin") == big,
+        "came back different"
+    );
+
+    client.write("/Ảnh/bé #1.bin", &b"short"[..], 5).unwrap();
+    assert_eq!(read_all(&client, "/Ảnh/bé #1.bin"), b"short");
+    client.write("/empty.txt", &b""[..], 0).unwrap();
+    assert_eq!(read_all(&client, "/empty.txt"), b"");
+}
+
+/// Gives `good` bytes, then fails, as a cancelled upload's reader does.
+struct Breaks {
+    good: usize,
+}
+
+impl std::io::Read for Breaks {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.good == 0 {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = buf.len().min(self.good);
+        buf[..n].fill(3);
+        self.good -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_write_whose_reader_fails_leaves_the_drive_as_it_was() {
+    let (_dir, client) = instance_with(&[], &[("/notes.txt", b"the old notes")]);
+
+    let error = client
+        .write(
+            "/notes.txt",
+            Breaks {
+                good: 6 * 1024 * 1024,
+            },
+            20 * 1024 * 1024,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Unreachable { .. }),
+        "{error:?}"
+    );
+    client
+        .write("/new.txt", Breaks { good: 1000 }, 5000)
+        .unwrap_err();
+
+    assert_eq!(read_all(&client, "/notes.txt"), b"the old notes");
+    assert_eq!(
+        names(&client.list("/").unwrap()),
+        [("notes.txt", Kind::File)]
+    );
+}
+
+#[test]
+fn a_folder_is_made_and_one_already_there_is_said() {
+    let (_dir, client) = instance_with(&["/Photos"], &[]);
+
+    client.make_folder("/Photos/Summer 2026").unwrap();
+    assert_eq!(
+        names(&client.list("/Photos").unwrap()),
+        [("Summer 2026", Kind::Folder)]
+    );
+    let error = client.make_folder("/Photos").unwrap_err();
+    assert!(
+        matches!(&error, ClientError::AlreadyThere(path) if path == "/Photos"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_file_or_a_whole_folder_is_deleted() {
+    let (_dir, client) = instance_with(
+        &["/Photos", "/Photos/Summer"],
+        &[("/notes.txt", b"x"), ("/Photos/Summer/sea.jpg", b"waves")],
+    );
+
+    client.delete("/notes.txt").unwrap();
+    client.delete("/Photos").unwrap();
+    assert_eq!(names(&client.list("/").unwrap()), []);
+    let error = client.delete("/notes.txt").unwrap_err();
+    assert!(matches!(error, ClientError::NotFound(_)), "{error:?}");
 }

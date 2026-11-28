@@ -1,5 +1,5 @@
-//! Downloads from the Virtual Drive to this computer (#164), against a
-//! real Instance.
+//! Downloads from the Virtual Drive to this computer (#164) and uploads
+//! to it (#165), against a real Instance.
 
 mod common;
 
@@ -7,7 +7,12 @@ use std::fs;
 use std::path::Path;
 
 use common::instance_with_files;
-use zenkumo_desktop::transfers::{Progress, Stopped, Transfers, download, free_path};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use zenkumo_desktop::transfers::{Progress, Stopped, Transfers, download, free_path, upload};
+use zenkumo_instance::Client;
 use zenkumo_instance::files::Kind;
 
 /// Every file and folder under `dir`, as `/`-separated paths.
@@ -182,4 +187,162 @@ fn the_transfers_say_how_many_are_done() {
 
     transfers.clear_finished();
     assert_eq!(transfers.summary(), None);
+}
+
+/// Everything on the drive under `folder`, as `/`-separated paths.
+fn drive_tree(client: &Client, folder: &str) -> Vec<String> {
+    fn walk(client: &Client, folder: &str, at: &str, out: &mut Vec<String>) {
+        for entry in client.list(folder).unwrap() {
+            let name = format!("{at}{}", entry.name);
+            if entry.kind == Kind::Folder {
+                out.push(format!("{name}/"));
+                walk(
+                    client,
+                    &format!("{folder}/{}", entry.name).replace("//", "/"),
+                    &format!("{name}/"),
+                    out,
+                );
+            } else {
+                out.push(name);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(client, folder, "", &mut out);
+    out.sort();
+    out
+}
+
+fn drive_file(client: &Client, path: &str) -> Vec<u8> {
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut client.read(path).unwrap(), &mut got).unwrap();
+    got
+}
+
+/// A local folder `Trip` with a nested folder, an empty one and three files.
+fn local_trip(dir: &Path) -> std::path::PathBuf {
+    let trip = dir.join("Trip");
+    fs::create_dir_all(trip.join("Day 1")).unwrap();
+    fs::create_dir_all(trip.join("Empty")).unwrap();
+    fs::write(trip.join("plan.txt"), b"go").unwrap();
+    fs::write(trip.join("Day 1/sea.jpg"), b"waves").unwrap();
+    fs::write(trip.join("Day 1/bé.jpg"), b"").unwrap();
+    trip
+}
+
+#[test]
+fn a_file_goes_up_whole_with_its_progress_counted() {
+    let content: Vec<u8> = (0..300_000u32)
+        .map(|i| u8::try_from(i % 11).unwrap())
+        .collect();
+    let instance = instance_with_files(true, &["/Photos"], &[]);
+    let here = tempfile::tempdir().unwrap();
+    let from = here.path().join("a b.bin");
+    fs::write(&from, &content).unwrap();
+    let progress = Arc::new(Progress::default());
+    let client = instance.client();
+
+    upload(&client, &from, "/Photos", "a b.bin", &progress).unwrap();
+
+    assert!(
+        drive_file(&client, "/Photos/a b.bin") == content,
+        "came up different"
+    );
+    assert_eq!(progress.total(), 300_000);
+    assert_eq!(progress.done(), 300_000);
+}
+
+#[test]
+fn a_folder_goes_up_as_a_folder_under_the_name_given() {
+    let instance = instance_with_files(true, &[], &[]);
+    let here = tempfile::tempdir().unwrap();
+    let trip = local_trip(here.path());
+    let progress = Arc::new(Progress::default());
+    let client = instance.client();
+
+    upload(&client, &trip, "/", "Trip (1)", &progress).unwrap();
+
+    assert_eq!(
+        drive_tree(&client, "/"),
+        [
+            "Trip (1)/",
+            "Trip (1)/Day 1/",
+            "Trip (1)/Day 1/bé.jpg",
+            "Trip (1)/Day 1/sea.jpg",
+            "Trip (1)/Empty/",
+            "Trip (1)/plan.txt",
+        ]
+    );
+    assert_eq!(drive_file(&client, "/Trip (1)/Day 1/sea.jpg"), b"waves");
+    assert_eq!(progress.total(), 7);
+}
+
+#[test]
+fn what_is_already_there_is_replaced() {
+    let instance = instance_with_files(
+        true,
+        &["/Trip", "/Trip/Old"],
+        &[("/Trip/Old/x.txt", b"x"), ("/plan.txt", b"old plan")],
+    );
+    let here = tempfile::tempdir().unwrap();
+    let trip = local_trip(here.path());
+    let client = instance.client();
+
+    upload(&client, &trip, "/", "Trip", &Arc::new(Progress::default())).unwrap();
+    upload(
+        &client,
+        &trip.join("plan.txt"),
+        "/",
+        "plan.txt",
+        &Arc::new(Progress::default()),
+    )
+    .unwrap();
+
+    let top = drive_tree(&client, "/");
+    assert!(!top.iter().any(|p| p.contains("Old")), "{top:?}");
+    assert!(top.contains(&"Trip/Day 1/sea.jpg".to_owned()), "{top:?}");
+    assert_eq!(drive_file(&client, "/plan.txt"), b"go");
+}
+
+/// Cancels `progress` once some of it has gone.
+fn cancel_partway(progress: &Arc<Progress>) -> thread::JoinHandle<()> {
+    let progress = progress.clone();
+    thread::spawn(move || {
+        while progress.done() == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        progress.cancel();
+    })
+}
+
+#[test]
+fn a_cancelled_upload_leaves_nothing_on_the_drive() {
+    let instance = instance_with_files(true, &[], &[("/big.bin", b"the old one")]);
+    let here = tempfile::tempdir().unwrap();
+    let trip = local_trip(here.path());
+    let big = vec![5u8; 12 * 1024 * 1024];
+    fs::write(trip.join("Day 1/big.bin"), &big).unwrap();
+    fs::write(here.path().join("big.bin"), &big).unwrap();
+    let client = instance.client();
+
+    let progress = Arc::new(Progress::default());
+    let canceller = cancel_partway(&progress);
+    let result = upload(&client, &trip, "/", "Trip", &progress);
+    canceller.join().unwrap();
+    assert_eq!(result, Err(Stopped::Cancelled));
+
+    let progress = Arc::new(Progress::default());
+    let canceller = cancel_partway(&progress);
+    let result = upload(
+        &client,
+        &here.path().join("big.bin"),
+        "/",
+        "big.bin",
+        &progress,
+    );
+    canceller.join().unwrap();
+    assert_eq!(result, Err(Stopped::Cancelled));
+
+    assert_eq!(drive_tree(&client, "/"), ["big.bin"]);
+    assert_eq!(drive_file(&client, "/big.bin"), b"the old one");
 }
