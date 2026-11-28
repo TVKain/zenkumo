@@ -5,7 +5,7 @@ mod common;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
@@ -125,6 +125,21 @@ fn put_and_hang_up(instance: &Instance, token: &str, path: &str, size: usize, se
     std::thread::sleep(Duration::from_millis(200));
     drop(stream);
     std::thread::sleep(Duration::from_millis(500));
+}
+
+/// Waits for the Chunk blobs in `dir` to be `wanted`: the Instance deletes
+/// the Chunks of a cut-off upload once it notices the hang-up, which on a
+/// busy machine takes a while.
+fn assert_chunks_become(dir: &Path, wanted: &[String]) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let blobs = chunk_blobs(dir);
+        if blobs == wanted {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{blobs:?} != {wanted:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The blobs of Chunks in a local-dir Storage Account: everything but
@@ -267,7 +282,7 @@ fn an_upload_whose_client_hangs_up_leaves_no_file_and_no_chunks() {
     let dav = Dav::new(&instance, Some(&token));
     assert_eq!(dav.get("/half.bin").status, 404);
     assert_eq!(dav.ls("/"), Vec::<String>::new());
-    assert_eq!(chunk_blobs(&blobs), before);
+    assert_chunks_become(&blobs, &before);
 }
 
 #[test]
@@ -284,7 +299,7 @@ fn an_interrupted_upload_over_a_file_keeps_the_old_file() {
     let got = dav.get("/notes.txt");
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"the old notes");
-    assert_eq!(chunk_blobs(&blobs), before);
+    assert_chunks_become(&blobs, &before);
 }
 
 #[test]
@@ -302,7 +317,7 @@ fn an_upload_of_several_chunks_cut_off_over_a_file_keeps_the_old_file_and_no_new
 
     assert_eq!(dav.get("/notes.txt").body, b"the old notes");
     assert_eq!(dav.ls("/"), ["notes.txt"]);
-    assert_eq!(chunk_blobs(&blobs), before);
+    assert_chunks_become(&blobs, &before);
 }
 
 #[test]
@@ -337,7 +352,7 @@ fn a_chunked_upload_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
     std::thread::sleep(Duration::from_millis(1000));
 
     assert_eq!(dav.get("/notes.txt").body, b"the old notes");
-    assert_eq!(chunk_blobs(&blobs), before);
+    assert_chunks_become(&blobs, &before);
 }
 
 #[test]
