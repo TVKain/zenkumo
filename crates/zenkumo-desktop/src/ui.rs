@@ -1,8 +1,10 @@
 //! The window: sign in, unlock, then the drive's control panel.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -10,11 +12,11 @@ use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    Role, SharedString, Styled, TestSupportExt, Window, div, prelude::*, px,
+    Role, SharedString, Styled, Task, TestSupportExt, Window, div, prelude::*, px,
 };
 use zenkumo_instance::{Client, ClientError};
 
-use crate::overview::{self, Loaded, Overview, Room};
+use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::Remembered;
 use crate::sign_in::{Field, FieldError, InstanceAddress, Reached, sign_in};
 use crate::words::{ago, size};
@@ -79,9 +81,17 @@ struct UnlockForm {
 
 struct Main {
     page: Page,
+    /// What the Instance last said; kept, greyed, while it cannot be reached.
     overview: Option<Overview>,
-    error: Option<String>,
+    /// When the Instance last answered.
+    as_of: Option<SystemTime>,
+    /// Why the Instance cannot be reached right now.
+    unreachable: Option<String>,
+    retrying: bool,
 }
+
+/// How often the window looks at the Instance while it is open.
+const POLL_EVERY: Duration = Duration::from_secs(30);
 
 /// The whole window.
 pub struct ZenkumoApp {
@@ -89,6 +99,9 @@ pub struct ZenkumoApp {
     instance: Option<InstanceAddress>,
     client: Option<Arc<Client>>,
     screen: Screen,
+    poll_every: Duration,
+    /// Looks at the Instance every `poll_every` while the main screen shows.
+    polling: Option<Task<()>>,
 }
 
 impl ZenkumoApp {
@@ -102,12 +115,21 @@ impl ZenkumoApp {
             instance: instance.clone(),
             client: None,
             screen: Screen::Connecting,
+            poll_every: POLL_EVERY,
+            polling: None,
         };
         match (instance, token) {
             (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
             _ => app.show_sign_in(None, window, cx),
         }
         app
+    }
+
+    /// Looks at the Instance every `every`, not every 30 seconds.
+    #[must_use]
+    pub fn polling_every(mut self, every: Duration) -> Self {
+        self.poll_every = every;
+        self
     }
 
     fn show_sign_in(
@@ -140,6 +162,7 @@ impl ZenkumoApp {
             _ => &address,
         };
         focus.update(cx, |input, cx| input.focus(window, cx));
+        self.polling = None;
         self.screen = Screen::SignIn(SignInForm {
             address,
             token,
@@ -218,6 +241,7 @@ impl ZenkumoApp {
         })
         .detach();
         passphrase.update(cx, |input, cx| input.focus(window, cx));
+        self.polling = None;
         self.screen = Screen::Unlock(UnlockForm {
             passphrase,
             error,
@@ -265,9 +289,29 @@ impl ZenkumoApp {
         self.screen = Screen::Main(Main {
             page: Page::Overview,
             overview: None,
-            error: None,
+            as_of: None,
+            unreachable: None,
+            retrying: false,
         });
         cx.notify();
+        self.load_overview(window, cx);
+        let every = self.poll_every;
+        self.polling = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(every).await;
+                let looked = this.update_in(cx, Self::load_overview);
+                if looked.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Main(main) = &mut self.screen {
+            main.retrying = true;
+            cx.notify();
+        }
         self.load_overview(window, cx);
     }
 
@@ -281,18 +325,29 @@ impl ZenkumoApp {
                 .await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(Loaded::Locked) => this.show_unlock(None, window, cx),
-                Ok(Loaded::Ready(overview)) => {
-                    if let Screen::Main(main) = &mut this.screen {
-                        main.overview = Some(overview);
-                        main.error = None;
-                        cx.notify();
+                Err(ClientError::UnknownDeviceToken(_)) => this.show_sign_in(
+                    Some(FieldError {
+                        field: Field::DeviceToken,
+                        message: "This Instance no longer knows this Device Token; it may have been revoked".into(),
+                    }),
+                    window,
+                    cx,
+                ),
+                result => {
+                    let Screen::Main(main) = &mut this.screen else {
+                        return;
+                    };
+                    main.retrying = false;
+                    match result {
+                        Ok(Loaded::Ready(overview)) => {
+                            main.overview = Some(overview);
+                            main.as_of = Some(SystemTime::now());
+                            main.unreachable = None;
+                        }
+                        Err(e) => main.unreachable = Some(e.to_string()),
+                        Ok(Loaded::Locked) => {}
                     }
-                }
-                Err(e) => {
-                    if let Screen::Main(main) = &mut this.screen {
-                        main.error = Some(e.to_string());
-                        cx.notify();
-                    }
+                    cx.notify();
                 }
             })
             .ok();
@@ -456,7 +511,7 @@ impl ZenkumoApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(main.page.title()),
                         )
-                        .child(muted(address, cx)),
+                        .child(muted(address.clone(), cx)),
                 )
                 .child(
                     h_flex()
@@ -467,7 +522,7 @@ impl ZenkumoApp {
                         )),
                 );
         let body = match main.page {
-            Page::Overview => render_overview(main, cx),
+            Page::Overview => render_overview(main, &address, cx),
             page => muted(format!("{} arrives in a later release.", page.title()), cx),
         };
         h_flex()
@@ -500,20 +555,35 @@ impl Render for ZenkumoApp {
     }
 }
 
-fn render_overview(main: &Main, cx: &App) -> AnyElement {
-    if let Some(error) = &main.error {
-        return warning(error.clone(), cx).into_any_element();
+fn render_overview(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let mut page = v_flex().gap_4();
+    if let Some(why) = &main.unreachable {
+        page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
     }
     let Some(o) = &main.overview else {
-        return muted("Loading\u{2026}", cx);
+        if main.unreachable.is_none() {
+            page = page.child(muted("Loading\u{2026}", cx));
+        }
+        return page.into_any_element();
     };
-    let health = if o.under_replicated_files == 0 {
-        "Healthy: every file has all its Replicas".to_owned()
+    let needs = attention(o, SystemTime::now());
+    for (i, what) in needs.iter().enumerate() {
+        page = page.child(
+            div()
+                .id(SharedString::from(format!("attention-{i}")))
+                .role(Role::Alert)
+                .test_support()
+                .aria_label(SharedString::from(what.clone()))
+                .child(Alert::warning(
+                    SharedString::from(format!("attention-alert-{i}")),
+                    what.clone(),
+                )),
+        );
+    }
+    let health = if needs.is_empty() {
+        "Healthy: nothing needs you".to_owned()
     } else {
-        format!(
-            "{} file(s) Under-replicated: Repair puts the missing Replicas back",
-            o.under_replicated_files
-        )
+        format!("Needs attention: {} thing(s), said above", needs.len())
     };
     let last_scrub = o.last_scrub.as_ref().map_or_else(
         || "never".to_owned(),
@@ -531,7 +601,7 @@ fn render_overview(main: &Main, cx: &App) -> AnyElement {
         Room::Unlimited => "unlimited".to_owned(),
         Room::Bytes(b) => size(b),
     };
-    v_flex()
+    let mut figures = v_flex()
         .gap_4()
         .child(stat("health", "Health", health, cx))
         .child(stat(
@@ -552,8 +622,53 @@ fn render_overview(main: &Main, cx: &App) -> AnyElement {
             "Room",
             format!("{room} across {} Storage Account(s)", o.storage_accounts),
             cx,
-        ))
-        .into_any_element()
+        ));
+    if main.unreachable.is_some() {
+        let as_of = format!(
+            "As of {}",
+            main.as_of.map_or_else(|| "never".to_owned(), ago)
+        );
+        figures = figures.opacity(0.6).child(
+            div()
+                .id("as-of")
+                .test_support()
+                .aria_label(SharedString::from(as_of.clone()))
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(as_of),
+        );
+    }
+    page.child(figures).into_any_element()
+}
+
+/// Says the Instance cannot be reached, since when, and offers Retry.
+fn unreachable(
+    why: &str,
+    as_of: Option<SystemTime>,
+    address: &str,
+    retrying: bool,
+    cx: &mut Context<ZenkumoApp>,
+) -> impl IntoElement {
+    let last = as_of.map_or_else(|| "never".to_owned(), ago);
+    let title = format!("Can't reach the Instance at {address}");
+    v_flex()
+        .id("unreachable")
+        .role(Role::Alert)
+        .test_support()
+        .aria_label(SharedString::from(format!(
+            "{title}. Last reached {last}. {why}"
+        )))
+        .gap_2()
+        .child(
+            Alert::error("unreachable-alert", format!("Last reached {last}. {why}")).title(title),
+        )
+        .child(
+            Button::new("retry")
+                .label("Retry")
+                .icon(IconName::RefreshCw)
+                .loading(retrying)
+                .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))),
+        )
 }
 
 /// One labelled figure, readable by screen readers as "label: value".

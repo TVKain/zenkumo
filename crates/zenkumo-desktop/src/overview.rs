@@ -1,5 +1,7 @@
 //! What the Overview shows: the drive's health at a glance.
 
+use std::time::{Duration, SystemTime};
+
 use zenkumo_core::{LastScrub, StorageAccountState};
 use zenkumo_instance::admin::{Admin, Done};
 use zenkumo_instance::{Client, ClientError};
@@ -20,6 +22,9 @@ pub struct Overview {
     pub under_replicated_files: u64,
     pub last_scrub: Option<LastScrub>,
     pub storage_accounts: usize,
+    pub full_accounts: usize,
+    pub unavailable_accounts: usize,
+    pub taken_over_accounts: usize,
     pub room: Room,
 }
 
@@ -49,11 +54,72 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         .filter(|a| a.state == StorageAccountState::Available)
         .try_fold(0u64, |total, a| a.room.map(|r| total.saturating_add(r)))
         .map_or(Room::Unlimited, Room::Bytes);
+    let count = |state| accounts.iter().filter(|a| a.state == state).count();
     Ok(Loaded::Ready(Overview {
         replication_factor: status.replication_factor,
         under_replicated_files: status.under_replicated_files,
         last_scrub: status.last_scrub,
         storage_accounts: accounts.len(),
+        full_accounts: count(StorageAccountState::Full),
+        unavailable_accounts: count(StorageAccountState::Unavailable),
+        taken_over_accounts: count(StorageAccountState::TakenOver),
         room,
     }))
+}
+
+/// How long after the last Scrub a Scrub is overdue: the Instance Scrubs
+/// weekly, and a day more allows for when it was last checked.
+const SCRUB_OVERDUE: Duration = Duration::from_hours(8 * 24);
+
+/// Everything about the drive that needs the user, in words, as of `now`.
+#[must_use]
+pub fn attention(overview: &Overview, now: SystemTime) -> Vec<String> {
+    let mut said = Vec::new();
+    if overview.under_replicated_files > 0 {
+        said.push(format!(
+            "{}: Repair puts the missing Replicas back",
+            are(overview.under_replicated_files, "file", "Under-replicated")
+        ));
+    }
+    let accounts = [
+        (
+            overview.unavailable_accounts,
+            "Unavailable: their Replicas cannot be reached",
+        ),
+        (
+            overview.full_accounts,
+            "Full: new Replicas go to the others",
+        ),
+        (
+            overview.taken_over_accounts,
+            "Taken Over by another Instance: nothing more is written to it",
+        ),
+    ];
+    for (n, what) in accounts {
+        if n > 0 {
+            said.push(are(n as u64, "Storage Account", what));
+        }
+    }
+    match &overview.last_scrub {
+        None => said.push("The drive has never been Scrubbed".to_owned()),
+        Some(last) => {
+            let since = now.duration_since(last.at).unwrap_or_default();
+            if since > SCRUB_OVERDUE {
+                said.push(format!(
+                    "No Scrub for {} days: the Instance Scrubs weekly, so it may not be looking after the drive",
+                    since.as_secs() / 86_400
+                ));
+            }
+        }
+    }
+    said
+}
+
+/// `1 file is X`, `3 files are X`.
+fn are(n: u64, thing: &str, what: &str) -> String {
+    if n == 1 {
+        format!("1 {thing} is {what}")
+    } else {
+        format!("{n} {thing}s are {what}")
+    }
 }
