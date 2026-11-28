@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use dav_server::DavHandler;
+use dav_server::{DavConfig, DavHandler};
 use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock, SnapshotSchedule};
 
 use crate::admin::{self, Admin, Done, Failed};
@@ -77,8 +77,9 @@ pub fn serve(
     });
     ready()?;
     // Locks are enforced, and expire (ADR 0009).
+    let fs = DriveFs::new(Arc::clone(&instance), uploads);
     let dav = DavHandler::builder()
-        .filesystem(Box::new(DriveFs::new(Arc::clone(&instance), uploads)))
+        .filesystem(Box::new(fs.clone()))
         .locksystem(Box::new(ExpiringLocks::new()))
         .strip_prefix(DAV)
         .build_handler();
@@ -94,6 +95,7 @@ pub fn serve(
         .with_state(Arc::new(App {
             instance: Arc::clone(&instance),
             dav,
+            fs,
         }));
     listener.set_nonblocking(true)?;
     tokio::runtime::Builder::new_current_thread()
@@ -237,6 +239,8 @@ async fn stop_requested() {
 struct App {
     instance: Arc<Instance>,
     dav: DavHandler,
+    /// The filesystem `dav` serves, for requests that need it set up otherwise.
+    fs: DriveFs,
 }
 
 pub(crate) struct Instance {
@@ -461,11 +465,15 @@ async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
     if let Err(refused) = unlocked {
         return refused.into_response();
     }
-    app.dav
-        .handle(request)
-        .await
-        .map(axum::body::Body::new)
-        .into_response()
+    let whole_get =
+        request.method() == Method::GET && !request.headers().contains_key(header::RANGE);
+    let response = if whole_get {
+        let config = DavConfig::new().filesystem(Box::new(app.fs.for_a_whole_get()));
+        app.dav.handle_with(config, request).await
+    } else {
+        app.dav.handle(request).await
+    };
+    response.map(axum::body::Body::new).into_response()
 }
 
 /// Runs `work` on the unlocked drive, as the Device presenting `headers`.

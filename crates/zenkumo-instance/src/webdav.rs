@@ -34,6 +34,10 @@ pub(crate) struct DriveFs {
     instance: Arc<Instance>,
     /// Where uploads are kept until they end.
     uploads: Arc<PathBuf>,
+    /// Whether a Get fetches its first Chunk before answering, so a file
+    /// that cannot be read is refused with a status instead of cut off.
+    /// Not for a range read, which may never touch the first Chunk.
+    first_chunk_up_front: bool,
 }
 
 impl DriveFs {
@@ -41,7 +45,29 @@ impl DriveFs {
         DriveFs {
             instance,
             uploads: Arc::new(uploads),
+            first_chunk_up_front: false,
         }
+    }
+
+    /// The same drive, for a Get of the whole file.
+    pub(crate) fn for_a_whole_get(&self) -> DriveFs {
+        DriveFs {
+            first_chunk_up_front: true,
+            ..self.clone()
+        }
+    }
+
+    /// The plaintext of the Chunk of `file` that starts at `start`.
+    async fn fetch_chunk(&self, file: &Arc<PinnedFile>, start: u64) -> FsResult<Bytes> {
+        let file = Arc::clone(file);
+        let plain = self
+            .with_drive(move |drive| {
+                let mut plain = Vec::new();
+                drive.get_pinned(&file, start, CHUNK_SIZE as u64, &mut plain)?;
+                Ok(plain)
+            })
+            .await?;
+        Ok(Bytes::from(plain))
     }
 
     /// Runs `work` on the unlocked Drive, on a blocking thread.
@@ -90,6 +116,11 @@ fn fs_error(e: Error) -> FsError {
             FsError::Forbidden
         }
         Error::NoRoom { .. } => FsError::InsufficientStorage,
+        // A Storage Account the Instance relies on did not answer.
+        Error::ChunkUnavailable { .. } => {
+            eprintln!("zenkumo: {e}");
+            FsError::IsRemote
+        }
         e => {
             eprintln!("zenkumo: {e}");
             FsError::GeneralFailure
@@ -284,14 +315,20 @@ impl DriveFs {
         let Some(file) = file else {
             return Err(FsError::Forbidden);
         };
+        let file = Arc::new(file);
+        let chunk = if self.first_chunk_up_front && file.size() > 0 {
+            Some((0, self.fetch_chunk(&file, 0).await?))
+        } else {
+            None
+        };
         Ok(Box::new(Download {
             fs: self.clone(),
             path,
             meta: Meta(stat),
             size: file.size(),
-            file: Arc::new(file),
+            file,
             position: 0,
-            chunk: None,
+            chunk,
         }))
     }
 }
@@ -460,16 +497,8 @@ impl DavFile for Download {
             let start = self.position / C * C;
             let cached = matches!(&self.chunk, Some((at, _)) if *at == start);
             if !cached {
-                let file = Arc::clone(&self.file);
-                let plain = self
-                    .fs
-                    .with_drive(move |drive| {
-                        let mut plain = Vec::new();
-                        drive.get_pinned(&file, start, C, &mut plain)?;
-                        Ok(plain)
-                    })
-                    .await?;
-                self.chunk = Some((start, Bytes::from(plain)));
+                let plain = self.fs.fetch_chunk(&self.file, start).await?;
+                self.chunk = Some((start, plain));
             }
             let (_, plain) = self.chunk.as_ref().ok_or(FsError::GeneralFailure)?;
             let from =

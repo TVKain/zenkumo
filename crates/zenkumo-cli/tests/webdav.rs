@@ -688,3 +688,18 @@ fn a_path_that_is_not_utf8_is_refused() {
     assert_eq!(dav.get("/%FF").status, 403);
     assert_eq!(dav.ls("/"), Vec::<String>::new());
 }
+
+#[test]
+fn a_get_of_a_file_no_storage_account_can_serve_fails_with_bad_gateway() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, token) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&token));
+    assert_eq!(dav.put("/f", b"on the disk").status, 201);
+    std::fs::rename(tmp.path().join("blobs"), tmp.path().join("away")).unwrap();
+
+    // Answered before any of the file is sent, so the client is told why
+    // rather than seeing the download cut off.
+    assert_eq!(dav.get("/f").status, 502);
+    std::fs::rename(tmp.path().join("away"), tmp.path().join("blobs")).unwrap();
+    assert_eq!(dav.get("/f").body, b"on the disk");
+}
