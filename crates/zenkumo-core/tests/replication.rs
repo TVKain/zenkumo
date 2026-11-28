@@ -39,6 +39,29 @@ fn placement_prefers_a_different_provider_over_a_second_account_on_the_same_one(
 }
 
 #[test]
+fn chunks_go_where_there_is_the_most_room_so_the_drive_fills_up_evenly() {
+    // #116: taken in the order they were added, a and b filled up while c
+    // stayed empty, and the drive refused Puts with most of its Room left.
+    let mut f = Fixture::new(2);
+    for (name, blobs) in [("a", 2), ("b", 2), ("c", 4)] {
+        add_capped(&mut f, name, blobs * FULL_BLOB);
+    }
+    let one_chunk = vec![7u8; CHUNK_SIZE];
+    for i in 0..4 {
+        f.drive.put(&format!("/f{i}"), &one_chunk[..]).unwrap();
+    }
+
+    assert_eq!(
+        [f.blobs("a").len(), f.blobs("b").len(), f.blobs("c").len()],
+        [2, 2, 4]
+    );
+    assert!(matches!(
+        f.drive.put("/one-too-many", &one_chunk[..]),
+        Err(Error::NoRoom { .. })
+    ));
+}
+
+#[test]
 fn replicas_share_a_provider_when_no_other_provider_has_room() {
     let mut f = Fixture::new(2);
     f.add_fake("alpha-1", FakeKind::Alpha);
@@ -103,6 +126,12 @@ fn a_put_that_runs_out_of_room_part_way_leaves_no_file_and_no_chunks() {
 }
 
 /// Two accounts with the same 2-Chunk file on both; returns its content.
+/// A local-dir account whose Room is `cap`, not the whole disk's free space.
+fn add_capped(f: &mut Fixture, name: &str, cap: u64) {
+    let login = Login::LocalDir { path: f.dir(name) };
+    f.add(NewStorageAccount::new(name, login).capacity_cap(cap));
+}
+
 fn replicated_file(f: &mut Fixture) -> Vec<u8> {
     f.add_local("a");
     f.add_local("b");
@@ -203,7 +232,8 @@ impl std::io::Read for HookedReader {
 fn free_space_that_shrinks_after_placement_sends_the_chunk_elsewhere() {
     let mut f = Fixture::new(1);
     f.add_fake("shrinking", FakeKind::Alpha);
-    f.add_local("b");
+    add_capped(&mut f, "b", 10 * FULL_BLOB);
+    // The most Room, so the first Chunk goes there.
     f.set_free_space("shrinking", 100 * FULL_BLOB);
     let data = content(2);
     let free_space = free_space_file(&f.dir("shrinking"));
@@ -228,7 +258,7 @@ fn the_reserve_keeps_an_account_full_until_room_frees_up() {
         kind: FakeKind::Alpha,
     };
     f.add(NewStorageAccount::new("shared", login).reserve(5_000));
-    f.add_local("b");
+    add_capped(&mut f, "b", 2 * FULL_BLOB);
     // Free space for a whole Chunk, but not once the Reserve is left free.
     f.set_free_space("shared", FULL_BLOB + 1_000);
     assert_eq!(f.state("shared"), StorageAccountState::Full);
@@ -236,8 +266,8 @@ fn the_reserve_keeps_an_account_full_until_room_frees_up() {
     assert_eq!(f.blobs("shared").len(), 0);
     assert_eq!(f.blobs("b").len(), 1);
 
-    // The user frees space on their account.
-    f.set_free_space("shared", FULL_BLOB + 5_000);
+    // The user frees space on their account, more than b has.
+    f.set_free_space("shared", 10 * FULL_BLOB + 5_000);
     assert_eq!(f.state("shared"), StorageAccountState::Available);
     f.drive.put("/g", &content(1)[..]).unwrap();
     assert_eq!(f.blobs("shared").len(), 1);

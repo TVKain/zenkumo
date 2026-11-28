@@ -6,6 +6,7 @@ pub mod passphrase;
 pub mod pinned;
 pub mod snapshots;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -150,9 +151,11 @@ impl PlacementTarget<'_> {
 
 /// Picks more Storage Accounts for one Chunk's Replicas, so that with the
 /// `placed` ones there are up to `needed`; fewer if that is all there is.
-/// Accounts are taken in order, preferring Providers this Chunk has no
-/// Replica on yet. Each pick's Owner Marker is checked, so a takeover
-/// mid-Put stops writes at once.
+/// Providers this Chunk has no Replica on yet come first, and among those
+/// the accounts with the most Room, so the drive fills up evenly rather
+/// than running out on a few accounts while others stay empty (#116).
+/// Each pick's Owner Marker is checked, so a takeover mid-Put stops
+/// writes at once.
 fn choose_replica_targets(
     targets: &mut [PlacementTarget<'_>],
     needed: usize,
@@ -163,13 +166,22 @@ fn choose_replica_targets(
         .iter()
         .map(|&i| targets[i].account.provider_id())
         .collect();
-    spread_over_providers(
-        targets,
+    let mut by_room: Vec<(usize, &'static str)> = (0..targets.len())
+        .map(|i| (i, targets[i].account.provider_id()))
+        .collect();
+    // Stable, so accounts with equal Room keep the order they were added in.
+    by_room.sort_by_key(|&(i, _)| Reverse(targets[i].room.unwrap_or(u64::MAX)));
+    let picked = spread_over_providers(
+        &mut by_room,
         needed.saturating_sub(placed.len()),
         &mut used_providers,
-        |target| target.account.provider_id(),
-        |i, target| target.has_room() && !placed.contains(&i) && target.still_ours(instance_id),
-    )
+        |&(_, provider)| provider,
+        |_, &mut (i, _)| {
+            let target = &mut targets[i];
+            target.has_room() && !placed.contains(&i) && target.still_ours(instance_id)
+        },
+    );
+    picked.into_iter().map(|j| by_room[j].0).collect()
 }
 
 /// Picks up to `want` of `candidates`, in order, first taking only those on
