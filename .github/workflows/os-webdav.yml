@@ -1,0 +1,63 @@
+name: OS WebDAV clients
+
+# The WebDAV clients built into macOS (Finder's) and Windows (Explorer's)
+# against an Instance on the same runner (#74). Kept out of CI's gate:
+# these clients are slow, and the OS images change under us.
+
+on:
+  pull_request:
+    paths:
+      - crates/zenkumo-core/src/**
+      - crates/zenkumo-instance/**
+      - .github/scripts/os-dav-instance.sh
+      - .github/scripts/macos-webdav-test.sh
+      - .github/scripts/windows-webdav-test.ps1
+      - .github/scripts/windows-vm-webdav-test.sh
+      - .github/workflows/os-webdav.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/zenkumo-core/src/**
+      - crates/zenkumo-instance/**
+      - .github/scripts/os-dav-instance.sh
+      - .github/scripts/macos-webdav-test.sh
+      - .github/scripts/windows-webdav-test.ps1
+      - .github/scripts/windows-vm-webdav-test.sh
+      - .github/workflows/os-webdav.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (mount_webdav, as Finder)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --bin zenkumo
+      - run: .github/scripts/macos-webdav-test.sh target/debug/zenkumo
+
+  # GitHub's Windows runners are Windows Server, where the WebClient service
+  # needs a reboot to install. Desktop Windows comes with it, so a Linux
+  # runner boots Windows 11 under KVM.
+  windows:
+    name: Windows 11 VM (WebClient, as Explorer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --bin zenkumo
+      - name: KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: .github/scripts/windows-vm-webdav-test.sh target/debug/zenkumo
