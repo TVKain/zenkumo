@@ -141,6 +141,29 @@ impl Client {
         Ok(())
     }
 
+    /// Moves the file or folder at `from` to `to`, which renames it when
+    /// both are in one folder. Something already at `to` is replaced when
+    /// `replace` is set, and otherwise refused.
+    pub fn move_to(&self, from: &str, to: &str, replace: bool) -> Result<(), ClientError> {
+        let mv = Method::from_bytes(b"MOVE").map_err(|e| self.garbled(e.to_string()))?;
+        let request = Request::builder()
+            .method(mv)
+            .uri(self.dav_url(from, false))
+            .header("Authorization", self.authorization())
+            .header("Destination", self.dav_url(to, false))
+            .header("Overwrite", if replace { "T" } else { "F" })
+            .body(())
+            .map_err(|_| ClientError::BadUrl {
+                url: self.url.clone(),
+            })?;
+        match self.patient.run(request) {
+            Ok(r) if r.status() == StatusCode::PRECONDITION_FAILED => {
+                Err(ClientError::AlreadyThere(to.to_owned()))
+            }
+            answer => self.dav_answer(answer, from).map(drop),
+        }
+    }
+
     /// What is in the folder at `folder`, such as `/` or `/Photos`, in no
     /// particular order.
     pub fn list(&self, folder: &str) -> Result<Vec<Entry>, ClientError> {

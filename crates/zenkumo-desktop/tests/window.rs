@@ -1354,3 +1354,142 @@ async fn a_cancelled_upload_leaves_nothing_on_the_drive(cx: &mut TestAppContext)
         .collect();
     assert!(!names.contains(&"huge.bin".to_owned()), "{names:?}");
 }
+
+/// Types into whatever has the keyboard, as it is.
+fn type_text(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
+    cx.update_window(window, |_, window, cx| window.input(text, cx))
+        .unwrap();
+}
+
+fn right_click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(id, cx);
+    })
+    .unwrap();
+}
+
+/// The names in `folder` on the drive, sorted.
+fn names_on(instance: &Instance, folder: &str) -> Vec<String> {
+    let mut names: Vec<_> = instance
+        .client()
+        .list(folder)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[gpui_kit::test]
+async fn a_new_folder_is_made_in_the_folder_shown(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+    double_click(cx, window, "entry-Photos");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+
+    // A name already there is said in the dialog, which stays open.
+    click(cx, window, "new-folder");
+    wait_for_id(cx, window, "new-folder-name").await;
+    type_text(cx, window, "Summer");
+    click(cx, window, "create-folder");
+    wait_for_label(cx, window, "new-folder-error", |l| {
+        l == "\u{201c}Summer\u{201d} is already in this folder"
+    })
+    .await;
+
+    type_into(cx, window, "new-folder-name", " 2026");
+    click(cx, window, "create-folder");
+    wait_for_id(cx, window, "entry-Summer 2026").await;
+    assert!(!exists(cx, window, "new-folder-name"));
+    assert!(is_selected(cx, window, "entry-Summer 2026"));
+    assert_eq!(
+        names_on(&instance, "/Photos"),
+        ["Summer", "Summer 2026", "beach.jpg"]
+    );
+}
+
+#[gpui_kit::test]
+async fn f2_renames_the_selected_row_in_place(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    click(cx, window, "entry-notes.txt");
+    press(cx, window, "f2");
+    wait_for_id(cx, window, "rename-input").await;
+    // The name is chosen without its extension, so typing keeps it.
+    type_text(cx, window, "todo");
+    press(cx, window, "enter");
+
+    wait_for_id(cx, window, "entry-todo.txt").await;
+    assert!(!exists(cx, window, "entry-notes.txt"));
+    assert!(!exists(cx, window, "rename-input"));
+    assert!(is_selected(cx, window, "entry-todo.txt"));
+    assert_eq!(on_drive(&instance, "/todo.txt"), b"hello");
+}
+
+#[gpui_kit::test]
+async fn a_rename_from_the_row_menu_can_be_cancelled_and_refuses_a_name_already_there(
+    cx: &mut TestAppContext,
+) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Empty").await;
+
+    right_click(cx, window, "entry-Empty");
+    wait_for_id(cx, window, "popup-menu").await;
+    pick(cx, window, 1);
+    wait_for_id(cx, window, "rename-input").await;
+    type_text(cx, window, "Changed");
+    press(cx, window, "escape");
+    wait_for_gone(cx, window, "rename-input").await;
+    assert!(exists(cx, window, "entry-Empty"));
+
+    // A folder's whole name is chosen.
+    press(cx, window, "f2");
+    wait_for_id(cx, window, "rename-input").await;
+    type_text(cx, window, "Photos");
+    press(cx, window, "enter");
+    wait_for_label(cx, window, "files-problem", |l| {
+        l.contains("\u{201c}Photos\u{201d} is already in this folder")
+    })
+    .await;
+    assert!(exists(cx, window, "entry-Empty"));
+    assert_eq!(
+        names_on(&instance, "/"),
+        ["Empty", "Photos", "big.bin", "notes.txt"]
+    );
+}
+
+#[gpui_kit::test]
+async fn deleting_asks_first_and_says_the_drive_has_no_trash(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    click(cx, window, "entry-notes.txt");
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    click_with(cx, window, "entry-Photos", ctrl);
+    click(cx, window, "delete");
+    wait_for_id(cx, window, "delete-warning").await;
+    assert_eq!(
+        label(cx, window, "delete-warning"),
+        "Delete 2 items, including 1 folder and everything in it? The drive has no trash, so this cannot be undone."
+    );
+    click(cx, window, "keep");
+    wait_for_gone(cx, window, "delete-warning").await;
+    assert_eq!(
+        names_on(&instance, "/"),
+        ["Empty", "Photos", "big.bin", "notes.txt"]
+    );
+
+    press(cx, window, "delete");
+    wait_for_id(cx, window, "delete-warning").await;
+    click(cx, window, "confirm-delete");
+    wait_for_gone(cx, window, "entry-Photos").await;
+    assert!(!exists(cx, window, "entry-notes.txt"));
+    assert_eq!(names_on(&instance, "/"), ["Empty", "big.bin"]);
+}

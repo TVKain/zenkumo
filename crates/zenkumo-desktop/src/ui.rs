@@ -27,6 +27,7 @@ mod accounts_page;
 mod devices_page;
 mod drive_mount;
 mod files_page;
+mod manage;
 mod notice;
 mod settings_page;
 mod transfers_panel;
@@ -192,6 +193,8 @@ pub struct ZenkumoApp {
     focus: FocusHandle,
     /// The Files page's list, for its keys.
     files_focus: FocusHandle,
+    /// The New folder dialog, while it is open.
+    naming: Option<manage::NewFolder>,
     /// The downloads of this run, and the panel that shows them.
     transfers: transfers_panel::TransferPanel,
 }
@@ -220,6 +223,7 @@ impl ZenkumoApp {
             token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
+            naming: None,
             transfers: transfers_panel::TransferPanel::default(),
         };
         let this = cx.entity().downgrade();

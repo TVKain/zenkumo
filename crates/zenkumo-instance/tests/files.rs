@@ -1,4 +1,5 @@
-//! A Device lists, reads and writes the Virtual Drive through its Client
+//! A Device lists, reads, writes and moves the Virtual Drive through its
+//! Client (#163, #164, #165, #166).
 //! (#163, #164, #165).
 
 use std::net::TcpListener;
@@ -267,4 +268,44 @@ fn a_file_or_a_whole_folder_is_deleted() {
     assert_eq!(names(&client.list("/").unwrap()), []);
     let error = client.delete("/notes.txt").unwrap_err();
     assert!(matches!(error, ClientError::NotFound(_)), "{error:?}");
+}
+
+#[test]
+fn a_file_or_a_folder_is_renamed_with_what_is_in_it() {
+    let (_dir, client) = instance_with(
+        &["/Photos", "/Photos/Summer"],
+        &[("/notes.txt", b"hello"), ("/Photos/Summer/sea.jpg", b"waves")],
+    );
+
+    client.move_to("/notes.txt", "/todo é.txt", false).unwrap();
+    client.move_to("/Photos", "/Ảnh", false).unwrap();
+    assert_eq!(
+        names(&client.list("/").unwrap()),
+        [("todo é.txt", Kind::File), ("Ảnh", Kind::Folder)]
+    );
+    assert_eq!(read_all(&client, "/todo é.txt"), b"hello");
+    assert_eq!(read_all(&client, "/Ảnh/Summer/sea.jpg"), b"waves");
+}
+
+#[test]
+fn a_move_onto_a_name_already_there_is_refused_unless_it_replaces() {
+    let (_dir, client) = instance_with(
+        &["/Photos"],
+        &[("/notes.txt", b"new"), ("/Photos/notes.txt", b"old")],
+    );
+
+    let error = client
+        .move_to("/notes.txt", "/Photos/notes.txt", false)
+        .unwrap_err();
+    assert!(
+        matches!(&error, ClientError::AlreadyThere(path) if path == "/Photos/notes.txt"),
+        "{error:?}"
+    );
+    assert_eq!(read_all(&client, "/Photos/notes.txt"), b"old");
+
+    client
+        .move_to("/notes.txt", "/Photos/notes.txt", true)
+        .unwrap();
+    assert_eq!(read_all(&client, "/Photos/notes.txt"), b"new");
+    assert_eq!(names(&client.list("/").unwrap()), [("Photos", Kind::Folder)]);
 }
