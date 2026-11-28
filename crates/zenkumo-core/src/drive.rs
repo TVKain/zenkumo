@@ -256,8 +256,6 @@ impl Drive {
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
         let mut drive = Drive::over(catalog, key)?;
-        // Puts the last Instance never finished, or a snapshot caught.
-        drive.catalog.remove_unfinished_puts()?;
         drive.resume_owed_snapshot()?;
         if drive.take_over_pending_storage_accounts()? {
             // Their old Instance's snapshots are gone; give them this one's.
@@ -267,7 +265,10 @@ impl Drive {
     }
 
     /// The Virtual Drive kept by `catalog`, unlocked with `key`.
-    fn over(catalog: Catalog, key: MasterKey) -> Result<Drive> {
+    fn over(mut catalog: Catalog, key: MasterKey) -> Result<Drive> {
+        // Puts an Instance never finished, as after a crash, or that a
+        // restored snapshot caught under way.
+        catalog.remove_unfinished_puts()?;
         Ok(Drive {
             instance_id: catalog.instance_id()?,
             accounts: accounts::load(&catalog, &key)?,
