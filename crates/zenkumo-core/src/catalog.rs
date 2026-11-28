@@ -607,36 +607,84 @@ impl Catalog {
         Ok(())
     }
 
-    /// Records `path` as consisting of `chunks`, replacing any existing file
+    /// Records an unfinished Put as an empty file at `put_path`, a path no
+    /// file can have, and returns its ID.
+    pub fn begin_put(&self, put_path: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO files (path, size, modified) VALUES (?1, 0, ?2)",
+            params![put_path, now_millis()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Adds `chunk` to the unfinished Put `file_id` as Chunk `idx`, claiming
+    /// its blobs, and makes the file `size` bytes long.
+    pub fn add_put_chunk(
+        &mut self,
+        file_id: i64,
+        idx: usize,
+        chunk: &NewChunk,
+        size: u64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
+            params![chunk.id, file_id, idx],
+        )?;
+        for &account_id in &chunk.storage_account_ids {
+            let replica = ReplicaRef {
+                chunk_id: &chunk.id,
+                account_id,
+            };
+            claim_blob(&tx, replica, chunk.stored_size)?;
+        }
+        tx.execute(
+            "UPDATE files SET size = ?2 WHERE id = ?1",
+            params![file_id, size],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Gives the unfinished Put `file_id` its `path`, replacing any file
     /// there; the replaced file's blobs become garbage.
-    pub fn put_file(&mut self, path: &str, size: u64, chunks: &[NewChunk]) -> Result<()> {
+    pub fn finish_put(&mut self, file_id: i64, path: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         check_can_hold_file(&tx, path)?;
         remove_file_in(&tx, path)?;
         make_ancestors(&tx, path)?;
         tx.execute(
-            "INSERT INTO files (path, size, modified) VALUES (?1, ?2, ?3)",
-            params![path, size, now_millis()],
+            "UPDATE files SET path = ?2, modified = ?3 WHERE id = ?1",
+            params![file_id, path, now_millis()],
         )?;
-        let file_id = tx.last_insert_rowid();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO chunks (id, file_id, idx) VALUES (?1, ?2, ?3)",
-                params![chunk.id, file_id, idx],
-            )?;
-            for &account_id in &chunk.storage_account_ids {
-                let replica = ReplicaRef {
-                    chunk_id: &chunk.id,
-                    account_id,
-                };
-                claim_blob(&tx, replica, chunk.stored_size)?;
-            }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes the unfinished Put `file_id`, moving its blobs to garbage.
+    pub fn remove_put(&mut self, file_id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        remove_file_id(&tx, file_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes every unfinished Put, as after a crash or a restore.
+    pub fn remove_unfinished_puts(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM files WHERE substr(path, 1, 1) != '/'")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for id in ids {
+            remove_file_id(&tx, id)?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Fails like `put_file` would, without changing anything.
+    /// Fails like `finish_put` would, without changing anything.
     pub fn check_can_hold_file(&self, path: &str) -> Result<()> {
         check_can_hold_file(&self.conn, path)
     }
@@ -850,7 +898,7 @@ impl Catalog {
     }
 
     /// Records a blob about to be uploaded as garbage, so it is cleaned up
-    /// unless `put_file` later claims it.
+    /// unless `add_put_chunk` later claims it.
     pub fn expect_blob(&self, blob_id: &str, storage_account_id: i64) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO garbage (blob_id, account_id) VALUES (?1, ?2)",
@@ -1052,6 +1100,12 @@ fn remove_file_in(tx: &Transaction, path: &str) -> Result<bool> {
     else {
         return Ok(false);
     };
+    remove_file_id(tx, file_id)?;
+    Ok(true)
+}
+
+/// Removes the file `file_id`, moving its blobs to garbage.
+fn remove_file_id(tx: &Transaction, file_id: i64) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
          SELECT r.chunk_id, r.account_id, r.locator FROM chunks c JOIN replicas r ON r.chunk_id = c.id
@@ -1059,5 +1113,5 @@ fn remove_file_in(tx: &Transaction, path: &str) -> Result<bool> {
         [file_id],
     )?;
     tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
-    Ok(true)
+    Ok(())
 }

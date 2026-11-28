@@ -3,8 +3,9 @@
 //!
 //! A Put is written to an unnamed temporary file in the Instance's home as
 //! it arrives (not the system temp folder, which in a container is not on
-//! the volume, #77), and stored
-//! in the Virtual Drive only when the upload ends. Being unnamed, it is gone
+//! the volume, #77), and stored in the Virtual Drive only when the upload
+//! ends, a Chunk at a time so other requests are served meanwhile (#118).
+//! Being unnamed, it is gone
 //! once closed, even if the Instance crashes. The Put completes once every
 //! Chunk is fully replicated, or fails and leaves no file. A Get fetches
 //! one Chunk at a time, only those covering what the client reads, so a
@@ -12,7 +13,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -69,6 +70,36 @@ impl DriveFs {
             })
             .await?;
         Ok(Bytes::from(plain))
+    }
+
+    /// Stores the upload in `spool` at `path`, taking the Drive a Chunk at
+    /// a time, so other requests are served between Chunks instead of
+    /// waiting for all of it (#118).
+    async fn store(&self, path: String, mut spool: File) -> FsResult<()> {
+        let mut put = self.with_drive(move |drive| drive.begin_put(&path)).await?;
+        spool.rewind().map_err(|e| io_error(&e))?;
+        loop {
+            let (back, plain) = tokio::task::spawn_blocking(move || {
+                let mut plain = Vec::with_capacity(CHUNK_SIZE);
+                (&mut spool)
+                    .take(CHUNK_SIZE as u64)
+                    .read_to_end(&mut plain)
+                    .map(|_| (spool, plain))
+            })
+            .await
+            .map_err(|_| FsError::GeneralFailure)?
+            .map_err(|e| io_error(&e))?;
+            spool = back;
+            let last = plain.len() < CHUNK_SIZE;
+            if !plain.is_empty() {
+                put = self
+                    .with_drive(move |drive| drive.put_chunk(put, &plain))
+                    .await?;
+            }
+            if last {
+                return self.with_drive(move |drive| drive.finish_put(put)).await;
+            }
+        }
     }
 
     /// Runs `work` on the unlocked Drive, on a blocking thread.
@@ -224,18 +255,20 @@ impl DavFileSystem for DriveFs {
     }
 
     /// Copies one file: a COPY of a folder is made of these, folder by
-    /// folder. A Chunk belongs to one file, so the copy is read back and
-    /// Put again, through a spool kept where uploads are.
+    /// folder. A Chunk belongs to one file, so the copy reads each Chunk
+    /// back and Puts it again, taking the Drive a Chunk at a time (#118).
     fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             let (from, to) = (drive_path(from)?, drive_path(to)?);
-            let mut spool = tempfile::tempfile_in(&*self.uploads).map_err(|e| io_error(&e))?;
-            self.with_drive(move |drive| {
-                drive.get(&from, &mut spool)?;
-                spool.rewind()?;
-                drive.put(&to, spool)
-            })
-            .await
+            let file = Arc::new(self.with_drive(move |drive| drive.pin(&from)).await?);
+            let mut put = self.with_drive(move |drive| drive.begin_put(&to)).await?;
+            for start in (0..file.size()).step_by(CHUNK_SIZE) {
+                let plain = self.fetch_chunk(&file, start).await?;
+                put = self
+                    .with_drive(move |drive| drive.put_chunk(put, &plain))
+                    .await?;
+            }
+            self.with_drive(move |drive| drive.finish_put(put)).await
         }
         .boxed()
     }
@@ -454,14 +487,10 @@ impl DavFile for Upload {
 
     fn flush(&'_ mut self) -> FsFuture<'_, ()> {
         async move {
-            let Some(mut spool) = self.spool.take() else {
+            let Some(spool) = self.spool.take() else {
                 return Ok(());
             };
-            spool.rewind().map_err(|e| io_error(&e))?;
-            let path = self.path.clone();
-            self.fs
-                .with_drive(move |drive| drive.put(&path, spool))
-                .await
+            self.fs.store(self.path.clone(), spool).await
         }
         .boxed()
     }
