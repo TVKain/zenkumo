@@ -47,6 +47,12 @@ pub const BLOB_OVERHEAD: usize = 1 + NONCE_LEN + TAG_LEN;
 /// any [`KdfCost`].
 const MAX_M_COST: u32 = 1024 * 1024;
 
+/// The most passes over that memory it may be asked to make: likewise.
+const MAX_T_COST: u32 = 64;
+
+/// The most lanes it may be asked to use: likewise.
+const MAX_P_COST: u32 = 16;
+
 /// How expensive deriving a key from the Passphrase is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KdfCost {
@@ -136,10 +142,13 @@ impl MasterKey {
     /// Unlocks a stored Master Key; a wrong Passphrase fails cleanly.
     pub fn unlock(passphrase: &str, locked: &LockedMasterKey) -> Result<MasterKey> {
         // The costs come from disk; refuse any no Zenkumo drive was made
-        // with rather than try to allocate whatever a corrupt value asks.
-        if locked.kdf.memory_kib > MAX_M_COST {
+        // with rather than spend whatever memory or time a corrupt value asks.
+        if locked.kdf.memory_kib > MAX_M_COST
+            || locked.kdf.iterations > MAX_T_COST
+            || locked.kdf.parallelism > MAX_P_COST
+        {
             return Err(Error::CorruptCatalog(
-                "key-derivation memory cost is out of range".into(),
+                "key-derivation cost is out of range".into(),
             ));
         }
         let kek = derive(passphrase, &locked.salt, locked.kdf)?;
@@ -270,5 +279,33 @@ mod tests {
             MasterKey::unlock("pw", &locked),
             Err(Error::CorruptCatalog(_))
         ));
+    }
+
+    // Each would take hours or days to compute, rather than fail (#100).
+    #[test]
+    fn a_locked_master_key_asking_for_absurd_work_is_refused_at_once() {
+        let (_, locked) = MasterKey::generate("pw", KdfCost::Testing).unwrap();
+        for kdf in [
+            KdfParams {
+                iterations: u32::MAX,
+                ..locked.kdf
+            },
+            KdfParams {
+                parallelism: Params::MAX_P_COST,
+                memory_kib: MAX_M_COST,
+                ..locked.kdf
+            },
+        ] {
+            let started = std::time::Instant::now();
+            let refused = MasterKey::unlock(
+                "pw",
+                &LockedMasterKey {
+                    kdf,
+                    ..locked.clone()
+                },
+            );
+            assert!(matches!(refused, Err(Error::CorruptCatalog(_))), "{kdf:?}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
     }
 }
