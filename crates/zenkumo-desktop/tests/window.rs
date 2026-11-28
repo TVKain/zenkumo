@@ -199,11 +199,15 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     assert!(label(cx, window, "as-of").starts_with("As of "));
 
     relay.switch(&instance.address.url);
+    let clicked = std::time::Instant::now();
     click(cx, window, "retry");
-    cx.wait_for(window, POLL / 2, |window, _| {
+    cx.wait_for(window, POLL * 5, |window, _| {
         window.try_find("unreachable").is_none()
     })
     .await;
+    // Sooner than the next poll could have done it.
+    let took = clicked.elapsed();
+    assert!(took < POLL / 2, "Retry took {took:?}");
     assert!(!exists(cx, window, "as-of"));
 }
 
