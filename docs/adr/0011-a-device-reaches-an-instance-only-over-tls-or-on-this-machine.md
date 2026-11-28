@@ -1,0 +1,7 @@
+# A Device reaches an Instance only over TLS, or on this machine
+
+A Device sends its Device Token with every request, and the Passphrase when it unlocks, so the CLI refuses an `http://` Instance URL unless the Instance is on this machine (`localhost` or a loopback address). On a private network such as Tailscale, where plain HTTP is already encrypted, the user passes `--allow-plain-http` or sets `ZENKUMO_ALLOW_PLAIN_HTTP`. It is the same flag that lets the Instance serve plain HTTP beyond this machine (ADR 0007), so both sides say the same thing in the same words. We rejected warning and going on, because a warning on every command is soon ignored while the secrets still cross the network. We rejected trusting Tailscale's addresses without the flag, because that would guess at what is on the network.
+
+Over HTTPS, the Device trusts the system's certificates (the OS store on macOS and Windows, the system CA bundle or `SSL_CERT_FILE` on Linux), not only the public roots built into Zenkumo. A reverse proxy with a certificate from a private CA, such as Caddy's `tls internal` or a home-lab CA, then works once the user trusts that CA on the Device, the same way they would for a browser.
+
+A Device gives up on an Instance that does not connect within 10 seconds, or does not answer a quick request within 30. Administration such as a scrub may rightly run for hours, so it first makes a quick status request, which fails fast on a wrong or silent URL, and then waits as long as the command needs.

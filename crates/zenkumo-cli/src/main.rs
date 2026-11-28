@@ -27,6 +27,12 @@ struct Cli {
     /// `ZENKUMO_DEVICE_TOKEN` environment variable, or asked for.
     #[arg(long, global = true, env = "ZENKUMO_INSTANCE")]
     instance: Option<String>,
+    /// Use plain HTTP beyond this machine: to serve on such an address, or
+    /// to reach an Instance at an `http://` URL. Without TLS from a reverse
+    /// proxy or a private network such as Tailscale, anyone on the way can
+    /// read the files, the Device Token and the Passphrase.
+    #[arg(long, global = true, env = "ZENKUMO_ALLOW_PLAIN_HTTP")]
+    allow_plain_http: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -87,11 +93,6 @@ enum Command {
         /// Address to listen on.
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: SocketAddr,
-        /// Serve plain HTTP on an address beyond this machine. Without TLS
-        /// from a reverse proxy or a private network such as Tailscale,
-        /// anyone on the way can read the files and the Passphrase.
-        #[arg(long)]
-        allow_plain_http: bool,
         /// Unlock at startup with the Passphrase in this file, with no
         /// Device needed. Whoever takes the box then has every file.
         #[arg(long, env = "ZENKUMO_PASSPHRASE_FILE")]
@@ -254,12 +255,11 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     if let Some(url) = cli.instance {
-        return on_instance(&url, &cli.command);
+        return on_instance(&url, cli.allow_plain_http, &cli.command);
     }
     let home = home(cli.home)?;
     if let Command::Serve {
         listen,
-        allow_plain_http,
         passphrase_file,
         scrub_every,
         check_every,
@@ -273,7 +273,7 @@ fn run(cli: Cli) -> Result<()> {
         return serve(
             &home,
             listen,
-            allow_plain_http,
+            cli.allow_plain_http,
             passphrase_file.as_deref(),
             options,
         );
@@ -343,12 +343,14 @@ fn writes(command: &Command) -> bool {
 }
 
 /// Runs `command` on the Instance at `url`, from this Device.
-fn on_instance(url: &str, command: &Command) -> Result<()> {
+fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<()> {
+    // A wrong URL fails before the Device Token is asked for.
+    Client::check_url(url, allow_plain_http)?;
     let token = match std::env::var(DEVICE_TOKEN_ENV) {
         Ok(token) => token,
         Err(_) => rpassword::prompt_password("Device Token: ")?,
     };
-    let instance = Client::new(url, DeviceToken::new(token));
+    let instance = Client::new(url, DeviceToken::new(token), allow_plain_http)?;
     if let Some(request) = admin_request(command)? {
         return print_done(instance.admin(&request)?);
     }

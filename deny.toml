@@ -25,6 +25,7 @@ exceptions = [
   { crate = "option-ext", allow = ["MPL-2.0"] },
   # Mozilla's CA root list, as data; a permissive licence.
   { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+  { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [licenses.private]
