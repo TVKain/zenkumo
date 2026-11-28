@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod assets;
+pub mod devices;
 pub mod overview;
 pub mod remember;
 pub mod sign_in;

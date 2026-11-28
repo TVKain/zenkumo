@@ -35,6 +35,9 @@ fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
 /// How often the app looks at the Instance in these tests.
 const POLL: Duration = Duration::from_secs(2);
 
+/// How long a copied Device Token stays on the clipboard in these tests.
+const CLIPBOARD: Duration = Duration::from_secs(3);
+
 /// Remembers the Instance at `url`, with `instance`'s Device Token.
 fn remembered_at(instance: &Instance, url: &str) -> Remembered {
     let mut address = instance.address.clone();
@@ -65,7 +68,11 @@ fn open_polling(
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| ZenkumoApp::new(remembered, window, cx).polling_every(every))
+            cx.new(|cx| {
+                ZenkumoApp::new(remembered, window, cx)
+                    .polling_every(every)
+                    .clipboard_clears_after(CLIPBOARD)
+            })
         })
         .expect("open the window")
         .0
@@ -406,4 +413,113 @@ async fn an_edit_renames_the_storage_account(cx: &mut TestAppContext) {
 
     wait_for_id(cx, window, "account-b").await;
     assert!(!exists(cx, window, "account-a"));
+}
+
+async fn devices(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
+    let window = open(cx, remembered(instance, true));
+    wait_for_id(cx, window, "replication-factor").await;
+    cx.update_window(window, |_, window, cx| {
+        window.within("sidebar").click("0-2", cx);
+    })
+    .unwrap();
+    wait_for_id(cx, window, "device-laptop").await;
+    window
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+}
+
+#[gpui_kit::test]
+async fn the_devices_page_says_which_one_is_this_computer(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = devices(cx, &instance).await;
+    assert_eq!(label(cx, window, "device-laptop"), "laptop, this computer");
+}
+
+#[gpui_kit::test]
+async fn an_added_device_shows_its_token_once_to_copy(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = devices(cx, &instance).await;
+
+    click(cx, window, "add-device");
+    wait_for_id(cx, window, "device-name").await;
+    type_into(cx, window, "device-name", "phone");
+    click(cx, window, "save-device");
+    wait_for_id(cx, window, "new-device-token").await;
+    let token = label(cx, window, "new-device-token");
+    assert!(
+        zenkumo_desktop::sign_in::sign_in(&instance.address, &token).is_ok(),
+        "the token shown is phone's: {token:?}"
+    );
+
+    click(cx, window, "copy-token");
+    assert_eq!(clipboard(cx).as_deref(), Some(token.as_str()));
+    click(cx, window, "done-device");
+    wait_for_gone(cx, window, "new-device-token").await;
+    wait_for_id(cx, window, "device-phone").await;
+    assert_eq!(label(cx, window, "device-phone"), "phone");
+
+    cx.wait_for(window, PATIENCE, |_, cx| {
+        cx.read_from_clipboard().and_then(|c| c.text()) != Some(token.clone())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn closing_before_copying_the_token_asks_first(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = devices(cx, &instance).await;
+    click(cx, window, "add-device");
+    wait_for_id(cx, window, "device-name").await;
+    type_into(cx, window, "device-name", "phone");
+    click(cx, window, "save-device");
+    wait_for_id(cx, window, "new-device-token").await;
+
+    click(cx, window, "done-device");
+    wait_for_id(cx, window, "not-copied").await;
+    assert!(exists(cx, window, "new-device-token"), "still open");
+
+    click(cx, window, "close-anyway");
+    wait_for_gone(cx, window, "new-device-token").await;
+}
+
+#[gpui_kit::test]
+async fn a_taken_device_name_is_said_next_to_it(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = devices(cx, &instance).await;
+    click(cx, window, "add-device");
+    wait_for_id(cx, window, "device-name").await;
+    type_into(cx, window, "device-name", "laptop");
+    click(cx, window, "save-device");
+    wait_for_label(cx, window, "device-name-error", |l| l.contains("laptop")).await;
+}
+
+#[gpui_kit::test]
+async fn revoking_another_device_removes_it(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    zenkumo_desktop::devices::add(&instance.client(), "phone").unwrap();
+    let window = devices(cx, &instance).await;
+    wait_for_id(cx, window, "device-phone").await;
+
+    click(cx, window, "revoke-phone");
+    wait_for_id(cx, window, "confirm-revoke").await;
+    click(cx, window, "confirm-revoke");
+
+    wait_for_gone(cx, window, "device-phone").await;
+    assert!(exists(cx, window, "device-laptop"));
+}
+
+#[gpui_kit::test]
+async fn revoking_this_computer_signs_the_app_out(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = devices(cx, &instance).await;
+
+    click(cx, window, "revoke-laptop");
+    wait_for_label(cx, window, "revoke-warning", |l| l.contains("sign")).await;
+    click(cx, window, "confirm-revoke");
+
+    wait_for_id(cx, window, "address").await;
+    let settings = Settings::at(instance.dir.path().join("desktop.json"));
+    assert_eq!(settings.instance(), None);
 }
