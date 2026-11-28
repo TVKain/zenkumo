@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use zenkumo_core::{
-    DeviceToken, Drive, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount,
-    ReplicationFactor, Takeover,
+    DeviceToken, Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor,
+    Takeover,
 };
 use zenkumo_instance::files::{Entry, Kind};
 use zenkumo_instance::{Client, ClientError, Options, serve};
@@ -27,10 +27,9 @@ fn instance_with(folders: &[&str], files: &[(&str, &[u8])]) -> (tempfile::TempDi
     )
     .unwrap();
     let token = drive.add_device("laptop").unwrap().expose().to_owned();
-    let login = Login::Fake {
-        path: dir.path().join("account"),
-        kind: FakeKind::Alpha,
-    };
+    let account = dir.path().join("account");
+    std::fs::create_dir(&account).unwrap();
+    let login = Login::LocalDir { path: account };
     drive
         .add_storage_account(NewStorageAccount::new("a", login), Takeover::Refuse)
         .unwrap();
