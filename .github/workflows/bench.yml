@@ -1,23 +1,30 @@
 name: Bench
 
-# Large files and large drives (#78): a file of several GB and a drive of
-# 50,000 files, timed. The numbers are in the run's summary and kept as an
-# artifact, so a slowdown shows against earlier runs. CI runs the same
+# Large files and large drives (#78): throughput and latency for a file of
+# up to 20 GB through the CLI and over WebDAV, a drive of 50,000 files, and
+# a drive filled up across several capped Storage Accounts. The numbers go
+# in the run's summary beside the last run's, and are kept as an artifact.
+# Only a wrong result fails the run, not a slow one. CI runs the same
 # script small, so it keeps working.
 on:
   workflow_dispatch:
     inputs:
       big_file:
-        description: Size of the large file, as head -c takes it
-        default: 4G
+        description: Size of the large file, at most 20G (numfmt --from=iec, e.g. 4G)
+        default: 20G
       files:
         description: Files in the large drive
         default: "50000"
+      account_mib:
+        description: Capacity Cap of the smaller filled-up accounts, in MiB
+        default: "1024"
   schedule:
     - cron: "0 7 * * 1"
 
 permissions:
   contents: read
+  # To fetch the last run's numbers.
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,6 +33,7 @@ jobs:
   bench:
     name: bench
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -33,14 +41,35 @@ jobs:
       - run: cargo build --release --locked --bin zenkumo
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q rclone time
+          sudo apt-get install -y -q rclone time jq
+      - name: Room on the runner's larger disk
+        env:
+          BIG_FILE: ${{ inputs.big_file || '20G' }}
+        run: |
+          if [ "$(numfmt --from=iec "$BIG_FILE")" -gt "$(numfmt --from=iec 20G)" ]; then
+            echo "::error::the large file is at most 20G, not $BIG_FILE"
+            exit 1
+          fi
+          sudo mkdir -p /mnt/bench
+          sudo chown "$USER" /mnt/bench
+          df -h / /mnt
       - name: Bench
         env:
-          BIG_FILE: ${{ inputs.big_file || '4G' }}
+          BIG_FILE: ${{ inputs.big_file || '20G' }}
           FILES: ${{ inputs.files || '50000' }}
+          ACCOUNT_MIB: ${{ inputs.account_mib || '1024' }}
           RESULTS: bench.json
+          TMPDIR: /mnt/bench
+          # The summary gets the table with the last run's numbers instead.
+          GITHUB_STEP_SUMMARY: ""
         run: .github/scripts/bench.sh target/release/zenkumo
+      - name: Beside the last run
+        if: always() && hashFiles('bench.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/bench-compare.sh bench.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('bench.json') != ''
         with:
           name: bench-${{ github.sha }}
           path: bench.json

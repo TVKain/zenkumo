@@ -157,7 +157,10 @@ jobs:
       - name: Bench, small
         env:
           BIG_FILE: 128M
+          CONCURRENT: 256M
+          RANGES: "20"
           FILES: "1000"
+          ACCOUNT_MIB: "64"
           RESULTS: /dev/null
         run: |
           sudo apt-get install -y -q time
