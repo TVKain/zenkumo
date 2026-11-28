@@ -164,6 +164,51 @@ fn usage_is_reported_per_storage_account() {
 }
 
 #[test]
+fn usage_follows_every_change_to_the_drive() {
+    let f = Fixture::new();
+    let home = f.path("home");
+    let mut drive = new_drive(&home);
+    drive
+        .add_storage_account(local("disk", &f.path("a")), Takeover::Refuse)
+        .unwrap();
+    let usage = |drive: &Drive| {
+        let disk = &drive.storage_accounts().unwrap()[0];
+        (disk.replicas, disk.used_bytes)
+    };
+    // Each blob carries 41 bytes on top of its content.
+    drive.put("/docs/a", &[7u8; 1000][..]).unwrap();
+    drive.put("/docs/b", &[7u8; 500][..]).unwrap();
+    drive.put("/c", &[7u8; 100][..]).unwrap();
+    assert_eq!(usage(&drive), (3, 1600 + 3 * 41));
+
+    // Replaced by a smaller file.
+    drive.put("/docs/a", &[7u8; 10][..]).unwrap();
+    assert_eq!(usage(&drive), (3, 610 + 3 * 41));
+    drive.mv("/docs", "/papers").unwrap();
+    assert_eq!(usage(&drive), (3, 610 + 3 * 41));
+    // A folder and everything in it.
+    drive.rm("/papers").unwrap();
+    assert_eq!(usage(&drive), (1, 100 + 41));
+
+    drop(drive);
+    let mut drive = reopen(&home);
+    assert_eq!(usage(&drive), (1, 100 + 41));
+    drive.put("/d", &[7u8; 200][..]).unwrap();
+    drop(drive);
+    // A Catalog restored from its snapshot counts the same.
+    std::fs::remove_dir_all(&home).unwrap();
+    let (drive, _) = Drive::restore(
+        &home,
+        &zenkumo_core::RestoreOptions {
+            passphrase: PASSPHRASE.into(),
+            login: Login::LocalDir { path: f.path("a") },
+        },
+    )
+    .unwrap();
+    assert_eq!(usage(&drive), (2, 300 + 2 * 41));
+}
+
+#[test]
 fn chunks_go_elsewhere_once_a_capacity_cap_is_reached() {
     let f = Fixture::new();
     let mut drive = new_drive(&f.path("home"));

@@ -13,7 +13,7 @@ use crate::provider::Locator;
 use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -31,7 +31,11 @@ CREATE TABLE storage_accounts (
     capacity_cap INTEGER,
     reserve      INTEGER NOT NULL,
     -- Declared permanently gone by the user; it holds no Replicas.
-    lost         INTEGER NOT NULL DEFAULT 0
+    lost         INTEGER NOT NULL DEFAULT 0,
+    -- The Replicas it holds, and the bytes they occupy: kept by the
+    -- triggers below, so finding room needs no scan of every Replica.
+    replicas     INTEGER NOT NULL DEFAULT 0,
+    used_bytes   INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE files (
     id       INTEGER PRIMARY KEY,
@@ -63,6 +67,21 @@ CREATE TABLE replicas (
     locator    TEXT,
     PRIMARY KEY (chunk_id, account_id)
 );
+-- They also fire for the Replicas a deleted Chunk takes with it.
+CREATE TRIGGER replica_added AFTER INSERT ON replicas BEGIN
+    UPDATE storage_accounts SET replicas = replicas + 1, used_bytes = used_bytes + NEW.size
+    WHERE id = NEW.account_id;
+END;
+CREATE TRIGGER replica_removed AFTER DELETE ON replicas BEGIN
+    UPDATE storage_accounts SET replicas = replicas - 1, used_bytes = used_bytes - OLD.size
+    WHERE id = OLD.account_id;
+END;
+CREATE TRIGGER replica_changed AFTER UPDATE OF account_id, size ON replicas BEGIN
+    UPDATE storage_accounts SET replicas = replicas - 1, used_bytes = used_bytes - OLD.size
+    WHERE id = OLD.account_id;
+    UPDATE storage_accounts SET replicas = replicas + 1, used_bytes = used_bytes + NEW.size
+    WHERE id = NEW.account_id;
+END;
 -- Blobs no Chunk refers to, waiting to be deleted from their Storage Account.
 -- A blob is recorded here before it is uploaded and claimed by the transaction
 -- that records its Chunk; replaced or deleted files' blobs are recorded in the
@@ -516,7 +535,7 @@ impl Catalog {
 
     pub fn storage_account_usage(&self, id: i64) -> Result<StorageAccountUsage> {
         Ok(self.conn.query_row(
-            "SELECT coalesce(sum(size), 0), count(*) FROM replicas WHERE account_id = ?1",
+            "SELECT used_bytes, replicas FROM storage_accounts WHERE id = ?1",
             [id],
             |r| {
                 Ok(StorageAccountUsage {
