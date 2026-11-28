@@ -6,6 +6,7 @@ pub mod assets;
 pub mod devices;
 pub mod overview;
 pub mod remember;
+pub mod settings;
 pub mod sign_in;
 pub mod ui;
 pub mod words;

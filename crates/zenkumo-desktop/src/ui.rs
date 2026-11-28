@@ -23,6 +23,7 @@ use crate::words::{ago, size};
 
 mod accounts_page;
 mod devices_page;
+mod settings_page;
 
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,8 @@ struct Main {
     devices: Option<Devices>,
     /// Why the Devices could not be loaded, or the last revoke failed.
     device_problem: Option<String>,
+    /// The Settings page, once it has been shown.
+    settings: Option<Entity<settings_page::SettingsPage>>,
 }
 
 /// How often the window looks at the Instance while it is open.
@@ -324,6 +327,7 @@ impl ZenkumoApp {
             account_problem: None,
             devices: None,
             device_problem: None,
+            settings: None,
         }));
         cx.notify();
         self.load_overview(window, cx);
@@ -405,8 +409,10 @@ impl ZenkumoApp {
             main.page = page;
             cx.notify();
         }
-        if page == Page::Devices {
-            self.load_devices(window, cx);
+        match page {
+            Page::Devices => self.load_devices(window, cx),
+            Page::Settings => self.open_settings(window, cx),
+            Page::Overview | Page::StorageAccounts => {}
         }
     }
 
@@ -565,9 +571,7 @@ impl ZenkumoApp {
             Page::Overview => render_overview(main, &address, cx),
             Page::StorageAccounts => accounts_page::render(main, &address, cx),
             Page::Devices => devices_page::render(main, &address, cx),
-            page @ Page::Settings => {
-                muted(format!("{} arrives in a later release.", page.title()), cx)
-            }
+            Page::Settings => settings_page::render(main, &address, cx),
         };
         h_flex()
             .size_full()
@@ -576,12 +580,17 @@ impl ZenkumoApp {
                 // min_w_0: without it a long line (an error from the
                 // system, say) widens the page past the window instead of
                 // wrapping (#158).
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(toolbar)
-                    .child(div().id("page").flex_1().min_w_0().p_6().child(body)),
+                v_flex().flex_1().min_w_0().h_full().child(toolbar).child(
+                    div()
+                        .id("page")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_6()
+                        .child(body),
+                ),
             )
             .into_any_element()
     }
