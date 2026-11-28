@@ -11,6 +11,8 @@ use ureq::tls::{RootCerts, TlsConfig};
 use zenkumo_core::DeviceToken;
 
 use crate::admin::{Admin, Done};
+pub mod files;
+
 use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
 
 /// How long the Instance has to accept a connection.
@@ -32,6 +34,9 @@ pub enum ClientError {
     /// The Instance is locked: it serves nothing until it is unlocked.
     #[error("{0}")]
     Locked(String),
+    /// Nothing is at this path on the drive.
+    #[error("there is nothing at {0} on the drive")]
+    NotFound(String),
     #[error("`{url}` is not the URL of an Instance; give one such as https://zenkumo.example.com")]
     BadUrl { url: String },
     #[error(
@@ -116,6 +121,8 @@ impl Client {
                 .http_status_as_error(false)
                 .timeout_connect(Some(connect))
                 .timeout_recv_response(answer)
+                // WebDAV's PROPFIND, MKCOL and MOVE, for the drive's files.
+                .allow_non_standard_methods(true)
                 // The system's trusted certificates, so a private CA the
                 // user installed works as well as a public one.
                 .tls_config(
