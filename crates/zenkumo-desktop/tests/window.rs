@@ -1285,9 +1285,9 @@ async fn a_name_already_there_asks_to_replace_keep_both_or_skip(cx: &mut TestApp
 
     // One at a time: keep both, then skip.
     drop_onto(cx, window, "files-list", all(here.path()));
-    wait_for_id(cx, window, "upload-conflict").await;
+    wait_for_id(cx, window, "name-conflict").await;
     assert_eq!(
-        label(cx, window, "upload-conflict"),
+        label(cx, window, "name-conflict"),
         "“notes.txt” is already in this folder."
     );
     assert_eq!(
@@ -1295,7 +1295,7 @@ async fn a_name_already_there_asks_to_replace_keep_both_or_skip(cx: &mut TestApp
         "Do this for the other 1 conflict"
     );
     click(cx, window, "keep-both");
-    wait_for_label(cx, window, "upload-conflict", |l| {
+    wait_for_label(cx, window, "name-conflict", |l| {
         l == "“big.bin” is already in this folder."
     })
     .await;
@@ -1312,7 +1312,7 @@ async fn a_name_already_there_asks_to_replace_keep_both_or_skip(cx: &mut TestApp
 
     // Replace, for all of them at once.
     drop_onto(cx, window, "files-list", all(here.path()));
-    wait_for_id(cx, window, "upload-conflict").await;
+    wait_for_id(cx, window, "name-conflict").await;
     assert_eq!(
         label(cx, window, "conflict-apply-all"),
         "Do this for the other 2 conflicts"
@@ -1323,7 +1323,7 @@ async fn a_name_already_there_asks_to_replace_keep_both_or_skip(cx: &mut TestApp
         l == "Transfers: 5 of 5 done"
     })
     .await;
-    assert!(!exists(cx, window, "upload-conflict"));
+    assert!(!exists(cx, window, "name-conflict"));
     assert_eq!(on_drive(&instance, "/notes.txt"), b"new notes");
     assert_eq!(on_drive(&instance, "/big.bin"), b"new big");
     assert_eq!(on_drive(&instance, "/notes (1).txt"), b"new notes");
@@ -1492,4 +1492,126 @@ async fn deleting_asks_first_and_says_the_drive_has_no_trash(cx: &mut TestAppCon
     wait_for_gone(cx, window, "entry-Photos").await;
     assert!(!exists(cx, window, "entry-notes.txt"));
     assert_eq!(names_on(&instance, "/"), ["Empty", "big.bin"]);
+}
+
+/// Drags `from` onto `to`, as a mouse would.
+fn drag(cx: &mut TestAppContext, window: AnyWindowHandle, from: &'static str, to: &'static str) {
+    cx.update_window(window, |_, window, cx| window.drag_to(from, to, cx))
+        .unwrap();
+}
+
+fn put_on(instance: &Instance, path: &str, content: &'static [u8]) {
+    instance
+        .client()
+        .write(path, content, content.len() as u64)
+        .unwrap();
+}
+
+#[gpui_kit::test]
+async fn the_selected_rows_dragged_onto_a_folder_go_into_it(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    click(cx, window, "entry-notes.txt");
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    click_with(cx, window, "entry-big.bin", ctrl);
+    drag(cx, window, "entry-notes.txt", "entry-Empty");
+
+    wait_for_gone(cx, window, "entry-notes.txt").await;
+    assert!(!exists(cx, window, "entry-big.bin"));
+    assert_eq!(names_on(&instance, "/Empty"), ["big.bin", "notes.txt"]);
+    assert_eq!(on_drive(&instance, "/Empty/notes.txt"), b"hello");
+}
+
+#[gpui_kit::test]
+async fn a_row_dragged_onto_the_breadcrumb_goes_there_and_can_replace_a_name(
+    cx: &mut TestAppContext,
+) {
+    let instance = with_files(true);
+    put_on(&instance, "/beach.jpg", b"rock");
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+    double_click(cx, window, "entry-Photos");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+
+    // A row not selected goes on its own.
+    click(cx, window, "entry-Summer");
+    drag(cx, window, "entry-beach.jpg", "crumb-0");
+    wait_for_label(cx, window, "name-conflict", |l| {
+        l == "\u{201c}beach.jpg\u{201d} is already in this folder."
+    })
+    .await;
+    click(cx, window, "replace");
+
+    wait_for_gone(cx, window, "entry-beach.jpg").await;
+    assert!(exists(cx, window, "entry-Summer"));
+    assert_eq!(on_drive(&instance, "/beach.jpg"), b"sand");
+    assert_eq!(names_on(&instance, "/Photos"), ["Summer"]);
+}
+
+#[gpui_kit::test]
+async fn a_move_onto_a_name_already_there_can_keep_both(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    put_on(&instance, "/Empty/notes.txt", b"other");
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    drag(cx, window, "entry-notes.txt", "entry-Empty");
+    wait_for_id(cx, window, "name-conflict").await;
+    click(cx, window, "keep-both");
+
+    wait_for_gone(cx, window, "entry-notes.txt").await;
+    assert_eq!(
+        names_on(&instance, "/Empty"),
+        ["notes (1).txt", "notes.txt"]
+    );
+    assert_eq!(on_drive(&instance, "/Empty/notes.txt"), b"other");
+    assert_eq!(on_drive(&instance, "/Empty/notes (1).txt"), b"hello");
+}
+
+fn disabled(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
+    cx.update_window(window, |_, window, _| {
+        window.find(id).disabled().unwrap_or(false)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn move_to_picks_the_folder_and_refuses_a_folder_into_itself(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+
+    click(cx, window, "entry-Photos");
+    click(cx, window, "move-to");
+    wait_for_id(cx, window, "pick-Photos").await;
+    // Where it already is, it cannot go.
+    assert!(disabled(cx, window, "move-here"));
+    assert!(!exists(cx, window, "pick-notes.txt"));
+
+    click(cx, window, "pick-Photos");
+    wait_for_label(cx, window, "move-note", |l| {
+        l == "A folder cannot go into itself"
+    })
+    .await;
+    assert!(disabled(cx, window, "move-here"));
+
+    click(cx, window, "pick-crumb-0");
+    wait_for_id(cx, window, "pick-Empty").await;
+    click(cx, window, "pick-Empty");
+    cx.wait_for(window, PATIENCE, |window, _| {
+        window
+            .try_find("move-here")
+            .is_some_and(|e| e.disabled() != Some(true))
+    })
+    .await;
+    click(cx, window, "move-here");
+
+    wait_for_gone(cx, window, "entry-Photos").await;
+    assert_eq!(names_on(&instance, "/Empty"), ["Photos"]);
+    assert_eq!(
+        names_on(&instance, "/Empty/Photos"),
+        ["Summer", "beach.jpg"]
+    );
 }
