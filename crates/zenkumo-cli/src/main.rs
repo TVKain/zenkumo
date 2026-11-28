@@ -31,7 +31,12 @@ struct Cli {
     /// to reach an Instance at an `http://` URL. Without TLS from a reverse
     /// proxy or a private network such as Tailscale, anyone on the way can
     /// read the files, the Device Token and the Passphrase.
-    #[arg(long, global = true, env = "ZENKUMO_ALLOW_PLAIN_HTTP")]
+    #[arg(
+        long,
+        global = true,
+        env = "ZENKUMO_ALLOW_PLAIN_HTTP",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     allow_plain_http: bool,
     #[command(subcommand)]
     command: Command,
