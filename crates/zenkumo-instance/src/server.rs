@@ -570,9 +570,15 @@ async fn devices(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<Json<Devices>, Refused> {
-    on_drive(&app, &headers, |drive| {
+    let token = presented_token(&headers);
+    on_drive(&app, &headers, move |drive| {
+        let this_device = match &token {
+            Some(token) => drive.device(token)?,
+            None => None,
+        };
         Ok(Json(Devices {
             names: drive.devices()?,
+            this_device,
         }))
     })
     .await

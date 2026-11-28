@@ -190,14 +190,18 @@ impl Client {
 
     /// The names of the Devices allowed to reach the Instance.
     pub fn devices(&self) -> Result<Vec<String>, ClientError> {
+        Ok(self.device_list()?.names)
+    }
+
+    /// The Devices allowed to reach the Instance, and which one this is.
+    pub fn device_list(&self) -> Result<Devices, ClientError> {
         let response = self
             .quick
             .get(self.url(api::DEVICES))
             .header("Authorization", self.authorization())
             .call();
         let mut response = self.answer(response)?;
-        let devices: Devices = self.json(&mut response)?;
-        Ok(devices.names)
+        self.json(&mut response)
     }
 
     /// Shuts out the Device called `name`.

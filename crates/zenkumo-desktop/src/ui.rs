@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     Role, SharedString, Styled, Task, TestSupportExt, Window, div, prelude::*, px,
 };
-use zenkumo_instance::{Client, ClientError};
+use zenkumo_instance::{Client, ClientError, Devices};
 
 use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::Remembered;
@@ -22,6 +22,7 @@ use crate::sign_in::{Field, FieldError, InstanceAddress, Reached, sign_in};
 use crate::words::{ago, size};
 
 mod accounts_page;
+mod devices_page;
 
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +65,7 @@ enum Screen {
     Connecting,
     SignIn(SignInForm),
     Unlock(UnlockForm),
-    Main(Main),
+    Main(Box<Main>),
 }
 
 struct SignInForm {
@@ -94,6 +95,10 @@ struct Main {
     removing: Vec<accounts_page::Removing>,
     /// Why the last removal failed.
     account_problem: Option<String>,
+    /// The Devices, once the Devices page has loaded them.
+    devices: Option<Devices>,
+    /// Why the Devices could not be loaded, or the last revoke failed.
+    device_problem: Option<String>,
 }
 
 /// How often the window looks at the Instance while it is open.
@@ -108,7 +113,14 @@ pub struct ZenkumoApp {
     poll_every: Duration,
     /// Looks at the Instance every `poll_every` while the main screen shows.
     polling: Option<Task<()>>,
+    /// How long a copied Device Token stays on the clipboard.
+    clipboard_clears_after: Duration,
+    /// Clears the clipboard of a copied Device Token.
+    clearing_clipboard: Option<Task<()>>,
 }
+
+/// How long a copied Device Token stays on the clipboard.
+const CLIPBOARD_CLEARS_AFTER: Duration = Duration::from_secs(120);
 
 impl ZenkumoApp {
     /// Signs in to the remembered Instance with the remembered Device Token,
@@ -123,6 +135,8 @@ impl ZenkumoApp {
             screen: Screen::Connecting,
             poll_every: POLL_EVERY,
             polling: None,
+            clipboard_clears_after: CLIPBOARD_CLEARS_AFTER,
+            clearing_clipboard: None,
         };
         match (instance, token) {
             (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
@@ -135,6 +149,14 @@ impl ZenkumoApp {
     #[must_use]
     pub fn polling_every(mut self, every: Duration) -> Self {
         self.poll_every = every;
+        self
+    }
+
+    /// Clears a copied Device Token from the clipboard after `after`
+    /// instead of two minutes.
+    #[must_use]
+    pub fn clipboard_clears_after(mut self, after: Duration) -> Self {
+        self.clipboard_clears_after = after;
         self
     }
 
@@ -292,7 +314,7 @@ impl ZenkumoApp {
     }
 
     fn show_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Screen::Main(Main {
+        self.screen = Screen::Main(Box::new(Main {
             page: Page::Overview,
             overview: None,
             as_of: None,
@@ -300,14 +322,21 @@ impl ZenkumoApp {
             retrying: false,
             removing: Vec::new(),
             account_problem: None,
-        });
+            devices: None,
+            device_problem: None,
+        }));
         cx.notify();
         self.load_overview(window, cx);
         let every = self.poll_every;
         self.polling = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(every).await;
-                let looked = this.update_in(cx, Self::load_overview);
+                let looked = this.update_in(cx, |this, window, cx| {
+                    this.load_overview(window, cx);
+                    if matches!(&this.screen, Screen::Main(m) if m.page == Page::Devices) {
+                        this.load_devices(window, cx);
+                    }
+                });
                 if looked.is_err() {
                     return;
                 }
@@ -371,10 +400,13 @@ impl ZenkumoApp {
         self.show_sign_in(None, window, cx);
     }
 
-    fn go_to(&mut self, page: Page, cx: &mut Context<Self>) {
+    fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if let Screen::Main(main) = &mut self.screen {
             main.page = page;
             cx.notify();
+        }
+        if page == Page::Devices {
+            self.load_devices(window, cx);
         }
     }
 
@@ -490,7 +522,7 @@ impl ZenkumoApp {
                 SidebarMenuItem::new(page.title())
                     .icon(page.icon())
                     .active(main.page == page)
-                    .on_click(cx.listener(move |this, _, _, cx| this.go_to(page, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.go_to(page, window, cx))),
             );
         }
         let sidebar = Sidebar::new("sidebar")
@@ -532,7 +564,10 @@ impl ZenkumoApp {
         let body = match main.page {
             Page::Overview => render_overview(main, &address, cx),
             Page::StorageAccounts => accounts_page::render(main, &address, cx),
-            page => muted(format!("{} arrives in a later release.", page.title()), cx),
+            Page::Devices => devices_page::render(main, &address, cx),
+            page @ Page::Settings => {
+                muted(format!("{} arrives in a later release.", page.title()), cx)
+            }
         };
         h_flex()
             .size_full()

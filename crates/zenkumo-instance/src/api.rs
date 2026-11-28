@@ -45,4 +45,7 @@ pub struct AddedDevice {
 #[derive(Serialize, Deserialize)]
 pub struct Devices {
     pub names: Vec<String>,
+    /// The Device that asked.
+    #[serde(default)]
+    pub this_device: Option<String>,
 }
