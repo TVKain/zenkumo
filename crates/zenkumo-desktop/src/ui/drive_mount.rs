@@ -5,7 +5,6 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, h_flex};
 use gpui_kit::{
@@ -13,6 +12,7 @@ use gpui_kit::{
     TestSupportExt, Window, div, prelude::*,
 };
 
+use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, muted};
 use crate::mount::{self, Mounted, Os};
 
@@ -102,16 +102,12 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
 }
 
 /// Why the last mount or unmount failed, above the page.
-pub(super) fn problem(main: &Main) -> Option<AnyElement> {
+pub(super) fn problem(main: &Main, cx: &gpui_kit::App) -> Option<AnyElement> {
     let problem = main.drive_problem.as_ref()?;
     Some(
         div()
-            .id("drive-problem")
-            .role(Role::Alert)
-            .test_support()
-            .aria_label(SharedString::from(problem.clone()))
             .mb_4()
-            .child(Alert::error("drive-problem-alert", problem.clone()))
+            .child(notice("drive-problem", Kind::Problem, problem.clone(), cx))
             .into_any_element(),
     )
 }

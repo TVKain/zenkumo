@@ -185,7 +185,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/zenkumo-desktop
+          workspaces: |
+            crates/zenkumo-desktop
+            .
       - name: GPUI's system libraries
         if: runner.os == 'Linux'
         run: |
@@ -193,7 +195,8 @@ jobs:
           sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev \
             libfontconfig-dev libfreetype-dev libzstd-dev \
-            mesa-vulkan-drivers xvfb imagemagick
+            mesa-vulkan-drivers xvfb imagemagick \
+            openbox at-spi2-core python3-pyatspi gir1.2-atspi-2.0 xdotool dbus
       - name: Rust formatting
         if: runner.os == 'Linux'
         run: cargo fmt --check
@@ -213,6 +216,21 @@ jobs:
         with:
           name: desktop-screenshot
           path: crates/zenkumo-desktop/desktop-launch.png
+      # What a screen reader reads, on every screen, over AT-SPI (#137).
+      - name: Read the app as a screen reader does
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p zenkumo-cli --manifest-path ../../Cargo.toml
+          dbus-run-session -- ../../.github/scripts/desktop-a11y-test.sh \
+            target/debug/zenkumo-desktop ../../target/debug/zenkumo
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux' && always()
+        with:
+          name: desktop-a11y-tree
+          path: |
+            crates/zenkumo-desktop/desktop-a11y-tree.txt
+            crates/zenkumo-desktop/desktop-a11y.log
+            crates/zenkumo-desktop/desktop-a11y-overview.png
           if-no-files-found: ignore
 
   desktop-dependencies:

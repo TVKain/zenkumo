@@ -1,0 +1,249 @@
+"""Reads the desktop app as a screen reader does, over AT-SPI (#137).
+
+Signs in and unlocks, then visits every page. Typing and changing page
+are done with the keyboard. Buttons are pressed through the action a
+screen reader would use. On each screen it checks what Orca would say,
+and lists everything missing before failing.
+
+Usage: desktop-a11y.py <instance url> <device token> <passphrase> <tree file>
+"""
+
+import shutil
+import subprocess
+import sys
+import time
+
+import pyatspi
+
+URL, TOKEN, PASSPHRASE, TREE_FILE = sys.argv[1:5]
+NAMED_ROLES = {
+    "button", "push button", "toggle button", "check box", "radio button",
+    "entry", "password text", "spin button", "combo box", "tree item",
+    "list item", "menu item", "link", "notification", "status bar", "alert",
+    "heading", "slider",
+}
+problems = []
+tree = open(TREE_FILE, "w", encoding="utf-8")
+
+
+def app():
+    desktop = pyatspi.Registry.getDesktop(0)
+    for i in range(desktop.childCount):
+        child = desktop.getChildAtIndex(i)
+        if child is not None and child.name == "zenkumo-desktop":
+            return child
+    return None
+
+
+def nodes(node, depth=0):
+    yield depth, node
+    try:
+        children = [node.getChildAtIndex(i) for i in range(node.childCount)]
+    except Exception:
+        return
+    for child in children:
+        if child is not None:
+            yield from nodes(child, depth + 1)
+
+
+def states(node):
+    return node.getState().getStates()
+
+
+def describe(node):
+    role, name = node.getRoleName(), node.name or ""
+    said = f"{role} {name!r}"
+    if node.description:
+        said += f" ({node.description})"
+    try:
+        value = node.queryValue().currentValue
+        said += f" value={value:g}"
+    except Exception:
+        pass
+    marks = [
+        word
+        for word, state in (
+            ("focusable", pyatspi.STATE_FOCUSABLE),
+            ("focused", pyatspi.STATE_FOCUSED),
+            ("selected", pyatspi.STATE_SELECTED),
+            ("disabled", None),
+        )
+        if (state is None and pyatspi.STATE_SENSITIVE not in states(node)
+            and role in NAMED_ROLES - {"heading", "status bar", "notification", "alert"})
+        or (state is not None and state in states(node))
+    ]
+    return said + (f" [{', '.join(marks)}]" if marks else "")
+
+
+def everything():
+    root = app()
+    return list(nodes(root)) if root else []
+
+
+def find(test, what, timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        for _, node in everything():
+            try:
+                if test(node):
+                    return node
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return None
+
+
+def named(name, role=None):
+    return lambda n: n.name == name and (role is None or n.getRoleName() == role)
+
+
+def screen(title):
+    """Writes the screen down and checks what holds on every screen."""
+    time.sleep(1)
+    for _ in range(20):
+        all_nodes = everything()
+        if any(n.getRoleName() == "frame" for _, n in all_nodes):
+            break
+        time.sleep(0.5)
+    tree.write(f"\n===== {title}\n")
+    for depth, node in all_nodes:
+        tree.write("  " * depth + describe(node) + "\n")
+    frames = [n for _, n in all_nodes if n.getRoleName() == "frame"]
+    if not frames or frames[0].name != "Zenkumo":
+        problems.append(f"{title}: the window is named {frames[0].name if frames else None!r}, not 'Zenkumo'")
+    for _, node in all_nodes:
+        if node.getRoleName() in NAMED_ROLES and not (node.name or "").strip():
+            problems.append(f"{title}: a {node.getRoleName()} with no name")
+    return all_nodes
+
+
+def expect(all_nodes, title, test, what):
+    if not any(test(n) for _, n in all_nodes):
+        problems.append(f"{title}: {what}")
+
+
+def heading(all_nodes, title, text):
+    expect(all_nodes, title, named(text, "heading"), f"no heading {text!r}")
+
+
+def type_into(name, text):
+    node = find(named(name), name)
+    if node is None:
+        problems.append(f"no {name!r} to type into")
+        return
+    node.queryComponent().grabFocus()
+    time.sleep(0.3)
+    if pyatspi.STATE_FOCUSED not in states(node):
+        problems.append(f"{name!r} doesn't take focus when a screen reader asks")
+    subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], check=True)
+    subprocess.run(["xdotool", "type", "--delay", "5", text], check=True)
+
+
+def press(name):
+    node = find(named(name, "button"), name)
+    if node is None:
+        problems.append(f"no button {name!r} to press")
+        return False
+    node.queryAction().doAction(0)
+    return True
+
+
+def key(keys):
+    subprocess.run(["xdotool", "key", keys], check=True)
+
+
+def finish():
+    tree.close()
+    if problems:
+        print(f"What a screen reader misses ({len(problems)}):")
+        for problem in problems:
+            print(f"  - {problem}")
+        print(f"Every screen as read is in {TREE_FILE}.")
+        sys.exit(1)
+    print(f"Every screen reads in full. As read: {TREE_FILE}.")
+    sys.exit(0)
+
+
+if find(named("Instance address"), "the sign-in form") is None:
+    problems.append("the sign-in form never appeared")
+    screen("Start")
+    finish()
+
+# Sign in, first with a token the Instance doesn't know.
+s = screen("Sign in")
+heading(s, "Sign in", "Sign in to your Instance")
+type_into("Instance address", URL)
+type_into("Device Token", "not-a-token")
+press("Sign in")
+if find(lambda n: "does not know this Device Token" in (n.name or "") + (n.description or ""), "") is None:
+    problems.append("Sign in: an unknown Device Token isn't said")
+screen("Sign in, unknown Device Token")
+type_into("Device Token", TOKEN)
+press("Sign in")
+
+# Unlock, first with a wrong Passphrase.
+if find(named("Passphrase"), "") is None:
+    problems.append("the Unlock screen never appeared")
+    screen("After signing in")
+    finish()
+s = screen("Unlock")
+heading(s, "Unlock", "The drive is locked")
+type_into("Passphrase", "wrong")
+press("Unlock")
+if find(lambda n: "not this drive's Passphrase" in (n.name or "") + (n.description or ""), "") is None:
+    problems.append("Unlock: a wrong Passphrase isn't said")
+# A wrong Passphrase holds Unlock back for a moment.
+time.sleep(2.5)
+type_into("Passphrase", PASSPHRASE)
+press("Unlock")
+
+if find(named("Overview", "heading"), "", timeout=20) is None and find(named("Run Scrub"), "") is None:
+    problems.append("the Overview never appeared")
+    screen("After unlocking")
+    finish()
+
+s = screen("Overview")
+# A picture of the page too, to see that its notice looks right.
+if shutil.which("import"):
+    subprocess.run(["import", "-window", "root", "desktop-a11y-overview.png"], check=False)
+heading(s, "Overview", "Overview")
+expect(s, "Overview", lambda n: n.getRoleName() == "tree item" and n.name == "Overview"
+       and pyatspi.STATE_SELECTED in states(n), "the sidebar doesn't say Overview is the page shown")
+expect(s, "Overview", lambda n: (n.name or "").startswith("Replication Factor: 1"), "the Replication Factor isn't said")
+
+key("ctrl+2")
+find(named("Add Storage Account"), "")
+s = screen("Storage Accounts")
+heading(s, "Storage Accounts", "Storage Accounts")
+expect(s, "Storage Accounts", lambda n: "home-disk" in (n.name or "") and n.getRoleName() != "button",
+       "the Storage Account 'home-disk' isn't said")
+expect(s, "Storage Accounts", lambda n: n.getRoleName() == "button" and "home-disk" in (n.name or ""),
+       "no button says it acts on 'home-disk'")
+
+key("ctrl+3")
+find(named("Add Device"), "")
+time.sleep(1)
+s = screen("Devices")
+heading(s, "Devices", "Devices")
+for device in ("laptop", "phone"):
+    expect(s, "Devices", lambda n, d=device: d in (n.name or "") and n.getRoleName() != "button",
+           f"the Device {device!r} isn't said")
+expect(s, "Devices", lambda n: n.getRoleName() == "button" and (n.name or "").startswith("Revoke phone"),
+       "no Revoke button names the Device it revokes")
+expect(s, "Devices", named("laptop, this computer", "list item"),
+       "which Device is this computer isn't said")
+
+key("ctrl+4")
+find(named("Change Passphrase"), "")
+s = screen("Settings")
+heading(s, "Settings", "Settings")
+expect(s, "Settings", named("Replication Factor: 1", "status bar"),
+       "the Replication Factor being set isn't said")
+
+key("ctrl+1")
+find(named("Run Scrub"), "")
+if press("Run Scrub"):
+    if find(lambda n: (n.name or "").startswith("Scrub done"), "", timeout=30) is None:
+        problems.append("Overview: the end of a Scrub isn't said")
+screen("Overview, after a Scrub")
+finish()

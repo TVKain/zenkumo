@@ -572,7 +572,7 @@ async fn settings(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHand
         window.within("sidebar").click("0-3", cx);
     })
     .unwrap();
-    wait_for_label(cx, window, "rf-value", |l| l == "1").await;
+    wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 1").await;
     window
 }
 
@@ -582,7 +582,7 @@ async fn raising_the_replication_factor_says_repair_fills_it_in(cx: &mut TestApp
     let window = settings(cx, &instance).await;
 
     click(cx, window, "rf-raise");
-    wait_for_label(cx, window, "rf-value", |l| l == "2").await;
+    wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 2").await;
     click(cx, window, "rf-apply");
 
     wait_for_label(cx, window, "rf-done", |l| l.contains("Repair")).await;
@@ -599,7 +599,7 @@ async fn lowering_the_replication_factor_asks_first(cx: &mut TestAppContext) {
         window.within("sidebar").click("0-3", cx);
     })
     .unwrap();
-    wait_for_label(cx, window, "rf-value", |l| l == "2").await;
+    wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 2").await;
 
     click(cx, window, "rf-lower");
     click(cx, window, "rf-apply");

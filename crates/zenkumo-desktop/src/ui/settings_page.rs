@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, WindowExt, h_flex, v_flex};
@@ -14,6 +13,7 @@ use gpui_kit::{
 };
 use zenkumo_instance::Client;
 
+use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
 use crate::settings::{self, PassphraseField, PassphraseForm};
 
@@ -273,14 +273,16 @@ impl SettingsPage {
                     .outline()
                     .icon(IconName::Minus)
                     .tooltip("Lower the Replication Factor")
+                    .accessibility_label("Lower the Replication Factor")
                     .disabled(shown <= 1 || self.applying)
                     .on_click(cx.listener(move |this, _, _, cx| this.step(-1, now, cx))),
             )
             .child(
                 div()
                     .id("rf-value")
+                    .role(Role::Status)
                     .test_support()
-                    .aria_label(SharedString::from(shown.to_string()))
+                    .aria_label(SharedString::from(format!("Replication Factor: {shown}")))
                     .w(px(40.))
                     .text_center()
                     .text_lg()
@@ -292,6 +294,7 @@ impl SettingsPage {
                     .outline()
                     .icon(IconName::Plus)
                     .tooltip("Raise the Replication Factor")
+                    .accessibility_label("Raise the Replication Factor")
                     .disabled(self.applying)
                     .on_click(cx.listener(move |this, _, _, cx| this.step(1, now, cx))),
             )
@@ -305,32 +308,20 @@ impl SettingsPage {
             );
         let mut body = v_flex().gap_3().child(stepper);
         if usize::try_from(shown).is_ok_and(|n| n > accounts) {
-            body = body.child(Alert::warning(
+            body = body.child(notice(
                 "rf-too-few",
+                Kind::Warning,
                 format!(
                     "There are {accounts} Storage Account(s), so files stay Under-replicated until there are {shown}."
                 ),
+                cx,
             ));
         }
         if let Some(done) = &self.rf_done {
-            body = body.child(
-                div()
-                    .id("rf-done")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(SharedString::from(done.clone()))
-                    .child(Alert::success("rf-done-alert", done.clone())),
-            );
+            body = body.child(notice("rf-done", Kind::Done, done.clone(), cx));
         }
         if let Some(problem) = &self.rf_problem {
-            body = body.child(
-                div()
-                    .id("rf-problem")
-                    .role(Role::Alert)
-                    .test_support()
-                    .aria_label(SharedString::from(problem.clone()))
-                    .child(Alert::error("rf-problem-alert", problem.clone())),
-            );
+            body = body.child(notice("rf-problem", Kind::Problem, problem.clone(), cx));
         }
         body.into_any_element()
     }
@@ -376,27 +367,20 @@ impl SettingsPage {
                 cx,
             ));
         if let Some(e) = self.passphrase_error.as_ref().filter(|e| e.field.is_none()) {
-            body = body.child(
-                div()
-                    .id("passphrase-problem")
-                    .role(Role::Alert)
-                    .test_support()
-                    .aria_label(SharedString::from(e.message.clone()))
-                    .child(Alert::error("passphrase-problem-alert", e.message.clone())),
-            );
+            body = body.child(notice(
+                "passphrase-problem",
+                Kind::Problem,
+                e.message.clone(),
+                cx,
+            ));
         }
         if self.passphrase_changed {
-            body = body.child(
-                div()
-                    .id("passphrase-changed")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label("Passphrase changed")
-                    .child(Alert::success(
-                        "passphrase-changed-alert",
-                        "Passphrase changed. Unlock with the new one from now on.",
-                    )),
-            );
+            body = body.child(notice(
+                "passphrase-changed",
+                Kind::Done,
+                "Passphrase changed. Unlock with the new one from now on.",
+                cx,
+            ));
         }
         body.child(
             h_flex().child(

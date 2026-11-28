@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
@@ -18,6 +17,7 @@ use gpui_kit::{
 use zenkumo_core::DeviceToken;
 use zenkumo_instance::{Client, ClientError};
 
+use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
 use crate::devices;
 
@@ -51,14 +51,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
             ),
     );
     if let Some(problem) = &main.device_problem {
-        page = page.child(
-            div()
-                .id("device-problem")
-                .role(Role::Alert)
-                .test_support()
-                .aria_label(SharedString::from(problem.clone()))
-                .child(Alert::error("device-problem-alert", problem.clone())),
-        );
+        page = page.child(notice("device-problem", Kind::Problem, problem.clone(), cx));
     }
     let Some(listed) = &main.devices else {
         if main.unreachable.is_none() {
@@ -96,6 +89,7 @@ fn row(name: &str, this_one: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let revoking = name.to_owned();
     h_flex()
         .id(SharedString::from(format!("device-{name}")))
+        .role(Role::ListItem)
         .test_support()
         .aria_label(SharedString::from(label))
         .py_2()
@@ -107,6 +101,7 @@ fn row(name: &str, this_one: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
             Button::new(SharedString::from(format!("revoke-{name}")))
                 .ghost()
                 .label("Revoke\u{2026}")
+                .accessibility_label(SharedString::from(format!("Revoke {name}\u{2026}")))
                 .on_click(cx.listener(move |_, _, window, cx| {
                     ZenkumoApp::confirm_revoke(revoking.clone(), this_one, window, cx);
                 })),
@@ -418,12 +413,14 @@ impl DeviceDialog {
         let token = added.token.expose().to_owned();
         let mut column = v_flex()
             .gap_4()
-            .child(Alert::warning(
+            .child(notice(
                 "token-once",
+                Kind::Warning,
                 format!(
                     "Shown only this once. Copy it now and paste it into Zenkumo on {}.",
                     added.name
                 ),
+                cx,
             ))
             .child(
                 h_flex()
