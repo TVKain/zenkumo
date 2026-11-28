@@ -7,11 +7,15 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::path::Path;
 use std::process::{Command as Process, Stdio};
 
+#[cfg(unix)]
 use base64::Engine;
-use common::{Instance, zenkumo_bin};
+#[cfg(unix)]
+use common::Instance;
+use common::zenkumo_bin;
 use predicates::str::contains;
 use tempfile::TempDir;
 use zenkumo_core::testing::{CHANNEL, FakeDiscord, TOKEN};
@@ -222,6 +226,8 @@ fn killed_while_storing_a_snapshot_restore_finds_the_last_whole_one() {
     assert_eq!(ok(&tmp, &discord, &["get", "/a.txt", "-"]), "first");
 }
 
+// Stopping cleanly needs SIGTERM; a test cannot send Windows' Ctrl-C to
+// a child process alone.
 #[cfg(unix)]
 #[test]
 fn changes_made_before_an_unclean_stop_reach_a_snapshot_once_running_again() {
