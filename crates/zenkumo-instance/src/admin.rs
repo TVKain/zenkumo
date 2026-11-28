@@ -9,8 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 use zenkumo_core::{
-    Drive, Error, Login, NewStorageAccount, Removal, RemovalReport, RepairReport,
-    ReplicationFactor, ScrubReport, StorageAccountEdit, StorageAccountState, Takeover,
+    Drive, Error, Login, NewStorageAccount, Removal, RemovalInProgress, RemovalReport,
+    RepairInProgress, RepairReport, ReplicationFactor, ScrubInProgress, ScrubReport,
+    StorageAccountEdit, StorageAccountState, Takeover,
 };
 
 /// An administration command.
@@ -127,9 +128,86 @@ impl From<Error> for Failed {
     }
 }
 
-/// Runs `admin` on `drive`.
+/// Runs `admin` on `drive`, whole.
 pub fn run(drive: &mut Drive, admin: Admin) -> Result<Done, Failed> {
-    Ok(match admin {
+    let mut next = start(drive, admin)?;
+    loop {
+        match next {
+            Step::Done(done) => return Ok(done),
+            Step::More(job) => next = step(drive, job)?,
+        }
+    }
+}
+
+/// Where a command is after a turn on the drive.
+#[derive(Debug)]
+pub enum Step {
+    Done(Done),
+    /// It goes on: hand it to [`step`] for its next turn.
+    More(Job),
+}
+
+/// A command made a Chunk at a time, so whoever holds the drive can let
+/// other work run between its turns (#143).
+#[derive(Debug)]
+pub enum Job {
+    Scrub(ScrubInProgress),
+    Repair(RepairInProgress),
+    Remove {
+        name: String,
+        removal: RemovalInProgress,
+    },
+}
+
+impl Admin {
+    /// Whether it may take hours, a Chunk at a time: such commands run one
+    /// at a time.
+    #[must_use]
+    pub fn runs_in_steps(&self) -> bool {
+        matches!(
+            self,
+            Admin::Scrub | Admin::Repair | Admin::RemoveAccount { force: false, .. }
+        )
+    }
+}
+
+/// Takes `job`'s next turn on `drive`, finishing it once nothing is left.
+pub fn step(drive: &mut Drive, job: Job) -> Result<Step, Failed> {
+    Ok(match job {
+        Job::Scrub(mut scrub) => {
+            if drive.scrub_step(&mut scrub)? {
+                Step::More(Job::Scrub(scrub))
+            } else {
+                Step::Done(Done::Scrubbed {
+                    report: drive.finish_scrub(scrub)?,
+                })
+            }
+        }
+        Job::Repair(mut repair) => {
+            if drive.repair_step(&mut repair)? {
+                Step::More(Job::Repair(repair))
+            } else {
+                Step::Done(Done::Repaired {
+                    report: drive.finish_repair(repair)?,
+                })
+            }
+        }
+        Job::Remove { name, mut removal } => {
+            if drive.drain_step(&mut removal)? {
+                Step::More(Job::Remove { name, removal })
+            } else {
+                Step::Done(Done::Removed {
+                    report: drive.finish_removal(removal)?,
+                    name,
+                })
+            }
+        }
+    })
+}
+
+/// Begins `admin` on `drive`: a quick command is done in this one turn.
+pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
+    Ok(Step::Done(match admin {
         Admin::Snapshot => {
             drive.snapshot()?;
             Done::Snapshot
@@ -210,8 +288,8 @@ pub fn run(drive: &mut Drive, admin: Admin) -> Result<Done, Failed> {
             } else {
                 Removal::Drain
             };
-            let report = drive.remove_storage_account(&name, removal)?;
-            Done::Removed { name, report }
+            let removal = drive.begin_removal(&name, removal)?;
+            return Ok(Step::More(Job::Remove { name, removal }));
         }
         Admin::MarkLost { name } => {
             drive.mark_storage_account_lost(&name)?;
@@ -220,11 +298,7 @@ pub fn run(drive: &mut Drive, admin: Admin) -> Result<Done, Failed> {
                 name,
             }
         }
-        Admin::Scrub => Done::Scrubbed {
-            report: drive.scrub()?,
-        },
-        Admin::Repair => Done::Repaired {
-            report: drive.repair()?,
-        },
-    })
+        Admin::Scrub => return Ok(Step::More(Job::Scrub(drive.begin_scrub()?))),
+        Admin::Repair => return Ok(Step::More(Job::Repair(drive.begin_repair()?))),
+    }))
 }

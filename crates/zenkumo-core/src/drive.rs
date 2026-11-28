@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod devices;
+pub mod in_steps;
 pub mod passphrase;
 pub mod pinned;
 pub mod put;
@@ -113,6 +114,8 @@ pub struct Drive {
     pins: pinned::Pins,
     /// Unfinished Puts dropped without being given up.
     dropped_puts: put::DroppedPuts,
+    /// Storage Accounts being Drained, which take no new Replicas.
+    draining: in_steps::Draining,
     /// When tests say changes happen.
     #[cfg(test)]
     test_now: Option<std::time::Instant>,
@@ -279,6 +282,7 @@ impl Drive {
             defer_snapshots: false,
             pins: pinned::Pins::default(),
             dropped_puts: put::DroppedPuts::default(),
+            draining: in_steps::Draining::default(),
             #[cfg(test)]
             test_now: None,
         })
@@ -464,7 +468,7 @@ impl Drive {
     fn placement_targets(&self) -> Result<Vec<PlacementTarget<'_>>> {
         self.accounts
             .iter()
-            .filter(|account| !account.is_lost())
+            .filter(|account| !account.is_lost() && !self.draining.holds(account.id))
             .map(|account| {
                 let used = self.catalog.storage_account_usage(account.id)?.bytes;
                 let LiveRoom { room, unreadable } = account.live_room(used);
@@ -532,52 +536,6 @@ impl Drive {
         self.catalog.under_replicated_files(factor)
     }
 
-    /// Checks that every Replica in the Catalog still exists and passes its
-    /// integrity check. Missing and corrupt Replicas are dropped, which may
-    /// leave their Chunks Under-replicated; Replicas on Unavailable Storage
-    /// Accounts are skipped and still count.
-    pub fn scrub(&mut self) -> Result<ScrubReport> {
-        let mut report = ScrubReport::default();
-        for chunk in self.catalog.chunk_replicas()? {
-            for &account_id in &chunk.holders {
-                let Some(account) = self.storage_account(account_id) else {
-                    continue;
-                };
-                let replica = ReplicaRef {
-                    chunk_id: &chunk.id,
-                    account_id,
-                };
-                match self.fetch_replica(account, &chunk.id) {
-                    ReplicaRead::Intact(_) => {}
-                    ReplicaRead::Corrupt => {
-                        report.corrupt += 1;
-                        self.catalog.discard_replica(replica)?;
-                    }
-                    ReplicaRead::Failed(ProviderError::NotFound(_)) => {
-                        report.missing += 1;
-                        self.catalog.forget_replica(replica)?;
-                    }
-                    ReplicaRead::Failed(_) => {
-                        report.skipped += 1;
-                        continue;
-                    }
-                }
-                report.checked += 1;
-            }
-        }
-        self.collect_garbage();
-        report.under_replicated_files = self.under_replicated_files()?;
-        let last = LastScrub {
-            at: SystemTime::now(),
-            report: report.clone(),
-        };
-        let last = serde_json::to_vec(&last)
-            .map_err(|e| Error::CorruptCatalog(format!("the last Scrub: {e}")))?;
-        self.catalog.set_last_scrub(&last)?;
-        self.snapshot_after_change();
-        Ok(report)
-    }
-
     /// When Scrub last ran, and what it found; `None` if it never has.
     pub fn last_scrub(&self) -> Result<Option<LastScrub>> {
         self.catalog
@@ -587,113 +545,6 @@ impl Drive {
                     .map_err(|e| Error::CorruptCatalog(format!("the last Scrub: {e}")))
             })
             .transpose()
-    }
-
-    /// Makes new Replicas, following the usual placement rules and Room,
-    /// until every Chunk meets the Replication Factor, and removes Replicas
-    /// beyond it. Chunks that cannot be repaired now (no readable Replica,
-    /// or nowhere to put one) are left and counted in the report.
-    pub fn repair(&mut self) -> Result<RepairReport> {
-        let factor = self.catalog.replication_factor()?;
-        let replicas_per_chunk = factor.get() as usize;
-        let mut report = RepairReport::default();
-        let mut targets = self.placement_targets()?;
-        let mut ownership = HashMap::new();
-        for chunk in self.catalog.chunk_replicas()? {
-            if chunk.holders.len() > replicas_per_chunk {
-                for account_id in
-                    self.extra_replicas(&chunk.holders, replicas_per_chunk, &mut ownership)
-                {
-                    self.catalog.discard_replica(ReplicaRef {
-                        chunk_id: &chunk.id,
-                        account_id,
-                    })?;
-                    report.replicas_removed += 1;
-                }
-                continue;
-            }
-            if chunk.holders.len() == replicas_per_chunk {
-                continue;
-            }
-            let Ok(FetchedChunk { blob, .. }) = self.read_chunk(&chunk.id, &chunk.holders) else {
-                continue;
-            };
-            let placed = held_by(&targets, &chunk.holders);
-            // Whatever cannot be placed now, the next Repair tries again.
-            let added = self.place_replicas(
-                &mut targets,
-                factor,
-                &chunk.id,
-                &blob,
-                placed,
-                Shortfall::Accept,
-            )?;
-            report.replicas_added += self.record_replicas(&chunk.id, &added, &blob)?;
-        }
-        drop(targets);
-        // Uploads that were not recorded are garbage.
-        self.collect_garbage();
-        self.snapshot_after_change();
-        report.under_replicated_files = self.under_replicated_files()?;
-        Ok(report)
-    }
-
-    /// Moves every Replica on `account_id` elsewhere, so each of its Chunks
-    /// meets the Replication Factor without it. Every move is planned
-    /// against live Room first, and nothing moves unless all of them fit.
-    /// Each Chunk is read from any good Replica, the draining account's
-    /// first. Stops at the first failure; Replicas already added stay.
-    /// Returns how many new Replicas were added.
-    fn drain(&self, account_id: i64, name: &str) -> Result<u64> {
-        let factor = self.catalog.replication_factor()?;
-        let mut holders: HashMap<String, Vec<i64>> = self
-            .catalog
-            .chunk_replicas()?
-            .into_iter()
-            .map(|c| (c.id, c.holders))
-            .collect();
-        let drained: Vec<DrainedReplica> = self
-            .catalog
-            .replicas_on(account_id)?
-            .into_iter()
-            .map(|replica| {
-                let mut other_holders = holders.remove(&replica.chunk_id).unwrap_or_default();
-                other_holders.retain(|&h| h != account_id);
-                DrainedReplica {
-                    replica,
-                    other_holders,
-                }
-            })
-            .collect();
-        let chunks_without_room = self.plan_drain(account_id, factor, &drained)?;
-        if chunks_without_room > 0 {
-            return Err(Error::NoRoomToDrain {
-                name: name.to_owned(),
-                chunks: chunks_without_room,
-            });
-        }
-
-        let mut targets = self.drain_targets(account_id)?;
-        let mut replicas_added = 0;
-        for DrainedReplica {
-            replica,
-            other_holders,
-        } in drained
-        {
-            let moved =
-                self.move_replica(&mut targets, factor, account_id, &replica, &other_holders);
-            match moved {
-                Ok(added) => replicas_added += added,
-                Err(source) => {
-                    return Err(Error::DrainInterrupted {
-                        name: name.to_owned(),
-                        replicas_added,
-                        source: Box::new(source),
-                    });
-                }
-            }
-        }
-        Ok(replicas_added)
     }
 
     /// Gives a drained Replica's Chunk the Replicas it lacks without
