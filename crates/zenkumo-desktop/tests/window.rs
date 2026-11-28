@@ -216,10 +216,17 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     click(cx, window, "retry");
     // Sooner than the next poll could have done it. A Windows runner takes
     // about 1.4 s.
-    cx.wait_for(window, every / 2, |window, _| {
-        window.try_find("unreachable").is_none()
-    })
-    .await;
+    let clicked = std::time::Instant::now();
+    while exists(cx, window, "unreachable") && clicked.elapsed() < every / 2 {
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert!(
+        !exists(cx, window, "unreachable"),
+        "after {:?}, Retry left: {:?}",
+        clicked.elapsed(),
+        label(cx, window, "unreachable"),
+    );
     assert!(!exists(cx, window, "as-of"));
 }
 
