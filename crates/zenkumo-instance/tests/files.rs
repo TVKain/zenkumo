@@ -129,3 +129,33 @@ fn a_folder_that_is_not_there_is_said() {
         "{error:?}"
     );
 }
+
+#[test]
+fn a_file_is_read_whole_with_its_size_known_first() {
+    // Bigger than a Chunk, so it comes from more than one.
+    let big: Vec<u8> = (0..9 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let (_dir, client) = instance_with(&["/Ảnh"], &[("/Ảnh/bé #1.bin", &big), ("/empty.txt", b"")]);
+
+    let mut file = client.read("/Ảnh/bé #1.bin").unwrap();
+    assert_eq!(file.size(), big.len() as u64);
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut got).unwrap();
+    assert!(got == big, "the file came back different");
+
+    let mut empty = client.read("/empty.txt").unwrap();
+    assert_eq!(empty.size(), 0);
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut empty, &mut got).unwrap();
+    assert!(got.is_empty());
+}
+
+#[test]
+fn reading_a_file_that_is_not_there_is_said() {
+    let (_dir, client) = instance_with(&[], &[]);
+
+    let error = client.read("/Gone.txt").unwrap_err();
+    assert!(
+        matches!(&error, ClientError::NotFound(path) if path == "/Gone.txt"),
+        "{error:?}"
+    );
+}

@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use zenkumo_desktop::files::{Column, Sort, child, crumbs, parent, sorted};
+use zenkumo_desktop::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
 use zenkumo_instance::files::{Entry, Kind};
 
 fn entry(name: &str, kind: Kind, size: u64, age_secs: u64) -> Entry {
@@ -86,4 +86,79 @@ fn a_recent_change_is_said_by_how_long_ago_and_an_older_one_by_its_date() {
         + Duration::from_hours(1_709_164_800 / 3600)
         + Duration::from_hours(1);
     assert_eq!(modified(leap), "2024-02-29");
+}
+
+#[test]
+fn keeping_both_numbers_the_name_before_its_extension() {
+    use zenkumo_desktop::files::kept_both;
+    assert_eq!(kept_both("notes.txt", 1), "notes (1).txt");
+    assert_eq!(kept_both("archive.tar.gz", 2), "archive.tar (2).gz");
+    assert_eq!(kept_both("Photos", 1), "Photos (1)");
+    assert_eq!(kept_both(".bashrc", 1), ".bashrc (1)");
+}
+
+fn order() -> Vec<String> {
+    ["A", "B", "C", "D", "E"].map(String::from).to_vec()
+}
+
+fn picked(selection: &Selection) -> Vec<&str> {
+    selection.names().iter().map(String::as_str).collect()
+}
+
+#[test]
+fn a_click_selects_one_row_and_ctrl_click_adds_or_takes_away() {
+    let order = order();
+    let mut s = Selection::default();
+    s.pick("B", Pick::Only, &order);
+    assert_eq!(picked(&s), ["B"]);
+    s.pick("D", Pick::Toggle, &order);
+    assert_eq!(picked(&s), ["B", "D"]);
+    s.pick("B", Pick::Toggle, &order);
+    assert_eq!(picked(&s), ["D"]);
+    assert_eq!(s.cursor(), Some("B"));
+    s.pick("A", Pick::Only, &order);
+    assert_eq!(picked(&s), ["A"]);
+}
+
+#[test]
+fn shift_click_selects_the_rows_between() {
+    let order = order();
+    let mut s = Selection::default();
+    s.pick("B", Pick::Only, &order);
+    s.pick("D", Pick::Range, &order);
+    assert_eq!(picked(&s), ["B", "C", "D"]);
+    // From the same anchor, the other way.
+    s.pick("A", Pick::Range, &order);
+    assert_eq!(picked(&s), ["A", "B"]);
+    assert_eq!(s.cursor(), Some("A"));
+}
+
+#[test]
+fn the_arrow_keys_move_and_shift_extends() {
+    let order = order();
+    let mut s = Selection::default();
+    // Nothing selected: the first row.
+    s.step(1, false, &order);
+    assert_eq!(picked(&s), ["A"]);
+    s.step(1, false, &order);
+    assert_eq!(picked(&s), ["B"]);
+    s.step(1, true, &order);
+    s.step(1, true, &order);
+    assert_eq!(picked(&s), ["B", "C", "D"]);
+    s.step(-1, true, &order);
+    assert_eq!(picked(&s), ["B", "C"]);
+    // Past the end stays on the last row.
+    s.step(9, false, &order);
+    assert_eq!(picked(&s), ["E"]);
+}
+
+#[test]
+fn rows_gone_from_the_folder_are_no_longer_selected() {
+    let order = order();
+    let mut s = Selection::default();
+    s.pick("B", Pick::Only, &order);
+    s.pick("D", Pick::Range, &order);
+    s.keep_only(&["A".to_owned(), "C".to_owned()]);
+    assert_eq!(picked(&s), ["C"]);
+    assert_eq!(s.cursor(), None);
 }

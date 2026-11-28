@@ -3,7 +3,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, Selectable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyBinding,
     ParentElement, Role, SharedString, Styled, TestSupportExt, Window, div, prelude::*, px,
@@ -13,7 +13,7 @@ use zenkumo_instance::files::{Entry, Kind as EntryKind};
 
 use super::notice::{Kind, notice};
 use super::{Main, Page, Screen, ZenkumoApp, muted, unreachable};
-use crate::files::{Column, Sort, child, crumbs, parent, sorted};
+use crate::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
 use crate::words::{modified, size};
 
 gpui_kit::actions!(
@@ -26,7 +26,11 @@ gpui_kit::actions!(
         /// Select the next row.
         SelectNext,
         /// Select the row before.
-        SelectPrevious
+        SelectPrevious,
+        /// Add the next row to the selection.
+        ExtendNext,
+        /// Add the row before to the selection.
+        ExtendPrevious
     ]
 );
 
@@ -39,6 +43,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", GoUp, Some(CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(CONTEXT)),
         KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
+        KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
+        KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
     ]);
 }
 
@@ -48,8 +54,8 @@ pub(super) struct Browser {
     /// The folder's folders and files in `sort` order, once listed.
     pub listing: Option<Vec<Entry>>,
     pub sort: Sort,
-    /// The name of the selected row.
-    pub selected: Option<String>,
+    /// The selected rows.
+    pub selection: Selection,
     /// Why the folder could not be listed.
     pub problem: Option<String>,
 }
@@ -60,7 +66,7 @@ impl Default for Browser {
             folder: "/".to_owned(),
             listing: None,
             sort: Sort::default(),
-            selected: None,
+            selection: Selection::default(),
             problem: None,
         }
     }
@@ -82,13 +88,30 @@ pub(super) fn render(
             this.open_selected(window, cx);
         }))
         .on_action(cx.listener(|this, _: &GoUp, window, cx| this.go_up(window, cx)))
-        .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_next(1, cx)))
-        .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_next(-1, cx)))
+        .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_next(1, false, cx)))
+        .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
+            this.select_next(-1, false, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.select_next(1, true, cx)))
+        .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| {
+            this.select_next(-1, true, cx);
+        }))
         .gap_4();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
     }
-    page = page.child(breadcrumb(&browser.folder, cx));
+    page = page.child(
+        h_flex()
+            .gap_3()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(breadcrumb(&browser.folder, cx)),
+            )
+            .child(download_button(browser, cx)),
+    );
     if let Some(problem) = &browser.problem {
         page = page.child(notice("files-problem", Kind::Problem, problem.clone(), cx));
     }
@@ -122,13 +145,31 @@ pub(super) fn render(
             if listing.len() == 1 { "" } else { "s" }
         )));
     for entry in listing {
-        let selected = browser.selected.as_deref() == Some(entry.name.as_str());
+        let selected = browser.selection.contains(&entry.name);
         list = list.child(row(entry, selected, cx));
     }
     if main.unreachable.is_some() {
         list = list.opacity(0.6);
     }
     page.child(list).into_any_element()
+}
+
+/// Downloads the selected rows; said with what it downloads.
+fn download_button(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let picked = browser.selection.names();
+    let said = match picked {
+        [] => "Download".to_owned(),
+        [one] => format!("Download {one}"),
+        many => format!("Download {} items", many.len()),
+    };
+    Button::new("download")
+        .outline()
+        .icon(IconName::Download)
+        .label("Download")
+        .accessibility_label(SharedString::from(said))
+        .disabled(picked.is_empty() || browser.listing.is_none())
+        .on_click(cx.listener(|this, _, window, cx| this.download_selected(window, cx)))
+        .into_any_element()
 }
 
 fn folder_name(folder: &str) -> String {
@@ -282,8 +323,16 @@ fn row(entry: &Entry, selected: bool, cx: &mut Context<ZenkumoApp>) -> AnyElemen
         row = row.border_1().border_color(gpui_kit::transparent_black());
     }
     row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-        this.select(name.clone(), window, cx);
-        if folder && event.click_count() >= 2 {
+        let modifiers = event.modifiers();
+        let how = if modifiers.shift {
+            Pick::Range
+        } else if modifiers.secondary(cx) {
+            Pick::Toggle
+        } else {
+            Pick::Only
+        };
+        this.select(&name, how, window, cx);
+        if folder && how == Pick::Only && event.click_count() >= 2 {
             this.open_selected(window, cx);
         }
     }))
@@ -317,13 +366,7 @@ impl ZenkumoApp {
                 match result {
                     Ok(mut entries) => {
                         sorted(&mut entries, browser.sort);
-                        if browser
-                            .selected
-                            .as_ref()
-                            .is_some_and(|s| !entries.iter().any(|e| &e.name == s))
-                        {
-                            browser.selected = None;
-                        }
+                        browser.selection.keep_only(&names(&entries));
                         browser.listing = Some(entries);
                         browser.problem = None;
                     }
@@ -357,12 +400,14 @@ impl ZenkumoApp {
         };
         if main.files.folder != folder {
             // Coming back up, the folder left is the one selected.
-            let left = (parent(&main.files.folder).as_deref() == Some(folder.as_str()))
-                .then(|| folder_name(&main.files.folder));
+            let mut selection = Selection::default();
+            if parent(&main.files.folder).as_deref() == Some(folder.as_str()) {
+                selection.pick(&folder_name(&main.files.folder), Pick::Only, &[]);
+            }
             main.files = Browser {
                 folder,
                 sort: main.files.sort,
-                selected: left,
+                selection,
                 ..Browser::default()
             };
         }
@@ -370,31 +415,23 @@ impl ZenkumoApp {
         self.load_files(window, cx);
     }
 
-    fn select(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn select(&mut self, name: &str, how: Pick, window: &mut Window, cx: &mut Context<Self>) {
         self.files_focus.focus(window, cx);
         if let Screen::Main(main) = &mut self.screen {
-            main.files.selected = Some(name);
+            let browser = &mut main.files;
+            let order = browser.listing.as_deref().map_or_default(names);
+            browser.selection.pick(name, how, &order);
             cx.notify();
         }
     }
 
-    fn select_next(&mut self, step: isize, cx: &mut Context<Self>) {
+    fn select_next(&mut self, step: isize, extend: bool, cx: &mut Context<Self>) {
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
         let browser = &mut main.files;
-        let Some(listing) = browser.listing.as_ref().filter(|l| !l.is_empty()) else {
-            return;
-        };
-        let at = browser
-            .selected
-            .as_ref()
-            .and_then(|s| listing.iter().position(|e| &e.name == s));
-        let next = match at {
-            None => 0,
-            Some(i) => i.saturating_add_signed(step).min(listing.len() - 1),
-        };
-        browser.selected = Some(listing[next].name.clone());
+        let order = browser.listing.as_deref().map_or_default(names);
+        browser.selection.step(step, extend, &order);
         cx.notify();
     }
 
@@ -405,7 +442,7 @@ impl ZenkumoApp {
         let browser = &main.files;
         let Some(entry) = browser.listing.as_ref().and_then(|l| {
             l.iter()
-                .find(|e| Some(&e.name) == browser.selected.as_ref())
+                .find(|e| Some(e.name.as_str()) == browser.selection.cursor())
         }) else {
             return;
         };
@@ -440,4 +477,8 @@ impl ZenkumoApp {
     pub(super) fn on_files(&self) -> bool {
         matches!(&self.screen, Screen::Main(m) if m.page == Page::Files)
     }
+}
+
+fn names(entries: &[Entry]) -> Vec<String> {
+    entries.iter().map(|e| e.name.clone()).collect()
 }

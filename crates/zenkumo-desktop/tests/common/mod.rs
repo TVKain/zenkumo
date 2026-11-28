@@ -1,12 +1,14 @@
 //! A real Instance on a temp folder, for the app to reach as a Device.
 #![allow(dead_code)]
 
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use zenkumo_core::{
@@ -148,6 +150,7 @@ pub struct Relay {
     /// Connections that got through to the Instance, and that were cut.
     passed: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
 }
 
 impl Relay {
@@ -159,8 +162,9 @@ impl Relay {
             open: Arc::default(),
             passed: Arc::default(),
             dropped: Arc::default(),
+            paused: Arc::default(),
         };
-        let (to, open) = (relay.to.clone(), relay.open.clone());
+        let (to, open, held) = (relay.to.clone(), relay.open.clone(), relay.paused.clone());
         let (passed, dropped) = (relay.passed.clone(), relay.dropped.clone());
         thread::spawn(move || {
             for app in listener.incoming() {
@@ -179,8 +183,12 @@ impl Relay {
                 let mut streams = open.lock().unwrap();
                 streams.push(app.try_clone().unwrap());
                 streams.push(instance.try_clone().unwrap());
-                pump(app.try_clone().unwrap(), instance.try_clone().unwrap());
-                pump(instance, app);
+                pump(
+                    app.try_clone().unwrap(),
+                    instance.try_clone().unwrap(),
+                    held.clone(),
+                );
+                pump(instance, app, held.clone());
             }
         });
         relay
@@ -206,6 +214,16 @@ impl Relay {
         )
     }
 
+    /// Holds everything sent either way until `resume`, the line still
+    /// open.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
     fn close_open(&self) {
         for stream in self.open.lock().unwrap().drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
@@ -217,9 +235,25 @@ fn host(url: &str) -> String {
     url.trim_start_matches("http://").to_owned()
 }
 
-fn pump(mut from: TcpStream, mut to: TcpStream) {
+fn pump(mut from: TcpStream, mut to: TcpStream, paused: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let _ = std::io::copy(&mut from, &mut to);
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            while paused.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            match from.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    while paused.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if to.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         let _ = to.shutdown(Shutdown::Write);
     });
 }
