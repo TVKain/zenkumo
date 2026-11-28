@@ -664,3 +664,20 @@ fn an_account_whose_snapshots_will_not_download_reports_why() {
         restored.err()
     );
 }
+
+#[test]
+fn a_put_under_way_when_the_snapshot_was_taken_is_not_restored() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/kept", &b"kept"[..]).unwrap();
+    let mut put = f.drive.begin_put("/unfinished").unwrap();
+    put = f.drive.put_chunk(put, &content(1)).unwrap();
+    // A change mid-Put takes a Catalog Snapshot with the Put in it.
+    f.drive.mkdir("/made-mid-put").unwrap();
+
+    let drive = restore(&f, "restored", "a", PASSPHRASE).unwrap();
+    assert_eq!(names(&drive), ["kept", "made-mid-put"]);
+    let accounts = drive.storage_accounts().unwrap();
+    assert_eq!(accounts[0].replicas, 1, "only /kept's Chunk counts");
+    drop(put);
+}
