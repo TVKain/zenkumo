@@ -3,15 +3,18 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, ExternalPaths, FocusHandle, FontWeight, IntoElement,
-    KeyBinding, ParentElement, Role, SharedString, Styled, TestSupportExt, Window, div, prelude::*,
-    px,
+    AnyElement, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
+    IntoElement, KeyBinding, MouseButton, ParentElement, Role, SharedString, Styled,
+    TestSupportExt, Window, div, prelude::*, px,
 };
 use zenkumo_instance::ClientError;
 use zenkumo_instance::files::{Entry, Kind as EntryKind};
 
+use super::manage::{Renaming, on_app};
 use super::notice::{Kind, notice};
 use super::{Main, Page, Screen, ZenkumoApp, muted, unreachable};
 use crate::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
@@ -31,7 +34,13 @@ gpui_kit::actions!(
         /// Add the next row to the selection.
         ExtendNext,
         /// Add the row before to the selection.
-        ExtendPrevious
+        ExtendPrevious,
+        /// Rename the selected row in place.
+        Rename,
+        /// Delete the selected rows, after asking.
+        DeleteSelected,
+        /// Leave a rename unfinished.
+        CancelRename
     ]
 );
 
@@ -46,6 +55,11 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
         KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
         KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
+        KeyBinding::new("f2", Rename, Some(CONTEXT)),
+        KeyBinding::new("delete", DeleteSelected, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteSelected, Some(CONTEXT)),
+        KeyBinding::new("escape", CancelRename, Some(CONTEXT)),
     ]);
 }
 
@@ -59,6 +73,10 @@ pub(super) struct Browser {
     pub selection: Selection,
     /// Why the folder could not be listed.
     pub problem: Option<String>,
+    /// The row being renamed.
+    pub renaming: Option<Renaming>,
+    /// The row to select once the folder is listed again.
+    pub then_select: Option<String>,
 }
 
 impl Default for Browser {
@@ -69,6 +87,8 @@ impl Default for Browser {
             sort: Sort::default(),
             selection: Selection::default(),
             problem: None,
+            renaming: None,
+            then_select: None,
         }
     }
 }
@@ -96,6 +116,15 @@ pub(super) fn render(
         .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.select_next(1, true, cx)))
         .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| {
             this.select_next(-1, true, cx);
+        }))
+        .on_action(cx.listener(|this, _: &Rename, window, cx| this.start_rename(window, cx)))
+        .on_action(cx.listener(|this, _: &DeleteSelected, window, cx| {
+            this.ask_delete(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CancelRename, window, cx| {
+            if !this.cancel_rename(window, cx) {
+                cx.propagate();
+            }
         }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
             if let Screen::Main(main) = &this.screen {
@@ -154,7 +183,12 @@ pub(super) fn render(
         )));
     for entry in listing {
         let selected = browser.selection.contains(&entry.name);
-        list = list.child(row(entry, selected, cx));
+        let renaming = browser
+            .renaming
+            .as_ref()
+            .filter(|r| r.name == entry.name)
+            .map(|r| &r.input);
+        list = list.child(row(entry, selected, renaming, cx));
     }
     if main.unreachable.is_some() {
         list = list.opacity(0.6);
@@ -164,8 +198,22 @@ pub(super) fn render(
 
 /// Upload files, Upload folder, and Download.
 fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let picked = browser.selection.names();
+    let delete_said = match picked {
+        [] => "Delete".to_owned(),
+        [one] => format!("Delete {one}"),
+        many => format!("Delete {} items", many.len()),
+    };
     h_flex()
         .gap_2()
+        .child(
+            Button::new("new-folder")
+                .outline()
+                .icon(IconName::FolderPlus)
+                .label("New folder")
+                .disabled(browser.listing.is_none())
+                .on_click(cx.listener(|this, _, window, cx| this.new_folder(window, cx))),
+        )
         .child(
             Button::new("upload-files")
                 .outline()
@@ -185,6 +233,15 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                 })),
         )
         .child(download_button(browser, cx))
+        .child(
+            Button::new("delete")
+                .ghost()
+                .icon(IconName::Trash)
+                .accessibility_label(SharedString::from(delete_said))
+                .tooltip("Delete")
+                .disabled(picked.is_empty() || browser.listing.is_none())
+                .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
+        )
         .into_any_element()
 }
 
@@ -292,7 +349,12 @@ fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         .into_any_element()
 }
 
-fn row(entry: &Entry, selected: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn row(
+    entry: &Entry,
+    selected: bool,
+    renaming: Option<&Entity<InputState>>,
+    cx: &mut Context<ZenkumoApp>,
+) -> AnyElement {
     let folder = entry.kind == EntryKind::Folder;
     let when = modified(entry.modified);
     let (what, icon) = if folder {
@@ -321,14 +383,7 @@ fn row(entry: &Entry, selected: bool, cx: &mut Context<ZenkumoApp>) -> AnyElemen
                 .min_w_0()
                 .gap_2()
                 .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(entry.name.clone()),
-                ),
+                .child(name_cell(entry, renaming)),
         )
         .child(
             div()
@@ -368,20 +423,77 @@ fn row(entry: &Entry, selected: bool, cx: &mut Context<ZenkumoApp>) -> AnyElemen
                 }
             }));
     }
-    row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-        let modifiers = event.modifiers();
-        let how = if modifiers.shift {
-            Pick::Range
-        } else if modifiers.secondary(cx) {
-            Pick::Toggle
-        } else {
-            Pick::Only
-        };
-        this.select(&name, how, window, cx);
-        if folder && how == Pick::Only && event.click_count() >= 2 {
-            this.open_selected(window, cx);
-        }
-    }))
+    let editing = renaming.is_some();
+    let right = name.clone();
+    let row = row
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, window, cx| {
+                if let Screen::Main(main) = &this.screen
+                    && !main.files.selection.contains(&right)
+                {
+                    this.select(&right, Pick::Only, window, cx);
+                }
+            }),
+        )
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            // A click in the name being typed stays in it.
+            if editing {
+                return;
+            }
+            let modifiers = event.modifiers();
+            let how = if modifiers.shift {
+                Pick::Range
+            } else if modifiers.secondary(cx) {
+                Pick::Toggle
+            } else {
+                Pick::Only
+            };
+            this.select(&name, how, window, cx);
+            if folder && how == Pick::Only && event.click_count() >= 2 {
+                this.open_selected(window, cx);
+            }
+        }));
+    with_menu(row, cx)
+}
+
+/// A row's name, or the field its new name is typed in while it is renamed.
+fn name_cell(entry: &Entry, renaming: Option<&Entity<InputState>>) -> AnyElement {
+    match renaming {
+        Some(input) => div()
+            .flex_1()
+            .child(
+                Input::new(input)
+                    .id("rename-input")
+                    .small()
+                    .aria_label(SharedString::from(format!("New name for {}", entry.name))),
+            )
+            .into_any_element(),
+        None => div()
+            .font_weight(FontWeight::MEDIUM)
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(entry.name.clone())
+            .into_any_element(),
+    }
+}
+
+/// `row` with the menu a right-click on it opens.
+fn with_menu<E: ContextMenuExt + IntoElement + 'static>(
+    row: E,
+    cx: &mut Context<ZenkumoApp>,
+) -> AnyElement {
+    let app = cx.entity().downgrade();
+    row.context_menu(move |menu, _, _| {
+        menu.item(
+            PopupMenuItem::new("Download\u{2026}")
+                .on_click(on_app(&app, ZenkumoApp::download_selected)),
+        )
+        .item(PopupMenuItem::new("Rename").on_click(on_app(&app, ZenkumoApp::start_rename)))
+        .separator()
+        .item(PopupMenuItem::new("Delete\u{2026}").on_click(on_app(&app, ZenkumoApp::ask_delete)))
+    })
     .into_any_element()
 }
 
@@ -412,7 +524,12 @@ impl ZenkumoApp {
                 match result {
                     Ok(mut entries) => {
                         sorted(&mut entries, browser.sort);
-                        browser.selection.keep_only(&names(&entries));
+                        let order = names(&entries);
+                        browser.selection.keep_only(&order);
+                        if let Some(name) = browser.then_select.take() {
+                            browser.selection = Selection::default();
+                            browser.selection.pick(&name, Pick::Only, &order);
+                        }
                         browser.listing = Some(entries);
                         browser.problem = None;
                     }
@@ -485,6 +602,9 @@ impl ZenkumoApp {
         let Screen::Main(main) = &self.screen else {
             return;
         };
+        if main.files.renaming.is_some() {
+            return;
+        }
         let browser = &main.files;
         let Some(entry) = browser.listing.as_ref().and_then(|l| {
             l.iter()
