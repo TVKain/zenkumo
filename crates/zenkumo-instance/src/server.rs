@@ -52,7 +52,16 @@ impl Default for Options {
 /// Serves the Virtual Drive in `home` on `listener` until the process
 /// stops. It starts locked, whatever state it was last left in, unless
 /// `options` give the Passphrase to unlock with unattended.
-pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_core::Result<()> {
+///
+/// It calls `ready` once it has claimed `home`, with its address recorded,
+/// and opened the drive: from then on, a local command finds the home
+/// served. An error from `ready` stops it there.
+pub fn serve(
+    home: &Path,
+    listener: TcpListener,
+    options: &Options,
+    ready: impl FnOnce() -> io::Result<()>,
+) -> zenkumo_core::Result<()> {
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
@@ -66,6 +75,7 @@ pub fn serve(home: &Path, listener: TcpListener, options: &Options) -> zenkumo_c
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
     });
+    ready()?;
     // Locks are enforced, and expire (ADR 0009).
     let dav = DavHandler::builder()
         .filesystem(Box::new(DriveFs::new(Arc::clone(&instance), uploads)))
@@ -523,4 +533,40 @@ async fn revoke_device(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use zenkumo_core::{InitOptions, KdfCost, LocalWriteLock, ReplicationFactor};
+
+    use super::*;
+
+    #[test]
+    fn the_home_is_claimed_and_its_address_recorded_before_it_is_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        Drive::init(
+            &home,
+            &InitOptions {
+                passphrase: "pw".into(),
+                kdf: KdfCost::Testing,
+                replication_factor: ReplicationFactor::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let mut checked = false;
+        let stopped = serve(&home, listener, &Options::default(), || {
+            match LocalWriteLock::claim(&home, || panic!("waited")) {
+                Err(Error::Served(served)) => assert_eq!(served, url),
+                other => panic!("a local writer was not refused: {other:?}"),
+            }
+            checked = true;
+            Err(io::Error::other("checked; stop here"))
+        });
+        assert!(checked, "never ready");
+        assert!(stopped.is_err());
+    }
 }

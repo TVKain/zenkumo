@@ -409,9 +409,13 @@ fn serve(
         .transpose()?;
     let listener =
         TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
-    println!("Listening on http://{}", listener.local_addr()?);
-    io::stdout().flush()?;
-    zenkumo_instance::serve(home, listener, &options)?;
+    let addr = listener.local_addr()?;
+    // Only once the home is claimed, so whoever waits for this line finds
+    // it served (#93).
+    zenkumo_instance::serve(home, listener, &options, || {
+        println!("Listening on http://{addr}");
+        io::stdout().flush()
+    })?;
     Ok(())
 }
 
