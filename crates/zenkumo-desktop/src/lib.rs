@@ -1,0 +1,9 @@
+//! The Zenkumo desktop app: a Device's control panel for one Zenkumo
+//! Instance (ADR 0012).
+
+pub mod assets;
+pub mod overview;
+pub mod remember;
+pub mod sign_in;
+pub mod ui;
+pub mod words;

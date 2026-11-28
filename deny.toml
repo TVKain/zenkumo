@@ -11,10 +11,13 @@ yanked = "deny"
 [licenses]
 # Permissive licenses only. Add to this list deliberately.
 allow = [
+  "0BSD",
   "MIT",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
   "BSD-3-Clause",
+  "CC0-1.0",
   "ISC",
   "Unicode-3.0",
   "Zlib",
@@ -23,6 +26,13 @@ confidence-threshold = 0.9
 exceptions = [
   # MPL-2.0 is file-level copyleft: fine to depend on unmodified.
   { crate = "option-ext", allow = ["MPL-2.0"] },
+  # The desktop app's GPUI: cbindgen runs only at build time, and dwrote
+  # reads fonts on Windows.
+  { crate = "cbindgen", allow = ["MPL-2.0"] },
+  { crate = "dwrote", allow = ["MPL-2.0"] },
+  # Reaches the desktop app only under cfg(fuzzing), so it is never built;
+  # NCSA is LLVM's old permissive licence.
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
   # Mozilla's CA root list, as data; a permissive licence.
   { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
   { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },

@@ -23,6 +23,15 @@ pub enum ClientError {
     /// The Instance answered, and said no.
     #[error("{0}")]
     Refused(String),
+    /// The Instance does not know this Device Token.
+    #[error("{0}")]
+    UnknownDeviceToken(String),
+    /// The Passphrase given to unlock with is not the drive's.
+    #[error("{0}")]
+    WrongPassphrase(String),
+    /// The Instance is locked: it serves nothing until it is unlocked.
+    #[error("{0}")]
+    Locked(String),
     #[error("`{url}` is not the URL of an Instance; give one such as https://zenkumo.example.com")]
     BadUrl { url: String },
     #[error(
@@ -47,6 +56,15 @@ pub struct Client {
     patient: Agent,
     connect: Duration,
     answer: Duration,
+}
+
+/// Shows which Instance, never the Device Token.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -219,7 +237,12 @@ impl Client {
             url: self.url.clone(),
             detail: format!("it answered {status}"),
         })?;
-        Err(ClientError::Refused(refusal.error))
+        Err(match status.as_u16() {
+            401 => ClientError::UnknownDeviceToken(refusal.error),
+            403 => ClientError::WrongPassphrase(refusal.error),
+            423 => ClientError::Locked(refusal.error),
+            _ => ClientError::Refused(refusal.error),
+        })
     }
 
     /// Why a request got no answer, in words that say what to check.

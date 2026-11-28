@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/zenkumo-core", "crates/zenkumo-cli", "crates/zenkumo-instance"]
+# Its own workspace, so GPUI stays out of these builds (ADR 0012).
+exclude = ["crates/zenkumo-desktop"]
 
 [workspace.package]
 edition = "2024"

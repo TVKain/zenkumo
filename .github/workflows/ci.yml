@@ -165,3 +165,68 @@ jobs:
         run: |
           sudo apt-get install -y -q time
           .github/scripts/bench.sh target/debug/zenkumo
+
+  # The desktop app is its own workspace, so GPUI stays out of the jobs
+  # above (ADR 0012).
+  desktop:
+    name: desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: crates/zenkumo-desktop
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/zenkumo-desktop
+      - name: GPUI's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libzstd-dev \
+            mesa-vulkan-drivers xvfb imagemagick
+      - name: Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo test --locked
+      - name: Launch the app, and photograph its first screen
+        if: runner.os == 'Linux'
+        run: ../../.github/scripts/desktop-launch-test.sh target/debug/zenkumo-desktop
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux' && always()
+        with:
+          name: desktop-screenshot
+          path: crates/zenkumo-desktop/desktop-launch.png
+          if-no-files-found: ignore
+
+  desktop-dependencies:
+    name: desktop dependencies
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/zenkumo-desktop
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
+      - name: Advisories, licenses, bans, sources (deny.toml)
+        run: cargo deny --locked check
+      - name: Unused dependencies
+        run: cargo machete
