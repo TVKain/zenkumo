@@ -3,8 +3,8 @@ name: Release
 # Pushing a v* tag publishes that version (#45): binaries for each target on
 # a GitHub Release, and the container image on GHCR. Nothing is published
 # unless the version matches Cargo.toml, the whole CI gate and the live
-# Discord round trip pass, and the Linux binaries and images about to be
-# shipped pass the end-to-end tests. Once published, what can be downloaded
+# Discord round trip pass, the binaries about to be shipped pass the
+# end-to-end tests on Linux, macOS and Windows, and so do the images. Once published, what can be downloaded
 # is tested again.
 
 on:
@@ -130,9 +130,43 @@ jobs:
       - name: Image test
         run: .github/scripts/image-test.sh zenkumo:release "$BIN"
 
+  others:
+    name: end to end (${{ matrix.target }})
+    needs: [version, binaries]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, exe: "" }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, exe: .exe }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: zenkumo-${{ matrix.target }}
+          path: artifact
+      # pwd -W: on Windows, a path such as D:/a/... that the tests can use.
+      - run: |
+          BIN=$(pwd -W 2>/dev/null || pwd)/dist/zenkumo${{ matrix.exe }}
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp artifact/* "$BIN"
+          chmod +x "$BIN"
+          test "$("$BIN" --version)" = "zenkumo ${{ needs.version.outputs.version }}"
+      # The CLI's end-to-end tests, run on the very binary to be shipped.
+      - name: End-to-end tests of the release binary
+        run: cargo test --locked -p zenkumo-cli --tests
+        env:
+          ZENKUMO_TEST_BIN: ${{ env.BIN }}
+
   image:
     name: container image
-    needs: [version, ci, discord, binaries, linux]
+    needs: [version, ci, discord, binaries, linux, others]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -170,7 +204,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [version, ci, discord, binaries, linux, image]
+    needs: [version, ci, discord, binaries, linux, others, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
