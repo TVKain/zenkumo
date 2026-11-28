@@ -1,0 +1,448 @@
+//! The Settings page: the Replication Factor, the Passphrase, and signing
+//! out.
+
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Disableable, WindowExt, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
+};
+use zenkumo_instance::Client;
+
+use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
+use crate::settings::{self, PassphraseField, PassphraseForm};
+
+pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let mut page = v_flex().gap_6();
+    if let Some(why) = &main.unreachable {
+        page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
+    }
+    if let Some(settings) = &main.settings {
+        page = page.child(settings.clone());
+    }
+    page.into_any_element()
+}
+
+/// One titled part of the page.
+fn section(title: &str, about: &str, body: impl IntoElement, cx: &App) -> impl IntoElement {
+    v_flex()
+        .gap_3()
+        .pb_6()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.to_owned()),
+        )
+        .child(muted(about.to_owned(), cx))
+        .child(body)
+}
+
+impl ZenkumoApp {
+    /// Makes the Settings page's state the first time it is shown.
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let app = cx.entity().downgrade();
+        if let Screen::Main(main) = &mut self.screen
+            && main.settings.is_none()
+        {
+            main.settings = Some(cx.new(|cx| SettingsPage::new(app, client, window, cx)));
+        }
+    }
+
+    /// The Replication Factor and the number of Storage Accounts, as the
+    /// Instance last said.
+    fn replication(&self) -> Option<(u32, usize)> {
+        match &self.screen {
+            Screen::Main(main) => main
+                .overview
+                .as_ref()
+                .map(|o| (o.replication_factor, o.storage_accounts)),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct SettingsPage {
+    app: WeakEntity<ZenkumoApp>,
+    client: Arc<Client>,
+    /// The Replication Factor being chosen, until it is applied.
+    pending: Option<u32>,
+    applying: bool,
+    rf_done: Option<String>,
+    rf_problem: Option<String>,
+    current: Entity<InputState>,
+    new: Entity<InputState>,
+    repeat: Entity<InputState>,
+    changing: bool,
+    passphrase_error: Option<settings::PassphraseError>,
+    passphrase_changed: bool,
+}
+
+impl SettingsPage {
+    fn new(
+        app: WeakEntity<ZenkumoApp>,
+        client: Arc<Client>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut masked = || {
+            let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+            cx.subscribe_in(&input, window, |this: &mut Self, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.change_passphrase(window, cx);
+                }
+            })
+            .detach();
+            input
+        };
+        let (current, new, repeat) = (masked(), masked(), masked());
+        SettingsPage {
+            app,
+            client,
+            pending: None,
+            applying: false,
+            rf_done: None,
+            rf_problem: None,
+            current,
+            new,
+            repeat,
+            changing: false,
+            passphrase_error: None,
+            passphrase_changed: false,
+        }
+    }
+
+    fn step(&mut self, by: i64, now: u32, cx: &mut Context<Self>) {
+        let at = i64::from(self.pending.unwrap_or(now)) + by;
+        let Ok(at) = u32::try_from(at) else {
+            return;
+        };
+        if at == 0 {
+            return;
+        }
+        self.pending = (at != now).then_some(at);
+        self.rf_done = None;
+        self.rf_problem = None;
+        cx.notify();
+    }
+
+    fn apply(&mut self, now: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = self.pending else {
+            return;
+        };
+        if to > now {
+            self.set_factor(to, window, cx);
+            return;
+        }
+        let page = cx.entity().downgrade();
+        let warning = format!(
+            "Each file will be kept on {to} Storage Account(s) instead of {now}. Repair then deletes the Replicas beyond {to}, so files survive the loss of fewer Storage Accounts."
+        );
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let page = page.clone();
+            dialog
+                .title(SharedString::from(format!(
+                    "Lower the Replication Factor to {to}?"
+                )))
+                .w(px(480.))
+                .child(
+                    div()
+                        .id("lower-warning")
+                        .test_support()
+                        .aria_label(SharedString::from(warning.clone()))
+                        .child(muted(warning.clone(), cx)),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-lower")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("confirm-lower")
+                                .danger()
+                                .label(format!("Lower to {to}"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    page.update(cx, |this, cx| this.set_factor(to, window, cx))
+                                        .ok();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn set_factor(&mut self, to: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        self.applying = true;
+        self.rf_problem = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { settings::set_replication_factor(&client, to) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.applying = false;
+                match result {
+                    Ok(()) => {
+                        this.pending = None;
+                        this.rf_done = Some(format!(
+                            "The Replication Factor is now {to}. Repair brings every file to {to} Replica(s) in the background."
+                        ));
+                        this.app
+                            .update(cx, |app, cx| app.load_overview(window, cx))
+                            .ok();
+                    }
+                    Err(e) => this.rf_problem = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn change_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing {
+            return;
+        }
+        let form = PassphraseForm {
+            current: self.current.read(cx).value().to_string(),
+            new: self.new.read(cx).value().to_string(),
+            repeat: self.repeat.read(cx).value().to_string(),
+        };
+        let client = self.client.clone();
+        self.changing = true;
+        self.passphrase_error = None;
+        self.passphrase_changed = false;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { settings::change_passphrase(&client, &form) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.changing = false;
+                let cleared: Vec<_> = match &result {
+                    Ok(()) => vec![this.current.clone(), this.new.clone(), this.repeat.clone()],
+                    Err(e) if e.field == Some(PassphraseField::Current) => {
+                        vec![this.current.clone()]
+                    }
+                    Err(_) => Vec::new(),
+                };
+                for input in cleared {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                match result {
+                    Ok(()) => this.passphrase_changed = true,
+                    Err(e) => this.passphrase_error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn replication_factor(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((now, accounts)) = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).replication())
+        else {
+            return muted("Loading\u{2026}", cx).into_any_element();
+        };
+        let shown = self.pending.unwrap_or(now);
+        let stepper = h_flex()
+            .gap_2()
+            .child(
+                Button::new("rf-lower")
+                    .outline()
+                    .icon(IconName::Minus)
+                    .tooltip("Lower the Replication Factor")
+                    .disabled(shown <= 1 || self.applying)
+                    .on_click(cx.listener(move |this, _, _, cx| this.step(-1, now, cx))),
+            )
+            .child(
+                div()
+                    .id("rf-value")
+                    .test_support()
+                    .aria_label(SharedString::from(shown.to_string()))
+                    .w(px(40.))
+                    .text_center()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shown.to_string()),
+            )
+            .child(
+                Button::new("rf-raise")
+                    .outline()
+                    .icon(IconName::Plus)
+                    .tooltip("Raise the Replication Factor")
+                    .disabled(self.applying)
+                    .on_click(cx.listener(move |this, _, _, cx| this.step(1, now, cx))),
+            )
+            .child(
+                Button::new("rf-apply")
+                    .primary()
+                    .label("Apply")
+                    .loading(self.applying)
+                    .disabled(self.pending.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| this.apply(now, window, cx))),
+            );
+        let mut body = v_flex().gap_3().child(stepper);
+        if usize::try_from(shown).is_ok_and(|n| n > accounts) {
+            body = body.child(Alert::warning(
+                "rf-too-few",
+                format!(
+                    "There are {accounts} Storage Account(s), so files stay Under-replicated until there are {shown}."
+                ),
+            ));
+        }
+        if let Some(done) = &self.rf_done {
+            body = body.child(
+                div()
+                    .id("rf-done")
+                    .role(Role::Status)
+                    .test_support()
+                    .aria_label(SharedString::from(done.clone()))
+                    .child(Alert::success("rf-done-alert", done.clone())),
+            );
+        }
+        if let Some(problem) = &self.rf_problem {
+            body = body.child(
+                div()
+                    .id("rf-problem")
+                    .role(Role::Alert)
+                    .test_support()
+                    .aria_label(SharedString::from(problem.clone()))
+                    .child(Alert::error("rf-problem-alert", problem.clone())),
+            );
+        }
+        body.into_any_element()
+    }
+
+    fn passphrase(&self, cx: &mut Context<Self>) -> AnyElement {
+        let error_on = |field| {
+            self.passphrase_error
+                .as_ref()
+                .filter(|e| e.field == Some(field))
+                .map(|e| e.message.clone())
+        };
+        let mut body = v_flex()
+            .gap_3()
+            .max_w(px(420.))
+            .child(field(
+                "Current Passphrase",
+                Input::new(&self.current)
+                    .id("current-passphrase")
+                    .aria_label("Current Passphrase")
+                    .mask_toggle(),
+                error_on(PassphraseField::Current),
+                "current-passphrase-error",
+                cx,
+            ))
+            .child(field(
+                "New Passphrase",
+                Input::new(&self.new)
+                    .id("new-passphrase")
+                    .aria_label("New Passphrase")
+                    .mask_toggle(),
+                error_on(PassphraseField::New),
+                "new-passphrase-error",
+                cx,
+            ))
+            .child(field(
+                "Repeat the new Passphrase",
+                Input::new(&self.repeat)
+                    .id("repeat-passphrase")
+                    .aria_label("Repeat the new Passphrase")
+                    .mask_toggle(),
+                error_on(PassphraseField::Repeat),
+                "repeat-passphrase-error",
+                cx,
+            ));
+        if let Some(e) = self.passphrase_error.as_ref().filter(|e| e.field.is_none()) {
+            body = body.child(
+                div()
+                    .id("passphrase-problem")
+                    .role(Role::Alert)
+                    .test_support()
+                    .aria_label(SharedString::from(e.message.clone()))
+                    .child(Alert::error("passphrase-problem-alert", e.message.clone())),
+            );
+        }
+        if self.passphrase_changed {
+            body = body.child(
+                div()
+                    .id("passphrase-changed")
+                    .role(Role::Status)
+                    .test_support()
+                    .aria_label("Passphrase changed")
+                    .child(Alert::success(
+                        "passphrase-changed-alert",
+                        "Passphrase changed. Unlock with the new one from now on.",
+                    )),
+            );
+        }
+        body.child(
+            h_flex().child(
+                Button::new("change-passphrase")
+                    .primary()
+                    .label("Change Passphrase")
+                    .loading(self.changing)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.change_passphrase(window, cx)),
+                    ),
+            ),
+        )
+        .into_any_element()
+    }
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = self.app.clone();
+        v_flex()
+            .gap_6()
+            .child(section(
+                "Replication Factor",
+                "How many Storage Accounts each file is kept on. More survives more lost Storage Accounts, and takes more Room.",
+                div().id("rf").child(self.replication_factor(cx)),
+                cx,
+            ))
+            .child(section(
+                "Passphrase",
+                "Unlocks the drive. Changing it re-locks the Master Key; no file is re-encrypted. If it is forgotten, the drive can't be recovered.",
+                self.passphrase(cx),
+                cx,
+            ))
+            .child(section(
+                "Sign out",
+                "Forgets this Instance's address and Device Token on this computer. The Device stays allowed; revoke it on Devices to shut it out.",
+                h_flex().child(
+                    Button::new("settings-sign-out")
+                        .outline()
+                        .icon(IconName::LogOut)
+                        .label("Sign out")
+                        .on_click(move |_, window, cx| {
+                            app.update(cx, |app, cx| app.sign_out(window, cx)).ok();
+                        }),
+                ),
+                cx,
+            ))
+    }
+}

@@ -8,8 +8,8 @@ use std::time::Duration;
 use common::{Instance, PASSPHRASE, Relay, instance, unlocked_then_restarted};
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Point, TestAppContext, WindowBounds, WindowOptions, px,
-    size,
+    AnyWindowHandle, AppContext, Bounds, Point, ScrollDelta, TestAppContext, WindowBounds,
+    WindowOptions, px, size,
 };
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
 use zenkumo_desktop::ui::ZenkumoApp;
@@ -88,6 +88,18 @@ fn type_into(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str,
     cx.update_window(window, |_, window, cx| {
         window.click(id, cx);
         window.input(text, cx);
+    })
+    .unwrap();
+}
+
+/// Scrolls the page to its end.
+fn scroll_down(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "page",
+            ScrollDelta::Pixels(Point::new(px(0.), px(-5000.))),
+            cx,
+        );
     })
     .unwrap();
 }
@@ -518,6 +530,91 @@ async fn revoking_this_computer_signs_the_app_out(cx: &mut TestAppContext) {
     click(cx, window, "revoke-laptop");
     wait_for_label(cx, window, "revoke-warning", |l| l.contains("sign")).await;
     click(cx, window, "confirm-revoke");
+
+    wait_for_id(cx, window, "address").await;
+    let settings = Settings::at(instance.dir.path().join("desktop.json"));
+    assert_eq!(settings.instance(), None);
+}
+
+async fn settings(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
+    let window = open(cx, remembered(instance, true));
+    wait_for_id(cx, window, "replication-factor").await;
+    cx.update_window(window, |_, window, cx| {
+        window.within("sidebar").click("0-3", cx);
+    })
+    .unwrap();
+    wait_for_label(cx, window, "rf-value", |l| l == "1").await;
+    window
+}
+
+#[gpui_kit::test]
+async fn raising_the_replication_factor_says_repair_fills_it_in(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = settings(cx, &instance).await;
+
+    click(cx, window, "rf-raise");
+    wait_for_label(cx, window, "rf-value", |l| l == "2").await;
+    click(cx, window, "rf-apply");
+
+    wait_for_label(cx, window, "rf-done", |l| l.contains("Repair")).await;
+    assert_eq!(instance.client().status().unwrap().replication_factor, 2);
+}
+
+#[gpui_kit::test]
+async fn lowering_the_replication_factor_asks_first(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    zenkumo_desktop::settings::set_replication_factor(&instance.client(), 2).unwrap();
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "replication-factor").await;
+    cx.update_window(window, |_, window, cx| {
+        window.within("sidebar").click("0-3", cx);
+    })
+    .unwrap();
+    wait_for_label(cx, window, "rf-value", |l| l == "2").await;
+
+    click(cx, window, "rf-lower");
+    click(cx, window, "rf-apply");
+    wait_for_label(cx, window, "lower-warning", |l| l.contains("Replicas")).await;
+    assert_eq!(instance.client().status().unwrap().replication_factor, 2);
+
+    click(cx, window, "confirm-lower");
+    wait_for_id(cx, window, "rf-done").await;
+    assert_eq!(instance.client().status().unwrap().replication_factor, 1);
+}
+
+#[gpui_kit::test]
+async fn the_passphrase_is_changed_with_the_current_one(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = settings(cx, &instance).await;
+
+    scroll_down(cx, window);
+    type_into(cx, window, "current-passphrase", "guess");
+    type_into(cx, window, "new-passphrase", "new pw");
+    type_into(cx, window, "repeat-passphrase", "new pw");
+    click(cx, window, "change-passphrase");
+    wait_for_id(cx, window, "current-passphrase-error").await;
+
+    type_into(cx, window, "current-passphrase", PASSPHRASE);
+    click(cx, window, "change-passphrase");
+    wait_for_id(cx, window, "passphrase-changed").await;
+    let still_old = zenkumo_desktop::settings::change_passphrase(
+        &instance.client(),
+        &zenkumo_desktop::settings::PassphraseForm {
+            current: "new pw".into(),
+            new: "x".into(),
+            repeat: "x".into(),
+        },
+    );
+    assert!(still_old.is_ok());
+}
+
+#[gpui_kit::test]
+async fn signing_out_from_settings_forgets_the_instance(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = settings(cx, &instance).await;
+
+    scroll_down(cx, window);
+    click(cx, window, "settings-sign-out");
 
     wait_for_id(cx, window, "address").await;
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
