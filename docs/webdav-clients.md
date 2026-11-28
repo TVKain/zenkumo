@@ -36,6 +36,16 @@ Expected, to be confirmed by hand:
 - WebClient refuses downloads of files over 50 MB by default (`FileSizeLimitInBytes` in the same key).
 - Explorer sets Win32 timestamps with PROPPATCH after it copies a file in. The Instance answers 501. Whether Explorer reports that as an error is for the hand check to find out.
 
+## From the desktop app
+
+The toolbar's "Open in Finder / Explorer / Files" mounts `/dav/` with the OS's own client and opens it:
+
+- **Windows:** `net use * <url>/dav/ <token> /user:zenkumo /persistent:no` takes a free drive letter. The token is an argument of `net`, so other processes of the same user can see it while `net` runs.
+- **Linux:** `gio mount davs://zenkumo@<host>/dav/`, with the token written to its input.
+- **macOS:** `mount volume` through `osascript`, which shows Finder's Connect to Server prompt. The app puts the token on the clipboard for it, and clears it after 60 seconds if it is still there.
+
+Unmount, and signing out, unmount it again.
+
 ## Hand check
 
 To be filled in once, by hand. Mount `http(s)://<instance>/dav/` with the Device's name as the user and its Device Token as the password, then try each of these:

@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Instance, PASSPHRASE, Relay, instance, unlocked_then_restarted};
@@ -11,6 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Bounds, Point, ScrollDelta, TestAppContext, WindowBounds,
     WindowOptions, px, size,
 };
+use zenkumo_desktop::mount::{Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
 use zenkumo_desktop::ui::ZenkumoApp;
 
@@ -49,7 +51,7 @@ fn remembered_at(instance: &Instance, url: &str) -> Remembered {
 }
 
 fn open(cx: &mut TestAppContext, remembered: Remembered) -> AnyWindowHandle {
-    open_polling(cx, remembered, POLL)
+    open_with(cx, remembered, |app| app)
 }
 
 /// Opens the window, looking at the Instance every `every`.
@@ -57,6 +59,26 @@ fn open_polling(
     cx: &mut TestAppContext,
     remembered: Remembered,
     every: Duration,
+) -> AnyWindowHandle {
+    open_custom(cx, remembered, every, |app| app)
+}
+
+/// Opens the window with `tweak` applied to the app.
+fn open_with(
+    cx: &mut TestAppContext,
+    remembered: Remembered,
+    tweak: impl FnOnce(ZenkumoApp) -> ZenkumoApp + 'static,
+) -> AnyWindowHandle {
+    open_custom(cx, remembered, POLL, tweak)
+}
+
+/// Opens the window, looking at the Instance every `every`, with `tweak`
+/// applied to the app.
+fn open_custom(
+    cx: &mut TestAppContext,
+    remembered: Remembered,
+    every: Duration,
+    tweak: impl FnOnce(ZenkumoApp) -> ZenkumoApp + 'static,
 ) -> AnyWindowHandle {
     cx.update(gpui_kit::init);
     cx.update(|cx| {
@@ -69,9 +91,11 @@ fn open_polling(
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| {
-                ZenkumoApp::new(remembered, window, cx)
-                    .polling_every(every)
-                    .clipboard_clears_after(CLIPBOARD)
+                tweak(
+                    ZenkumoApp::new(remembered, window, cx)
+                        .polling_every(every)
+                        .clipboard_clears_after(CLIPBOARD),
+                )
             })
         })
         .expect("open the window")
@@ -644,4 +668,123 @@ async fn a_repair_run_from_the_overview_says_what_it_did(cx: &mut TestAppContext
     click(cx, window, "run-repair");
 
     wait_for_label(cx, window, "upkeep-done", |l| l.contains("Repair done")).await;
+}
+
+/// Stands in for the OS's commands: answers each with `answer`, and keeps
+/// what it was asked to run.
+fn recording(
+    answer: impl Fn(&Command) -> Result<String, String> + Send + Sync + 'static,
+) -> (Runner, Arc<Mutex<Vec<Command>>>) {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let kept = ran.clone();
+    let runner: Runner = Arc::new(move |c: &Command| {
+        kept.lock().unwrap().push(c.clone());
+        answer(c)
+    });
+    (runner, ran)
+}
+
+fn programs(ran: &Mutex<Vec<Command>>) -> Vec<String> {
+    ran.lock()
+        .unwrap()
+        .iter()
+        .map(|c| format!("{} {}", c.program, c.args.join(" ")))
+        .collect()
+}
+
+#[gpui_kit::test]
+async fn the_virtual_drive_is_mounted_opened_and_unmounted_from_the_toolbar(
+    cx: &mut TestAppContext,
+) {
+    let instance = instance(true);
+    let (runner, ran) = recording(|_| Ok(String::new()));
+    let window = open_with(cx, remembered(&instance, true), move |app| {
+        app.mounting_with(Os::Linux, runner, CLIPBOARD)
+    });
+    wait_for_id(cx, window, "replication-factor").await;
+
+    click(cx, window, "open-drive");
+
+    wait_for_label(cx, window, "drive-mounted", |l| {
+        l.starts_with("Mounted at dav://zenkumo@") && l.ends_with("/dav/")
+    })
+    .await;
+    {
+        let ran = ran.lock().unwrap();
+        assert_eq!(ran[0].args[0], "mount");
+        assert_eq!(ran[0].stdin, Some(format!("{}\n", instance.token)));
+        assert_eq!(ran[1].args[0], "open");
+    }
+
+    click(cx, window, "unmount");
+
+    wait_for_id(cx, window, "open-drive").await;
+    assert!(
+        programs(&ran)[2].starts_with("gio mount -u dav://"),
+        "{:?}",
+        programs(&ran)
+    );
+}
+
+#[gpui_kit::test]
+async fn a_mount_that_fails_says_why_and_offers_it_again(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let (runner, _) = recording(|_| Err("gio failed: No such mount".to_owned()));
+    let window = open_with(cx, remembered(&instance, true), move |app| {
+        app.mounting_with(Os::Linux, runner, CLIPBOARD)
+    });
+    wait_for_id(cx, window, "replication-factor").await;
+
+    click(cx, window, "open-drive");
+
+    wait_for_label(cx, window, "drive-problem", |l| l.contains("No such mount")).await;
+    wait_for_id(cx, window, "open-drive").await;
+}
+
+#[gpui_kit::test]
+async fn on_macos_the_token_is_on_the_clipboard_for_finder_then_cleared(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let (runner, ran) = recording(|c| {
+        Ok(if c.program == "osascript" {
+            "file dav:\n".to_owned()
+        } else {
+            String::new()
+        })
+    });
+    let window = open_with(cx, remembered(&instance, true), move |app| {
+        app.mounting_with(Os::MacOs, runner, CLIPBOARD)
+    });
+    wait_for_id(cx, window, "replication-factor").await;
+
+    click(cx, window, "open-drive");
+
+    assert_eq!(clipboard(cx), Some(instance.token.clone()));
+    wait_for_label(cx, window, "drive-mounted", |l| {
+        l == "Mounted at /Volumes/dav"
+    })
+    .await;
+    assert!(!programs(&ran)[0].contains(&instance.token));
+    cx.wait_for(window, PATIENCE, |_, cx| {
+        cx.read_from_clipboard().and_then(|c| c.text()) != Some(instance.token.clone())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn signing_out_unmounts_the_virtual_drive(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let (runner, ran) = recording(|_| Ok(String::new()));
+    let window = open_with(cx, remembered(&instance, true), move |app| {
+        app.mounting_with(Os::Linux, runner, CLIPBOARD)
+    });
+    wait_for_id(cx, window, "replication-factor").await;
+    click(cx, window, "open-drive");
+    wait_for_id(cx, window, "drive-mounted").await;
+
+    click(cx, window, "sign-out");
+
+    cx.wait_for(window, PATIENCE, |_, _| {
+        programs(&ran).iter().any(|p| p.starts_with("gio mount -u"))
+    })
+    .await;
 }

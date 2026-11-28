@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use zenkumo_instance::{Client, ClientError, Devices};
 
+use crate::mount::{self, Os, Runner};
 use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::Remembered;
 use crate::sign_in::{Field, FieldError, InstanceAddress, Reached, sign_in};
@@ -23,6 +24,7 @@ use crate::words::{ago, size};
 
 mod accounts_page;
 mod devices_page;
+mod drive_mount;
 mod settings_page;
 mod upkeep_panel;
 
@@ -103,6 +105,10 @@ struct Main {
     device_problem: Option<String>,
     /// The Settings page, once it has been shown.
     settings: Option<Entity<settings_page::SettingsPage>>,
+    /// Whether the Virtual Drive is mounted here.
+    drive: drive_mount::DriveState,
+    /// Why the last mount or unmount failed.
+    drive_problem: Option<String>,
     /// Scrub or Repair, while one runs.
     upkeep: Option<upkeep_panel::Running>,
     /// What the last Scrub or Repair found or did.
@@ -127,6 +133,12 @@ pub struct ZenkumoApp {
     clipboard_clears_after: Duration,
     /// Clears the clipboard of a copied Device Token.
     clearing_clipboard: Option<Task<()>>,
+    /// The OS whose WebDAV client mounts the Virtual Drive.
+    os: Os,
+    /// Runs the commands that mount it.
+    runner: Runner,
+    /// How long the Device Token stays on the clipboard for Finder.
+    token_on_clipboard_for: Duration,
 }
 
 /// How long a copied Device Token stays on the clipboard.
@@ -147,6 +159,9 @@ impl ZenkumoApp {
             polling: None,
             clipboard_clears_after: CLIPBOARD_CLEARS_AFTER,
             clearing_clipboard: None,
+            os: Os::this(),
+            runner: mount::for_real(),
+            token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
         };
         match (instance, token) {
             (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
@@ -167,6 +182,17 @@ impl ZenkumoApp {
     #[must_use]
     pub fn clipboard_clears_after(mut self, after: Duration) -> Self {
         self.clipboard_clears_after = after;
+        self
+    }
+
+    /// Mounts the Virtual Drive as on `os`, running its commands with
+    /// `runner`, and takes the Device Token off the clipboard after
+    /// `token_clears_after` there.
+    #[must_use]
+    pub fn mounting_with(mut self, os: Os, runner: Runner, token_clears_after: Duration) -> Self {
+        self.os = os;
+        self.runner = runner;
+        self.token_on_clipboard_for = token_clears_after;
         self
     }
 
@@ -335,6 +361,8 @@ impl ZenkumoApp {
             devices: None,
             device_problem: None,
             settings: None,
+            drive: drive_mount::DriveState::Unmounted,
+            drive_problem: None,
             upkeep: None,
             upkeep_done: None,
             upkeep_problem: None,
@@ -408,6 +436,7 @@ impl ZenkumoApp {
 
     /// Forgets the Instance and the Device Token.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unmount_on_sign_out();
         self.remembered.forget();
         self.instance = None;
         self.client = None;
@@ -562,16 +591,21 @@ impl ZenkumoApp {
                 .child(
                     h_flex()
                         .gap_2()
+                        .min_w_0()
+                        .overflow_hidden()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(main.page.title()),
                         )
-                        .child(muted(address.clone(), cx)),
+                        .child(div().min_w_0().truncate().child(muted(address.clone(), cx))),
                 )
                 .child(
                     h_flex()
                         .gap_2()
+                        .flex_shrink_0()
+                        .child(drive_mount::toolbar(main, self.os, cx))
                         .child(status_text("lock-state", "Unlocked", cx))
                         .child(Button::new("sign-out").ghost().label("Sign out").on_click(
                             cx.listener(|this, _, window, cx| this.sign_out(window, cx)),
@@ -599,6 +633,7 @@ impl ZenkumoApp {
                         .min_h_0()
                         .overflow_y_scroll()
                         .p_6()
+                        .children(drive_mount::problem(main))
                         .child(body),
                 ),
             )

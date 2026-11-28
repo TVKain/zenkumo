@@ -1,0 +1,230 @@
+//! Opening the Virtual Drive in the OS's file manager, with the OS's own
+//! WebDAV client: `net use` on Windows, `gio mount` on Linux, Finder's
+//! Connect to Server on macOS. The Instance serves WebDAV at `/dav/` and
+//! takes the Device Token as the Basic auth password; the user name is not
+//! checked.
+
+use std::io::Write;
+use std::process::Stdio;
+use std::sync::Arc;
+
+/// The user name the mount presents.
+const USER: &str = "zenkumo";
+
+/// The OSes the app runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl Os {
+    /// The OS this app was built for.
+    #[must_use]
+    pub fn this() -> Os {
+        if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else {
+            Os::Linux
+        }
+    }
+
+    /// Whether the user types the Device Token into the OS's own prompt,
+    /// so the app puts it on the clipboard first.
+    #[must_use]
+    pub fn asks_for_the_token(self) -> bool {
+        self == Os::MacOs
+    }
+}
+
+/// A program to run, its arguments, and what to write to its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+}
+
+impl Command {
+    fn new(program: &str, args: &[&str]) -> Command {
+        Command {
+            program: program.to_owned(),
+            args: args.iter().map(|&a| a.to_owned()).collect(),
+            stdin: None,
+        }
+    }
+
+    /// Runs it and waits; what it printed, or what went wrong.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be started, or fails.
+    pub fn run(&self) -> Result<String, String> {
+        let mut child = std::process::Command::new(&self.program)
+            .args(&self.args)
+            .stdin(if self.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Couldn't run {}: {e}", self.program))?;
+        if let (Some(input), Some(mut stdin)) = (&self.stdin, child.stdin.take()) {
+            stdin
+                .write_all(input.as_bytes())
+                .map_err(|e| format!("Couldn't talk to {}: {e}", self.program))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{} failed: {e}", self.program))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            Ok(stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let said = [stderr.trim(), stdout.trim()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("no reason given");
+            Err(format!("{} failed: {said}", self.program))
+        }
+    }
+}
+
+/// What runs a [`Command`]: [`Command::run`], or a stand-in in tests.
+pub type Runner = Arc<dyn Fn(&Command) -> Result<String, String> + Send + Sync>;
+
+/// Runs commands for real.
+#[must_use]
+pub fn for_real() -> Runner {
+    Arc::new(Command::run)
+}
+
+/// The Virtual Drive, mounted: where, and how to open and unmount it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mounted {
+    /// Where it is, as the user sees it: `Z:`, `/Volumes/dav`, a `dav://`
+    /// location.
+    pub at: String,
+    pub open: Command,
+    pub unmount: Command,
+}
+
+/// `https://host:port/path/dav/` for the Instance at `url`.
+fn dav_url(url: &str) -> String {
+    format!("{}/dav/", url.trim_end_matches('/'))
+}
+
+/// `url` with the user name in it, as a URL with `scheme`.
+fn with_user(url: &str, https: &str, http: &str) -> String {
+    let dav = dav_url(url);
+    let (scheme, rest) = match dav.split_once("://") {
+        Some(("http", rest)) => (http, rest.to_owned()),
+        Some((_, rest)) => (https, rest.to_owned()),
+        None => (https, dav),
+    };
+    format!("{scheme}://{USER}@{rest}")
+}
+
+fn gio_location(url: &str) -> String {
+    with_user(url, "davs", "dav")
+}
+
+/// What mounts the Virtual Drive of the Instance at `url`.
+#[must_use]
+pub fn mount_command(os: Os, url: &str, token: &str) -> Command {
+    match os {
+        Os::Windows => Command::new(
+            "net",
+            &[
+                "use",
+                "*",
+                &dav_url(url),
+                token,
+                &format!("/user:{USER}"),
+                "/persistent:no",
+            ],
+        ),
+        // gio asks for the password itself; it is answered on its input,
+        // where other users' processes cannot see it.
+        Os::Linux => Command {
+            stdin: Some(format!("{token}\n")),
+            ..Command::new("gio", &["mount", &gio_location(url)])
+        },
+        // Finder asks for it; the app has put it on the clipboard.
+        Os::MacOs => Command::new(
+            "osascript",
+            &[
+                "-e",
+                &format!("mount volume \"{}\"", with_user(url, "https", "http")),
+            ],
+        ),
+    }
+}
+
+/// Where the mount went, from what `mount_command` printed.
+#[must_use]
+pub fn mounted(os: Os, url: &str, printed: &str) -> Mounted {
+    match os {
+        Os::Windows => {
+            // "Drive Z: is now connected to …"
+            let at = printed
+                .split_whitespace()
+                .find(|w| w.len() == 2 && w.ends_with(':'))
+                .unwrap_or("Z:")
+                .to_owned();
+            Mounted {
+                open: Command::new("explorer", &[&format!("{at}\\")]),
+                unmount: Command::new("net", &["use", &at, "/delete", "/y"]),
+                at,
+            }
+        }
+        Os::Linux => {
+            let at = gio_location(url);
+            Mounted {
+                open: Command::new("gio", &["open", &at]),
+                unmount: Command::new("gio", &["mount", "-u", &at]),
+                at,
+            }
+        }
+        Os::MacOs => {
+            // "file dav:", the volume as AppleScript names it.
+            let name = printed
+                .trim()
+                .strip_prefix("file ")
+                .and_then(|v| v.split(':').next())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("dav");
+            let at = format!("/Volumes/{name}");
+            Mounted {
+                open: Command::new("open", &[&at]),
+                unmount: Command::new("diskutil", &["unmount", &at]),
+                at,
+            }
+        }
+    }
+}
+
+/// Mounts the Virtual Drive of the Instance at `url` and opens it.
+///
+/// # Errors
+///
+/// What the OS said when mounting failed. A drive that mounted but would
+/// not open is still mounted, and returned.
+pub fn mount(os: Os, url: &str, token: &str, run: &Runner) -> Result<Mounted, String> {
+    let printed = match run(&mount_command(os, url, token)) {
+        Ok(printed) => printed,
+        // gio says so when it already is; that is as good.
+        Err(e) if os == Os::Linux && e.contains("already mounted") => String::new(),
+        Err(e) => return Err(e),
+    };
+    let m = mounted(os, url, &printed);
+    // Opening is a convenience; the drive is mounted either way.
+    let _ = run(&m.open);
+    Ok(m)
+}
