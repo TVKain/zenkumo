@@ -197,9 +197,37 @@ time.sleep(2.5)
 type_into("Passphrase", PASSPHRASE)
 press("Unlock")
 
-if find(named("Overview", "heading"), "", timeout=20) is None and find(named("Run Scrub"), "") is None:
-    problems.append("the Overview never appeared")
+if find(named("Files", "heading"), "", timeout=20) is None:
+    problems.append("the Files page never appeared after unlocking")
     screen("After unlocking")
+    finish()
+
+find(lambda n: (n.name or "").startswith("notes.txt, "), "")
+s = screen("Files")
+heading(s, "Files", "Files")
+expect(s, "Files", lambda n: n.getRoleName() == "tree item" and n.name == "Files"
+       and pyatspi.STATE_SELECTED in states(n), "the sidebar doesn't say Files is the page shown")
+expect(s, "Files", named("Virtual Drive", "button"), "the breadcrumb doesn't say where the folder is")
+expect(s, "Files", lambda n: (n.name or "").startswith("Photos, folder"), "the folder 'Photos' isn't said to be one")
+expect(s, "Files", lambda n: (n.name or "").startswith("notes.txt, 6 B, modified"),
+       "the file 'notes.txt' isn't said with its size and when it changed")
+expect(s, "Files", lambda n: n.getRoleName() == "button" and (n.name or "").startswith("Name, A to Z"),
+       "the Name header doesn't say how the folder is sorted")
+# The list has the keyboard after unlocking: Down selects Photos, Enter opens it.
+key("Down")
+key("Return")
+if find(lambda n: (n.name or "").startswith("beach.jpg, "), "") is None:
+    problems.append("Files: Enter on a selected folder doesn't open it")
+s = screen("Files, in Photos")
+if shutil.which("import"):
+    subprocess.run(["import", "-window", "root", "desktop-a11y-files.png"], check=False)
+expect(s, "Files, in Photos", named("Photos", "button"), "the breadcrumb doesn't say the folder is Photos")
+expect(s, "Files, in Photos", named("Photos, 1 item", "list box"), "the list doesn't say its folder and how much is in it")
+
+key("ctrl+2")
+if find(named("Run Scrub"), "", timeout=20) is None:
+    problems.append("the Overview never appeared")
+    screen("Overview missing")
     finish()
 
 s = screen("Overview")
@@ -211,7 +239,7 @@ expect(s, "Overview", lambda n: n.getRoleName() == "tree item" and n.name == "Ov
        and pyatspi.STATE_SELECTED in states(n), "the sidebar doesn't say Overview is the page shown")
 expect(s, "Overview", lambda n: (n.name or "").startswith("Replication Factor: 1"), "the Replication Factor isn't said")
 
-key("ctrl+2")
+key("ctrl+3")
 find(named("Add Storage Account"), "")
 s = screen("Storage Accounts")
 heading(s, "Storage Accounts", "Storage Accounts")
@@ -220,7 +248,7 @@ expect(s, "Storage Accounts", lambda n: "home-disk" in (n.name or "") and n.getR
 expect(s, "Storage Accounts", lambda n: n.getRoleName() == "button" and "home-disk" in (n.name or ""),
        "no button says it acts on 'home-disk'")
 
-key("ctrl+3")
+key("ctrl+4")
 find(named("Add Device"), "")
 time.sleep(1)
 s = screen("Devices")
@@ -233,14 +261,14 @@ expect(s, "Devices", lambda n: n.getRoleName() == "button" and (n.name or "").st
 expect(s, "Devices", named("laptop, this computer", "list item"),
        "which Device is this computer isn't said")
 
-key("ctrl+4")
+key("ctrl+5")
 find(named("Change Passphrase"), "")
 s = screen("Settings")
 heading(s, "Settings", "Settings")
 expect(s, "Settings", named("Replication Factor: 1", "status bar"),
        "the Replication Factor being set isn't said")
 
-key("ctrl+1")
+key("ctrl+2")
 find(named("Run Scrub"), "")
 if press("Run Scrub"):
     if find(lambda n: (n.name or "").startswith("Scrub done"), "", timeout=30) is None:

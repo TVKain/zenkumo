@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod assets;
 pub mod devices;
+pub mod files;
 pub mod mount;
 pub mod overview;
 pub mod remember;

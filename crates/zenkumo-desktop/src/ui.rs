@@ -26,6 +26,7 @@ use notice::{Kind, notice, titled};
 mod accounts_page;
 mod devices_page;
 mod drive_mount;
+mod files_page;
 mod notice;
 mod settings_page;
 mod upkeep_panel;
@@ -33,6 +34,7 @@ mod upkeep_panel;
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Files,
     Overview,
     StorageAccounts,
     Devices,
@@ -42,6 +44,8 @@ pub enum Page {
 gpui_kit::actions!(
     zenkumo,
     [
+        /// Show the Files page.
+        GoToFiles,
         /// Show the Overview.
         GoToOverview,
         /// Show the Storage Accounts page.
@@ -54,26 +58,29 @@ gpui_kit::actions!(
 );
 
 /// The sidebar's items can't take focus, so each page has a key: Ctrl+1 to
-/// Ctrl+4, or ⌘1 to ⌘4 on macOS, in sidebar order (#156).
+/// Ctrl+5, or ⌘1 to ⌘5 on macOS, in sidebar order (#156).
 fn bind_page_keys(cx: &mut App) {
-    let [one, two, three, four] = PAGE_KEYS;
+    let [one, two, three, four, five] = PAGE_KEYS;
     cx.bind_keys([
-        KeyBinding::new(one, GoToOverview, None),
-        KeyBinding::new(two, GoToStorageAccounts, None),
-        KeyBinding::new(three, GoToDevices, None),
-        KeyBinding::new(four, GoToSettings, None),
+        KeyBinding::new(one, GoToFiles, None),
+        KeyBinding::new(two, GoToOverview, None),
+        KeyBinding::new(three, GoToStorageAccounts, None),
+        KeyBinding::new(four, GoToDevices, None),
+        KeyBinding::new(five, GoToSettings, None),
     ]);
+    files_page::bind_keys(cx);
 }
 
-/// The keys to the four pages, in sidebar order.
-pub const PAGE_KEYS: [&str; 4] = if cfg!(target_os = "macos") {
-    ["cmd-1", "cmd-2", "cmd-3", "cmd-4"]
+/// The keys to the five pages, in sidebar order.
+pub const PAGE_KEYS: [&str; 5] = if cfg!(target_os = "macos") {
+    ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5"]
 } else {
-    ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"]
+    ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5"]
 };
 
 impl Page {
-    const ALL: [Page; 4] = [
+    const ALL: [Page; 5] = [
+        Page::Files,
         Page::Overview,
         Page::StorageAccounts,
         Page::Devices,
@@ -82,6 +89,7 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
+            Page::Files => "Files",
             Page::Overview => "Overview",
             Page::StorageAccounts => "Storage Accounts",
             Page::Devices => "Devices",
@@ -91,6 +99,7 @@ impl Page {
 
     fn icon(self) -> IconName {
         match self {
+            Page::Files => IconName::Folder,
             Page::Overview => IconName::LayoutDashboard,
             Page::StorageAccounts => IconName::HardDrive,
             Page::Devices => IconName::Laptop,
@@ -123,6 +132,8 @@ struct UnlockForm {
 
 struct Main {
     page: Page,
+    /// The Files page's folder and what is in it.
+    files: files_page::Browser,
     /// What the Instance last said; kept, greyed, while it cannot be reached.
     overview: Option<Overview>,
     /// When the Instance last answered.
@@ -177,6 +188,8 @@ pub struct ZenkumoApp {
     /// The window's own focus, so the page keys work before any control
     /// has been focused.
     focus: FocusHandle,
+    /// The Files page's list, for its keys.
+    files_focus: FocusHandle,
 }
 
 /// How long a copied Device Token stays on the clipboard.
@@ -202,6 +215,7 @@ impl ZenkumoApp {
             runner: mount::for_real(),
             token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
             focus: cx.focus_handle(),
+            files_focus: cx.focus_handle(),
         };
         match (instance, token) {
             (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
@@ -392,7 +406,8 @@ impl ZenkumoApp {
     fn show_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.screen = Screen::Main(Box::new(Main {
-            page: Page::Overview,
+            page: Page::Files,
+            files: files_page::Browser::default(),
             overview: None,
             as_of: None,
             unreachable: None,
@@ -408,8 +423,10 @@ impl ZenkumoApp {
             upkeep_done: None,
             upkeep_problem: None,
         }));
+        self.files_focus.focus(window, cx);
         cx.notify();
         self.load_overview(window, cx);
+        self.load_files(window, cx);
         let every = self.poll_every;
         self.polling = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -418,6 +435,9 @@ impl ZenkumoApp {
                     this.load_overview(window, cx);
                     if matches!(&this.screen, Screen::Main(m) if m.page == Page::Devices) {
                         this.load_devices(window, cx);
+                    }
+                    if this.on_files() {
+                        this.load_files(window, cx);
                     }
                 });
                 if looked.is_err() {
@@ -433,6 +453,9 @@ impl ZenkumoApp {
             cx.notify();
         }
         self.load_overview(window, cx);
+        if self.on_files() {
+            self.load_files(window, cx);
+        }
     }
 
     fn load_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -489,7 +512,13 @@ impl ZenkumoApp {
             main.page = page;
             cx.notify();
         }
+        if page == Page::Files {
+            self.files_focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
         match page {
+            Page::Files => self.load_files(window, cx),
             Page::Devices => self.load_devices(window, cx),
             Page::Settings => self.open_settings(window, cx),
             Page::Overview | Page::StorageAccounts => {}
@@ -638,6 +667,7 @@ impl ZenkumoApp {
                             div()
                                 .id("page-title")
                                 .role(Role::Heading)
+                                .test_support()
                                 .aria_level(1)
                                 .aria_label(main.page.title())
                                 .flex_shrink_0()
@@ -657,6 +687,7 @@ impl ZenkumoApp {
                         )),
                 );
         let body = match main.page {
+            Page::Files => files_page::render(main, &self.files_focus, &address, cx),
             Page::Overview => render_overview(main, &address, cx),
             Page::StorageAccounts => accounts_page::render(main, &address, cx),
             Page::Devices => devices_page::render(main, &address, cx),
@@ -697,6 +728,9 @@ impl Render for ZenkumoApp {
         div()
             .size_full()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &GoToFiles, window, cx| {
+                this.go_to(Page::Files, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &GoToOverview, window, cx| {
                 this.go_to(Page::Overview, window, cx);
             }))

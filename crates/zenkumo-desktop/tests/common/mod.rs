@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tempfile::TempDir;
-use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor};
+use zenkumo_core::{
+    Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, Takeover,
+};
 use zenkumo_desktop::sign_in::InstanceAddress;
 use zenkumo_instance::admin::Admin;
 use zenkumo_instance::{Client, Options, serve};
@@ -26,6 +28,38 @@ pub struct Instance {
 pub fn instance(unlocked: bool) -> Instance {
     let dir = tempfile::tempdir().unwrap();
     let (home, token) = init(&dir);
+    let url = serve_at(home, unlocked);
+    Instance {
+        address: InstanceAddress {
+            url,
+            allow_plain_http: false,
+        },
+        token,
+        dir,
+    }
+}
+
+/// An Instance whose drive has `folders` made and `files` Put, with a
+/// local-dir Storage Account to hold them.
+pub fn instance_with_files(unlocked: bool, folders: &[&str], files: &[(&str, &[u8])]) -> Instance {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, token) = init(&dir);
+    let mut drive = Drive::open(&home, PASSPHRASE).unwrap();
+    let path = dir.path().join("account");
+    std::fs::create_dir_all(&path).unwrap();
+    drive
+        .add_storage_account(
+            NewStorageAccount::new("a", Login::LocalDir { path }),
+            Takeover::Refuse,
+        )
+        .unwrap();
+    for folder in folders {
+        drive.mkdir(folder).unwrap();
+    }
+    for (path, content) in files {
+        drive.put(path, *content).unwrap();
+    }
+    drop(drive);
     let url = serve_at(home, unlocked);
     Instance {
         address: InstanceAddress {
