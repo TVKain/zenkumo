@@ -224,10 +224,14 @@ fn read_header(provider: &dyn Provider, slot: u64) -> Result<Slot, ProviderError
         Err(ProviderError::NotFound(_)) => return Ok(Slot::Empty),
         Err(e) => return Err(e),
     };
-    Ok(bytes
+    Ok(parse_header(&bytes).map_or(Slot::Unreadable, Slot::Snapshot))
+}
+
+/// Reads a Catalog Snapshot's header blob; `None` if it is not one.
+pub fn parse_header(bytes: &[u8]) -> Option<Header> {
+    bytes
         .strip_prefix(MAGIC)
         .and_then(|json| serde_json::from_slice::<Header>(json).ok())
-        .map_or(Slot::Unreadable, Slot::Snapshot))
 }
 
 #[cfg(test)]

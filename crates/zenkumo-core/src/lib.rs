@@ -5,6 +5,9 @@ mod catalog;
 mod crypto;
 mod drive;
 mod error;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod home_lock;
 mod owner_marker;
 mod path;

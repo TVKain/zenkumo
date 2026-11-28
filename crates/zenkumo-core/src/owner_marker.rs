@@ -34,7 +34,13 @@ pub fn read(provider: &dyn Provider) -> Result<Owner, ProviderError> {
         Err(ProviderError::NotFound(_)) => return Ok(Owner::Nobody),
         Err(e) => return Err(e),
     };
-    let text = String::from_utf8_lossy(&bytes);
+    Ok(parse(&bytes))
+}
+
+/// Reads an Owner Marker's bytes; anything but a marker this version
+/// wrote is [`Owner::Unrecognised`].
+pub fn parse(bytes: &[u8]) -> Owner {
+    let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines();
     let field = |line: Option<&str>, key: &str| {
         line.and_then(|l| l.strip_prefix(key))
@@ -42,17 +48,17 @@ pub fn read(provider: &dyn Provider) -> Result<Owner, ProviderError> {
             .map(str::to_owned)
     };
     if lines.next() != Some(HEADER) {
-        return Ok(Owner::Unrecognised);
+        return Owner::Unrecognised;
     }
     match (
         field(lines.next(), "instance"),
         field(lines.next(), "account"),
     ) {
-        (Some(instance_id), Some(account_uid)) => Ok(Owner::Instance {
+        (Some(instance_id), Some(account_uid)) => Owner::Instance {
             instance_id,
             account_uid,
-        }),
-        _ => Ok(Owner::Unrecognised),
+        },
+        _ => Owner::Unrecognised,
     }
 }
 

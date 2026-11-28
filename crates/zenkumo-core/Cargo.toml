@@ -24,7 +24,10 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 [features]
 # Fake Provider kinds for this crate's own tests; never enabled in releases.
 test-providers = ["dep:tiny_http"]
+# Entry points for the fuzz targets in fuzz/; never enabled in releases.
+fuzzing = []
 
 [dev-dependencies]
 zenkumo-core = { path = ".", features = ["test-providers"] }
 tempfile = "3.27.0"
+proptest = "1.12.0"

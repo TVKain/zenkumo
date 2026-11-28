@@ -1,0 +1,45 @@
+# Fuzz targets for what comes back from Storage Accounts (#81). Built with
+# cargo-fuzz on nightly, so it is not part of the workspace:
+#   cargo +nightly fuzz run owner_marker
+[package]
+name = "zenkumo-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zenkumo-core = { path = "../crates/zenkumo-core", features = ["fuzzing"] }
+
+[workspace]
+
+[[bin]]
+name = "owner_marker"
+path = "fuzz_targets/owner_marker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_header"
+path = "fuzz_targets/snapshot_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_part"
+path = "fuzz_targets/snapshot_part.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_blob"
+path = "fuzz_targets/chunk_blob.rs"
+test = false
+doc = false
+bench = false
