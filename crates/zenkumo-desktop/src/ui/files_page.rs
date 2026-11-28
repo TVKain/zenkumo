@@ -1,0 +1,443 @@
+//! The Files page: the Virtual Drive's folders and files, browsed a folder
+//! at a time (#163).
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyBinding,
+    ParentElement, Role, SharedString, Styled, TestSupportExt, Window, div, prelude::*, px,
+};
+use zenkumo_instance::ClientError;
+use zenkumo_instance::files::{Entry, Kind as EntryKind};
+
+use super::notice::{Kind, notice};
+use super::{Main, Page, Screen, ZenkumoApp, muted, unreachable};
+use crate::files::{Column, Sort, child, crumbs, parent, sorted};
+use crate::words::{modified, size};
+
+gpui_kit::actions!(
+    files,
+    [
+        /// Open the selected folder.
+        OpenSelected,
+        /// Go up to the folder this one is in.
+        GoUp,
+        /// Select the next row.
+        SelectNext,
+        /// Select the row before.
+        SelectPrevious
+    ]
+);
+
+/// The key context of the Files page's list.
+const CONTEXT: &str = "Files";
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
+        KeyBinding::new("backspace", GoUp, Some(CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
+    ]);
+}
+
+/// The folder shown, and what the Instance last said is in it.
+pub(super) struct Browser {
+    pub folder: String,
+    /// The folder's folders and files in `sort` order, once listed.
+    pub listing: Option<Vec<Entry>>,
+    pub sort: Sort,
+    /// The name of the selected row.
+    pub selected: Option<String>,
+    /// Why the folder could not be listed.
+    pub problem: Option<String>,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Browser {
+            folder: "/".to_owned(),
+            listing: None,
+            sort: Sort::default(),
+            selected: None,
+            problem: None,
+        }
+    }
+}
+
+pub(super) fn render(
+    main: &Main,
+    focus: &FocusHandle,
+    address: &str,
+    cx: &mut Context<ZenkumoApp>,
+) -> AnyElement {
+    let browser = &main.files;
+    let mut page = v_flex()
+        .id("files")
+        .test_support()
+        .key_context(CONTEXT)
+        .track_focus(focus)
+        .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+            this.open_selected(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &GoUp, window, cx| this.go_up(window, cx)))
+        .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_next(1, cx)))
+        .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_next(-1, cx)))
+        .gap_4();
+    if let Some(why) = &main.unreachable {
+        page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
+    }
+    page = page.child(breadcrumb(&browser.folder, cx));
+    if let Some(problem) = &browser.problem {
+        page = page.child(notice("files-problem", Kind::Problem, problem.clone(), cx));
+    }
+    let Some(listing) = &browser.listing else {
+        if main.unreachable.is_none() && browser.problem.is_none() {
+            page = page.child(muted("Loading\u{2026}", cx));
+        }
+        return page.into_any_element();
+    };
+    page = page.child(header(browser.sort, cx));
+    if listing.is_empty() {
+        return page
+            .child(
+                div()
+                    .id("empty-folder")
+                    .role(Role::Status)
+                    .test_support()
+                    .aria_label("This folder is empty")
+                    .py_6()
+                    .child(muted("This folder is empty", cx)),
+            )
+            .into_any_element();
+    }
+    let mut list = v_flex()
+        .id("files-list")
+        .role(Role::ListBox)
+        .aria_label(SharedString::from(format!(
+            "{}, {} item{}",
+            folder_name(&browser.folder),
+            listing.len(),
+            if listing.len() == 1 { "" } else { "s" }
+        )));
+    for entry in listing {
+        let selected = browser.selected.as_deref() == Some(entry.name.as_str());
+        list = list.child(row(entry, selected, cx));
+    }
+    if main.unreachable.is_some() {
+        list = list.opacity(0.6);
+    }
+    page.child(list).into_any_element()
+}
+
+fn folder_name(folder: &str) -> String {
+    crumbs(folder).pop().map_or_default(|(name, _)| name)
+}
+
+fn breadcrumb(folder: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let crumbs = crumbs(folder);
+    let last = crumbs.len() - 1;
+    let mut trail = h_flex()
+        .id("breadcrumb")
+        .role(Role::Navigation)
+        .aria_label("Folder")
+        .gap_1()
+        .flex_wrap();
+    for (i, (name, path)) in crumbs.into_iter().enumerate() {
+        if i > 0 {
+            trail = trail.child(
+                Icon::new(IconName::ChevronRight)
+                    .size_4()
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
+        let mut crumb = Button::new(SharedString::from(format!("crumb-{i}")))
+            .ghost()
+            .label(SharedString::from(name.clone()))
+            .accessibility_label(SharedString::from(name));
+        if i == 0 {
+            crumb = crumb.icon(IconName::HardDrive);
+        }
+        // The folder shown is said, not offered.
+        if i == last {
+            crumb = crumb.selected(true);
+        }
+        trail = trail.child(crumb.on_click(cx.listener(move |this, _, window, cx| {
+            this.open_folder(path.clone(), window, cx);
+        })));
+    }
+    trail.into_any_element()
+}
+
+/// The column headers, each sorting by its column.
+fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let column =
+        |id: &'static str, title: &'static str, which: Column, cx: &mut Context<ZenkumoApp>| {
+            let mut button = Button::new(id).ghost().label(title);
+            let said = if sort.column == which {
+                let (icon, way) = match (which, sort.descending) {
+                    (Column::Name, false) => (IconName::ArrowUp, "A to Z"),
+                    (Column::Name, true) => (IconName::ArrowDown, "Z to A"),
+                    (Column::Size, false) => (IconName::ArrowUp, "smallest first"),
+                    (Column::Size, true) => (IconName::ArrowDown, "largest first"),
+                    (Column::Modified, false) => (IconName::ArrowUp, "oldest first"),
+                    (Column::Modified, true) => (IconName::ArrowDown, "newest first"),
+                };
+                button = button.icon(icon);
+                format!("{title}, {way}")
+            } else {
+                format!("Sort by {title}")
+            };
+            button
+                .accessibility_label(SharedString::from(said))
+                .on_click(cx.listener(move |this, _, _, cx| this.sort_by(which, cx)))
+        };
+    h_flex()
+        .gap_3()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .text_sm()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(column("sort-name", "Name", Column::Name, cx)),
+        )
+        .child(
+            div()
+                .w(px(110.))
+                .child(column("sort-size", "Size", Column::Size, cx)),
+        )
+        .child(
+            div()
+                .w(px(160.))
+                .child(column("sort-modified", "Modified", Column::Modified, cx)),
+        )
+        .into_any_element()
+}
+
+fn row(entry: &Entry, selected: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    let folder = entry.kind == EntryKind::Folder;
+    let when = modified(entry.modified);
+    let (what, icon) = if folder {
+        ("folder".to_owned(), IconName::Folder)
+    } else {
+        (size(entry.size), IconName::File)
+    };
+    let label = format!("{}, {what}, modified {when}", entry.name);
+    let name = entry.name.clone();
+    let theme = cx.theme();
+    let mut row = h_flex()
+        .id(SharedString::from(format!("entry-{}", entry.name)))
+        .role(Role::ListBoxOption)
+        .aria_selected(selected)
+        .test_support()
+        .aria_label(SharedString::from(label))
+        .px_2()
+        .py_2()
+        .gap_3()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.list_hover))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(entry.name.clone()),
+                ),
+        )
+        .child(
+            div()
+                .w(px(110.))
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(if folder {
+                    "\u{2014}".to_owned()
+                } else {
+                    size(entry.size)
+                }),
+        )
+        .child(
+            div()
+                .w(px(160.))
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(when),
+        );
+    if selected {
+        row = row
+            .bg(theme.list_active)
+            .border_1()
+            .border_color(theme.list_active_border);
+    } else {
+        row = row.border_1().border_color(gpui_kit::transparent_black());
+    }
+    row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+        this.select(name.clone(), window, cx);
+        if folder && event.click_count() >= 2 {
+            this.open_selected(window, cx);
+        }
+    }))
+    .into_any_element()
+}
+
+impl ZenkumoApp {
+    /// Lists the folder shown on the Files page.
+    pub(super) fn load_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Screen::Main(main) = &self.screen else {
+            return;
+        };
+        let folder = main.files.folder.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = folder.clone();
+            let result = cx
+                .background_spawn(async move { client.list(&asked) })
+                .await;
+            this.update_in(cx, |this, _, cx| {
+                let Screen::Main(main) = &mut this.screen else {
+                    return;
+                };
+                let browser = &mut main.files;
+                // Another folder has been opened since.
+                if browser.folder != folder {
+                    return;
+                }
+                match result {
+                    Ok(mut entries) => {
+                        sorted(&mut entries, browser.sort);
+                        if browser
+                            .selected
+                            .as_ref()
+                            .is_some_and(|s| !entries.iter().any(|e| &e.name == s))
+                        {
+                            browser.selected = None;
+                        }
+                        browser.listing = Some(entries);
+                        browser.problem = None;
+                    }
+                    Err(ClientError::NotFound(_)) => {
+                        browser.listing = None;
+                        browser.problem = Some(format!(
+                            "{folder} is no longer on the drive; it may have been moved or deleted on another Device"
+                        ));
+                    }
+                    // The Overview's next look says what is wrong, and
+                    // signs out a revoked Device Token or asks to Unlock.
+                    Err(ClientError::UnknownDeviceToken(_) | ClientError::Locked(_)) => {}
+                    Err(e) => main.unreachable = Some(e.to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows `folder` on the Files page and lists it.
+    pub(super) fn open_folder(
+        &mut self,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Screen::Main(main) = &mut self.screen else {
+            return;
+        };
+        if main.files.folder != folder {
+            // Coming back up, the folder left is the one selected.
+            let left = (parent(&main.files.folder).as_deref() == Some(folder.as_str()))
+                .then(|| folder_name(&main.files.folder));
+            main.files = Browser {
+                folder,
+                sort: main.files.sort,
+                selected: left,
+                ..Browser::default()
+            };
+        }
+        cx.notify();
+        self.load_files(window, cx);
+    }
+
+    fn select(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_focus.focus(window, cx);
+        if let Screen::Main(main) = &mut self.screen {
+            main.files.selected = Some(name);
+            cx.notify();
+        }
+    }
+
+    fn select_next(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Screen::Main(main) = &mut self.screen else {
+            return;
+        };
+        let browser = &mut main.files;
+        let Some(listing) = browser.listing.as_ref().filter(|l| !l.is_empty()) else {
+            return;
+        };
+        let at = browser
+            .selected
+            .as_ref()
+            .and_then(|s| listing.iter().position(|e| &e.name == s));
+        let next = match at {
+            None => 0,
+            Some(i) => i.saturating_add_signed(step).min(listing.len() - 1),
+        };
+        browser.selected = Some(listing[next].name.clone());
+        cx.notify();
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Main(main) = &self.screen else {
+            return;
+        };
+        let browser = &main.files;
+        let Some(entry) = browser.listing.as_ref().and_then(|l| {
+            l.iter()
+                .find(|e| Some(&e.name) == browser.selected.as_ref())
+        }) else {
+            return;
+        };
+        if entry.kind == EntryKind::Folder {
+            let folder = child(&browser.folder, &entry.name);
+            self.open_folder(folder, window, cx);
+        }
+    }
+
+    fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Main(main) = &self.screen else {
+            return;
+        };
+        if let Some(up) = parent(&main.files.folder) {
+            self.open_folder(up, window, cx);
+        }
+    }
+
+    fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
+        let Screen::Main(main) = &mut self.screen else {
+            return;
+        };
+        let browser = &mut main.files;
+        browser.sort = browser.sort.by(column);
+        if let Some(listing) = &mut browser.listing {
+            sorted(listing, browser.sort);
+        }
+        cx.notify();
+    }
+
+    /// Whether the Files page is the one shown.
+    pub(super) fn on_files(&self) -> bool {
+        matches!(&self.screen, Screen::Main(m) if m.page == Page::Files)
+    }
+}

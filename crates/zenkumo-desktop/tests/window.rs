@@ -6,7 +6,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Instance, PASSPHRASE, Relay, instance, unlocked_then_restarted};
+use common::{Instance, PASSPHRASE, Relay, instance, instance_with_files, unlocked_then_restarted};
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{
     AnyWindowHandle, AppContext, Bounds, Point, ScrollDelta, TestAppContext, WindowBounds,
@@ -108,6 +108,14 @@ async fn wait_for_id(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'sta
         .await;
 }
 
+/// Waits for the Files page, which the app opens on, then goes to the
+/// Overview and waits for it to load.
+async fn on_overview(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    wait_for_id(cx, window, "files").await;
+    press(cx, window, PAGE_KEYS[1]);
+    wait_for_id(cx, window, "replication-factor").await;
+}
+
 fn type_into(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str, text: &str) {
     cx.update_window(window, |_, window, cx| {
         window.click(id, cx);
@@ -133,6 +141,11 @@ fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
         .unwrap();
 }
 
+fn double_click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+    cx.update_window(window, |_, window, cx| window.double_click(id, cx))
+        .unwrap();
+}
+
 fn exists(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -154,7 +167,7 @@ fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> 
 }
 
 #[gpui_kit::test]
-async fn unlocking_a_locked_instance_shows_the_overview(cx: &mut TestAppContext) {
+async fn unlocking_then_the_overview_shows_the_drive(cx: &mut TestAppContext) {
     let instance = instance(false);
     let window = open(cx, remembered(&instance, true));
 
@@ -162,7 +175,7 @@ async fn unlocking_a_locked_instance_shows_the_overview(cx: &mut TestAppContext)
     type_into(cx, window, "passphrase", PASSPHRASE);
     click(cx, window, "unlock");
 
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     assert_eq!(
         label(cx, window, "replication-factor"),
         "Replication Factor: 1"
@@ -199,7 +212,7 @@ async fn signing_in_remembers_the_instance_and_the_device_token(cx: &mut TestApp
     type_into(cx, window, "device-token", &instance.token);
     click(cx, window, "sign-in");
 
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     assert_eq!(settings.instance(), Some(instance.address.clone()));
     assert_eq!(
@@ -227,7 +240,7 @@ async fn signing_out_forgets_the_instance(cx: &mut TestAppContext) {
     let instance = instance(true);
     let window = open(cx, remembered(&instance, true));
 
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     click(cx, window, "sign-out");
 
     wait_for_id(cx, window, "address").await;
@@ -242,7 +255,7 @@ async fn an_unreachable_instance_is_said_and_retried(cx: &mut TestAppContext) {
     // Polls far apart, so only Retry can clear the banner in time.
     let every = POLL * 4;
     let window = open_polling(cx, remembered_at(&instance, &relay.url), every);
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
 
     relay.cut();
     cx.wait_for(window, every * 3, |window, _| {
@@ -298,7 +311,7 @@ async fn an_instance_that_restarted_locked_asks_to_unlock_again(cx: &mut TestApp
     let (instance, after_restart) = unlocked_then_restarted();
     let relay = Relay::to(&instance.address.url);
     let window = open(cx, remembered_at(&instance, &relay.url));
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
 
     relay.switch(&after_restart);
     wait_for_id(cx, window, "passphrase").await;
@@ -309,6 +322,7 @@ async fn what_needs_attention_is_said_on_the_overview(cx: &mut TestAppContext) {
     let instance = instance(true);
     instance.add_account("tiny", Some(1000));
     let window = open(cx, remembered(&instance, true));
+    on_overview(cx, window).await;
 
     wait_for_id(cx, window, "attention-0").await;
     assert_eq!(
@@ -320,10 +334,10 @@ async fn what_needs_attention_is_said_on_the_overview(cx: &mut TestAppContext) {
 /// Opens the Storage Accounts page of a signed-in, unlocked window.
 async fn storage_accounts(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
     let window = open(cx, remembered(instance, true));
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     // The sidebar numbers its items: menu 0, item 1.
     cx.update_window(window, |_, window, cx| {
-        window.within("sidebar").click("0-1", cx);
+        window.within("sidebar").click("0-2", cx);
     })
     .unwrap();
     wait_for_id(cx, window, "add-account").await;
@@ -458,9 +472,9 @@ async fn an_edit_renames_the_storage_account(cx: &mut TestAppContext) {
 
 async fn devices(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
     let window = open(cx, remembered(instance, true));
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     cx.update_window(window, |_, window, cx| {
-        window.within("sidebar").click("0-2", cx);
+        window.within("sidebar").click("0-3", cx);
     })
     .unwrap();
     wait_for_id(cx, window, "device-laptop").await;
@@ -567,9 +581,9 @@ async fn revoking_this_computer_signs_the_app_out(cx: &mut TestAppContext) {
 
 async fn settings(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
     let window = open(cx, remembered(instance, true));
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     cx.update_window(window, |_, window, cx| {
-        window.within("sidebar").click("0-3", cx);
+        window.within("sidebar").click("0-4", cx);
     })
     .unwrap();
     wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 1").await;
@@ -594,9 +608,9 @@ async fn lowering_the_replication_factor_asks_first(cx: &mut TestAppContext) {
     let instance = instance(true);
     zenkumo_desktop::settings::set_replication_factor(&instance.client(), 2).unwrap();
     let window = open(cx, remembered(&instance, true));
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     cx.update_window(window, |_, window, cx| {
-        window.within("sidebar").click("0-3", cx);
+        window.within("sidebar").click("0-4", cx);
     })
     .unwrap();
     wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 2").await;
@@ -655,6 +669,7 @@ async fn a_scrub_run_from_the_overview_says_what_it_checked(cx: &mut TestAppCont
     let instance = instance(true);
     instance.add_account("a", None);
     let window = open(cx, remembered(&instance, true));
+    on_overview(cx, window).await;
     wait_for_id(cx, window, "run-scrub").await;
 
     click(cx, window, "run-scrub");
@@ -668,7 +683,7 @@ async fn a_repair_run_from_the_overview_says_what_it_did(cx: &mut TestAppContext
     let instance = instance(true);
     instance.add_account("a", None);
     let window = open(cx, remembered(&instance, true));
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
 
     click(cx, window, "run-repair");
 
@@ -706,7 +721,7 @@ async fn the_virtual_drive_is_mounted_opened_and_unmounted_from_the_toolbar(
     let window = open_with(cx, remembered(&instance, true), move |app| {
         app.mounting_with(Os::Linux, runner, CLIPBOARD)
     });
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
 
     click(cx, window, "open-drive");
 
@@ -738,7 +753,7 @@ async fn a_mount_that_fails_says_why_and_offers_it_again(cx: &mut TestAppContext
     let window = open_with(cx, remembered(&instance, true), move |app| {
         app.mounting_with(Os::Linux, runner, CLIPBOARD)
     });
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
 
     click(cx, window, "open-drive");
 
@@ -759,7 +774,7 @@ async fn on_macos_the_token_is_on_the_clipboard_for_finder_then_cleared(cx: &mut
     let window = open_with(cx, remembered(&instance, true), move |app| {
         app.mounting_with(Os::MacOs, runner, CLIPBOARD)
     });
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
 
     click(cx, window, "open-drive");
 
@@ -782,7 +797,7 @@ async fn signing_out_unmounts_the_virtual_drive(cx: &mut TestAppContext) {
     let window = open_with(cx, remembered(&instance, true), move |app| {
         app.mounting_with(Os::Linux, runner, CLIPBOARD)
     });
-    wait_for_id(cx, window, "replication-factor").await;
+    on_overview(cx, window).await;
     click(cx, window, "open-drive");
     wait_for_id(cx, window, "drive-mounted").await;
 
@@ -798,15 +813,155 @@ async fn signing_out_unmounts_the_virtual_drive(cx: &mut TestAppContext) {
 async fn every_page_is_reached_from_the_keyboard(cx: &mut TestAppContext) {
     let instance = instance(true);
     let window = open(cx, remembered(&instance, true));
-    wait_for_id(cx, window, "replication-factor").await;
+    wait_for_id(cx, window, "files").await;
 
-    let [overview, accounts, devices, settings] = PAGE_KEYS;
+    let [files, overview, accounts, devices, settings] = PAGE_KEYS;
+    press(cx, window, overview);
+    wait_for_id(cx, window, "replication-factor").await;
     press(cx, window, accounts);
     wait_for_id(cx, window, "add-account").await;
     press(cx, window, devices);
     wait_for_id(cx, window, "add-device").await;
     press(cx, window, settings);
     wait_for_id(cx, window, "rf-lower").await;
-    press(cx, window, overview);
-    wait_for_id(cx, window, "replication-factor").await;
+    press(cx, window, files);
+    wait_for_id(cx, window, "files").await;
+}
+
+/// A drive with a few folders and files in it.
+fn with_files(unlocked: bool) -> Instance {
+    instance_with_files(
+        unlocked,
+        &["/Photos", "/Photos/Summer", "/Empty"],
+        &[
+            ("/notes.txt", b"hello"),
+            ("/big.bin", &[7; 2500]),
+            ("/Photos/beach.jpg", b"sand"),
+        ],
+    )
+}
+
+/// Where `id` starts down the window.
+fn top(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> f32 {
+    cx.update_window(window, |_, window, _| {
+        f32::from(window.find(id).bounds().top())
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn unlocking_opens_the_files_page_on_the_top_of_the_drive(cx: &mut TestAppContext) {
+    let instance = with_files(false);
+    let window = open(cx, remembered(&instance, true));
+
+    wait_for_id(cx, window, "passphrase").await;
+    type_into(cx, window, "passphrase", PASSPHRASE);
+    click(cx, window, "unlock");
+
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    assert_eq!(label(cx, window, "page-title"), "Files");
+    assert_eq!(label(cx, window, "crumb-0"), "Virtual Drive");
+    assert_eq!(
+        label(cx, window, "entry-notes.txt"),
+        "notes.txt, 5 B, modified just now"
+    );
+    assert_eq!(
+        label(cx, window, "entry-big.bin"),
+        "big.bin, 2.5 kB, modified just now"
+    );
+    assert_eq!(
+        label(cx, window, "entry-Photos"),
+        "Photos, folder, modified just now"
+    );
+    // Folders first, then files, by name.
+    assert!(top(cx, window, "entry-Empty") < top(cx, window, "entry-Photos"));
+    assert!(top(cx, window, "entry-Photos") < top(cx, window, "entry-big.bin"));
+    assert!(top(cx, window, "entry-big.bin") < top(cx, window, "entry-notes.txt"));
+}
+
+#[gpui_kit::test]
+async fn a_folder_opens_on_a_double_click_and_the_breadcrumb_goes_back(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+
+    double_click(cx, window, "entry-Photos");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+    assert!(exists(cx, window, "entry-Summer"));
+    assert!(!exists(cx, window, "entry-notes.txt"));
+    assert_eq!(label(cx, window, "crumb-1"), "Photos");
+
+    click(cx, window, "crumb-0");
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    assert!(!exists(cx, window, "crumb-1"));
+}
+
+#[gpui_kit::test]
+async fn enter_opens_the_selected_folder_and_backspace_goes_up(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+
+    click(cx, window, "entry-Photos");
+    press(cx, window, "enter");
+    wait_for_id(cx, window, "entry-Summer").await;
+    click(cx, window, "entry-Summer");
+    press(cx, window, "enter");
+    wait_for_id(cx, window, "empty-folder").await;
+    assert_eq!(label(cx, window, "crumb-2"), "Summer");
+
+    press(cx, window, "backspace");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+    press(cx, window, "backspace");
+    wait_for_id(cx, window, "entry-notes.txt").await;
+}
+
+#[gpui_kit::test]
+async fn the_arrow_keys_move_the_selection(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-Photos").await;
+
+    // Empty, then Photos.
+    click(cx, window, "entry-Empty");
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+}
+
+#[gpui_kit::test]
+async fn a_header_sorts_the_folder_by_its_column(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    click(cx, window, "sort-size");
+    assert!(top(cx, window, "entry-notes.txt") < top(cx, window, "entry-big.bin"));
+    assert_eq!(label(cx, window, "sort-size"), "Size, smallest first");
+    click(cx, window, "sort-size");
+    assert!(top(cx, window, "entry-big.bin") < top(cx, window, "entry-notes.txt"));
+    assert_eq!(label(cx, window, "sort-size"), "Size, largest first");
+    // Folders stay first.
+    assert!(top(cx, window, "entry-Photos") < top(cx, window, "entry-big.bin"));
+}
+
+#[gpui_kit::test]
+async fn the_files_page_says_when_the_instance_cannot_be_reached(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let relay = Relay::to(&instance.address.url);
+    let window = open(cx, remembered_at(&instance, &relay.url));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+
+    relay.cut();
+    wait_for_id(cx, window, "unreachable").await;
+    // What was listed stays, greyed.
+    assert!(exists(cx, window, "entry-notes.txt"));
+    // Opening a folder while cut off says so rather than going blank.
+    double_click(cx, window, "entry-Photos");
+    assert!(exists(cx, window, "unreachable"));
+
+    relay.switch(&instance.address.url);
+    click(cx, window, "retry");
+    wait_for_id(cx, window, "entry-beach.jpg").await;
+    wait_for_gone(cx, window, "unreachable").await;
 }

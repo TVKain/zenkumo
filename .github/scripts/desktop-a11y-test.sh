@@ -19,6 +19,9 @@ mkdir "$work/disk"
 "$zenkumo" account add home-disk local-dir --path "$work/disk" > /dev/null
 token=$("$zenkumo" device add laptop | grep -oE '[A-Za-z0-9_-]{32,}' | tail -1)
 "$zenkumo" device add phone > /dev/null
+echo "hello" > "$work/notes.txt"
+"$zenkumo" put "$work/notes.txt" /notes.txt
+"$zenkumo" put "$work/notes.txt" /Photos/beach.jpg
 "$zenkumo" serve --listen 127.0.0.1:7979 > "$work/serve.log" 2>&1 &
 pids=$!
 
