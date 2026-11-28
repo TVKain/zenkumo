@@ -24,6 +24,21 @@ impl Pins {
         self.lock().contains_key(blob_id)
     }
 
+    /// Keeps `blob_id` from garbage until as many [`Pins::unpin`]s.
+    pub(super) fn pin(&self, blob_id: &str) {
+        *self.lock().entry(blob_id.to_owned()).or_default() += 1;
+    }
+
+    pub(super) fn unpin(&self, blob_id: &str) {
+        let mut pins = self.lock();
+        if let Some(n) = pins.get_mut(blob_id) {
+            *n -= 1;
+            if *n == 0 {
+                pins.remove(blob_id);
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -47,14 +62,8 @@ impl PinnedFile {
 
 impl Drop for PinnedFile {
     fn drop(&mut self) {
-        let mut pins = self.pins.lock();
         for chunk in &self.chunks {
-            if let Some(n) = pins.get_mut(&chunk.id) {
-                *n -= 1;
-                if *n == 0 {
-                    pins.remove(&chunk.id);
-                }
-            }
+            self.pins.unpin(&chunk.id);
         }
     }
 }
@@ -71,11 +80,8 @@ impl Drive {
                 Error::NotFound(path)
             });
         };
-        {
-            let mut pins = self.pins.lock();
-            for chunk in &file.chunks {
-                *pins.entry(chunk.id.clone()).or_default() += 1;
-            }
+        for chunk in &file.chunks {
+            self.pins.pin(&chunk.id);
         }
         Ok(PinnedFile {
             path,

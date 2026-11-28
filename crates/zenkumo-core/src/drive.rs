@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod devices;
 pub mod passphrase;
 pub mod pinned;
+pub mod put;
 pub mod snapshots;
 
 use std::cmp::Reverse;
@@ -16,7 +17,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::SystemTime;
 
-use crate::catalog::{Catalog, HeldReplica, NewChunk, ReplicaRef};
+use crate::catalog::{Catalog, HeldReplica, ReplicaRef};
 use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
 use crate::provider::{Locator, ProviderError};
@@ -110,6 +111,8 @@ pub struct Drive {
     defer_snapshots: bool,
     /// The blobs of files being read as they were, kept from garbage.
     pins: pinned::Pins,
+    /// Unfinished Puts dropped without being given up.
+    dropped_puts: put::DroppedPuts,
     /// When tests say changes happen.
     #[cfg(test)]
     test_now: Option<std::time::Instant>,
@@ -253,6 +256,8 @@ impl Drive {
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
         let mut drive = Drive::over(catalog, key)?;
+        // Puts the last Instance never finished, or a snapshot caught.
+        drive.catalog.remove_unfinished_puts()?;
         drive.resume_owed_snapshot()?;
         if drive.take_over_pending_storage_accounts()? {
             // Their old Instance's snapshots are gone; give them this one's.
@@ -272,6 +277,7 @@ impl Drive {
             unsnapshotted: None,
             defer_snapshots: false,
             pins: pinned::Pins::default(),
+            dropped_puts: put::DroppedPuts::default(),
             #[cfg(test)]
             test_now: None,
         })
@@ -292,52 +298,25 @@ impl Drive {
 
     /// Stores a whole file at `path`, replacing any file already there.
     pub fn put(&mut self, path: &str, mut content: impl Read) -> Result<()> {
-        let path = normalise(path)?;
-        self.catalog.check_can_hold_file(&path)?;
-        let factor = self.catalog.replication_factor()?;
-        let mut targets = self.placement_targets()?;
-
-        let mut stored: Vec<NewChunk> = Vec::new();
-        let mut size = 0u64;
+        let mut put = self.begin_put(path)?;
         let mut buf = vec![0u8; CHUNK_SIZE];
-        let result = (|| -> Result<()> {
-            loop {
-                let n = read_full(&mut content, &mut buf)?;
-                if n == 0 {
-                    break;
+        loop {
+            let n = match read_full(&mut content, &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.abandon_put(put);
+                    return Err(e.into());
                 }
-                let id = random_id();
-                let blob = self.key.seal_chunk(&id, &buf[..n]);
-                let blob_size = blob.len() as u64;
-                let storage_account_ids = self.place_replicas(
-                    &mut targets,
-                    factor,
-                    &id,
-                    &blob,
-                    Vec::new(),
-                    Shortfall::Fail,
-                )?;
-                stored.push(NewChunk {
-                    id,
-                    storage_account_ids,
-                    stored_size: blob_size,
-                });
-                size += n as u64;
-                if n < CHUNK_SIZE {
-                    break;
-                }
+            };
+            if n == 0 {
+                break;
             }
-            Ok(())
-        })();
-        drop(targets);
-        let result = result.and_then(|()| self.catalog.put_file(&path, size, &stored));
-        // On failure the uploaded Chunks are still garbage, so this also
-        // cleans them up.
-        self.collect_garbage();
-        // Even a failed Put changes the Catalog, through the garbage it
-        // leaves behind.
-        self.snapshot_after_change();
-        result
+            put = self.put_chunk(put, &buf[..n])?;
+            if n < CHUNK_SIZE {
+                break;
+            }
+        }
+        self.finish_put(put)
     }
 
     /// Streams the file at `path` into `out`, one Chunk at a time, checking

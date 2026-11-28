@@ -1,0 +1,130 @@
+//! A Put made a Chunk at a time, so an Instance can serve other requests
+//! between its Chunks instead of waiting for the whole file (#118).
+
+use common::{FULL_BLOB, Fixture, content};
+use zenkumo_core::{CHUNK_SIZE, Error, Login, NewStorageAccount, Removal};
+
+mod common;
+
+fn add_capped(f: &mut Fixture, name: &str, cap: u64) {
+    let login = Login::LocalDir { path: f.dir(name) };
+    f.add(NewStorageAccount::new(name, login).capacity_cap(cap));
+}
+
+#[test]
+fn a_put_in_parts_is_stored_whole_though_other_changes_run_between_its_chunks() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    let data = content(2);
+    let (first, rest) = data.split_at(CHUNK_SIZE);
+
+    let mut put = f.drive.begin_put("/big").unwrap();
+    put = f.drive.put_chunk(put, first).unwrap();
+    // A change between Chunks deletes garbage, which the Chunks already
+    // uploaded must not be taken for; nor may it list the unfinished file.
+    f.drive.put("/other", &b"x"[..]).unwrap();
+    f.drive.rm("/other").unwrap();
+    assert_eq!(f.drive.list("/").unwrap(), vec![]);
+    assert!(
+        matches!(f.drive.stat("/big"), Err(Error::NotFound(_))),
+        "a Put shows no file until it is finished"
+    );
+    put = f.drive.put_chunk(put, rest).unwrap();
+    f.drive.finish_put(put).unwrap();
+
+    assert_eq!(f.get("/big").unwrap(), data);
+    assert_eq!(f.blobs("a").len(), 2);
+}
+
+#[test]
+fn an_abandoned_put_leaves_no_file_and_deletes_its_chunks() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+
+    let mut put = f.drive.begin_put("/big").unwrap();
+    put = f.drive.put_chunk(put, &content(1)).unwrap();
+    assert_eq!(f.blobs("a").len(), 1);
+    f.drive.abandon_put(put);
+
+    assert!(matches!(f.drive.stat("/big"), Err(Error::NotFound(_))));
+    assert_eq!(f.blobs("a").len(), 0);
+}
+
+#[test]
+fn a_put_dropped_unfinished_has_its_chunks_deleted_when_the_next_put_begins() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+
+    let mut put = f.drive.begin_put("/big").unwrap();
+    put = f.drive.put_chunk(put, &content(1)).unwrap();
+    drop(put);
+    f.drive.put("/other", &b"x"[..]).unwrap();
+
+    assert_eq!(f.blobs("a").len(), 1, "only /other's Chunk is left");
+}
+
+#[test]
+fn two_puts_in_parts_at_once_keep_within_a_capacity_cap() {
+    let mut f = Fixture::new(1);
+    add_capped(&mut f, "a", 3 * FULL_BLOB);
+    let chunk = vec![7u8; CHUNK_SIZE];
+
+    let mut one = f.drive.begin_put("/one").unwrap();
+    let mut two = f.drive.begin_put("/two").unwrap();
+    one = f.drive.put_chunk(one, &chunk).unwrap();
+    two = f.drive.put_chunk(two, &chunk).unwrap();
+    one = f.drive.put_chunk(one, &chunk).unwrap();
+    let fourth = f.drive.put_chunk(two, &chunk);
+
+    assert!(
+        matches!(fourth, Err(Error::NoRoom { .. })),
+        "the Room the other Put is using counts: {fourth:?}"
+    );
+    f.drive.finish_put(one).unwrap();
+    assert_eq!(f.get("/one").unwrap().len(), 2 * CHUNK_SIZE);
+}
+
+#[test]
+#[should_panic(expected = "after the last")]
+fn a_chunk_after_a_short_one_is_a_mistake() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+
+    let mut put = f.drive.begin_put("/f").unwrap();
+    put = f.drive.put_chunk(put, b"short").unwrap();
+    let _ = f.drive.put_chunk(put, b"more");
+}
+
+#[test]
+fn a_put_the_instance_never_finished_is_gone_when_the_drive_is_opened_again() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+
+    let mut put = f.drive.begin_put("/big").unwrap();
+    put = f.drive.put_chunk(put, &content(1)).unwrap();
+    // As if the Instance crashed: nothing gave the Put up.
+    std::mem::forget(put);
+    f.reopen();
+    f.drive.put("/other", &b"x"[..]).unwrap();
+
+    assert!(matches!(f.drive.stat("/big"), Err(Error::NotFound(_))));
+    assert_eq!(f.blobs("a").len(), 1, "only /other's Chunk is left");
+}
+
+#[test]
+fn removing_an_account_mid_put_moves_the_chunks_already_stored() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    let data = content(2);
+    let (first, rest) = data.split_at(CHUNK_SIZE);
+
+    let mut put = f.drive.begin_put("/big").unwrap();
+    put = f.drive.put_chunk(put, first).unwrap();
+    f.add_local("b");
+    f.drive.remove_storage_account("a", Removal::Drain).unwrap();
+    put = f.drive.put_chunk(put, rest).unwrap();
+    f.drive.finish_put(put).unwrap();
+
+    assert_eq!(f.get("/big").unwrap(), data);
+    assert_eq!(f.blobs("b").len(), 2);
+}
