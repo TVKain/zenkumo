@@ -274,7 +274,10 @@ fn a_file_or_a_whole_folder_is_deleted() {
 fn a_file_or_a_folder_is_renamed_with_what_is_in_it() {
     let (_dir, client) = instance_with(
         &["/Photos", "/Photos/Summer"],
-        &[("/notes.txt", b"hello"), ("/Photos/Summer/sea.jpg", b"waves")],
+        &[
+            ("/notes.txt", b"hello"),
+            ("/Photos/Summer/sea.jpg", b"waves"),
+        ],
     );
 
     client.move_to("/notes.txt", "/todo é.txt", false).unwrap();
@@ -307,5 +310,23 @@ fn a_move_onto_a_name_already_there_is_refused_unless_it_replaces() {
         .move_to("/notes.txt", "/Photos/notes.txt", true)
         .unwrap();
     assert_eq!(read_all(&client, "/Photos/notes.txt"), b"new");
-    assert_eq!(names(&client.list("/").unwrap()), [("Photos", Kind::Folder)]);
+    assert_eq!(
+        names(&client.list("/").unwrap()),
+        [("Photos", Kind::Folder)]
+    );
+}
+
+#[test]
+fn a_folder_moved_onto_a_folder_replaces_it_when_asked() {
+    let (_dir, client) = instance_with(
+        &["/A", "/Into", "/Into/A"],
+        &[("/A/new.txt", b"new"), ("/Into/A/old.txt", b"old")],
+    );
+
+    client.move_to("/A", "/Into/A", true).unwrap();
+    assert_eq!(
+        names(&client.list("/Into/A").unwrap()),
+        [("new.txt", Kind::File)]
+    );
+    assert_eq!(names(&client.list("/").unwrap()), [("Into", Kind::Folder)]);
 }
