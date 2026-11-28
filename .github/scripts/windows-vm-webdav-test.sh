@@ -78,7 +78,14 @@ started=
 until [ -f "$work/shared/exit.txt" ]; do
   if [ -z "$(docker ps -q -f name="^$name$")" ]; then
     docker logs "$name" 2>&1 | tail -40
-    echo "FAILED: the VM stopped before the test ran" >&2
+    if [ ! -f "$work/shared/log.txt" ]; then
+      echo "FAILED: the VM stopped before the test ran" >&2
+      exit 1
+    fi
+    step "what the test in Windows said, before the VM stopped"
+    tr -d '\r' <"$work/shared/log.txt"
+    echo "FAILED: the VM stopped while the test ran" >&2
+    diagnose
     exit 1
   fi
   if [ -z "$started" ] && [ -f "$work/shared/log.txt" ]; then
