@@ -529,11 +529,15 @@ impl ZenkumoApp {
             .size_full()
             .child(sidebar)
             .child(
+                // min_w_0: without it a long line (an error from the
+                // system, say) widens the page past the window instead of
+                // wrapping (#158).
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .child(toolbar)
-                    .child(div().id("page").flex_1().p_6().child(body)),
+                    .child(div().id("page").flex_1().min_w_0().p_6().child(body)),
             )
             .into_any_element()
     }
@@ -664,6 +668,7 @@ fn unreachable(
         )
         .child(
             Button::new("retry")
+                .self_start()
                 .label("Retry")
                 .icon(IconName::RefreshCw)
                 .loading(retrying)
