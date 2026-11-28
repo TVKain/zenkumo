@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Runs the desktop app on Linux as a screen reader user would meet it, on
+# a virtual display with a window manager and the AT-SPI bus that Orca
+# reads, against a real Instance. desktop-a11y.py does the reading.
+#
+# Usage: desktop-a11y-test.sh <desktop app> <zenkumo binary>
+# Needs Xvfb, openbox, at-spi2-core, python3-pyatspi and xdotool.
+set -euo pipefail
+
+app=$(realpath "$1")
+zenkumo=$(realpath "$2")
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+export ZENKUMO_HOME=$work/home XDG_CONFIG_HOME=$work/config ZENKUMO_PASSPHRASE=a11y-check
+export ZENKUMO_DISCORD_TOKEN=unused
+
+"$zenkumo" init --replication-factor 1 > /dev/null
+mkdir "$work/disk"
+"$zenkumo" account add home-disk local-dir --path "$work/disk" > /dev/null
+token=$("$zenkumo" device add laptop | grep -oE '[A-Za-z0-9_-]{32,}' | tail -1)
+"$zenkumo" device add phone > /dev/null
+"$zenkumo" serve --listen 127.0.0.1:7979 > "$work/serve.log" 2>&1 &
+pids=$!
+
+Xvfb :97 -screen 0 1280x800x24 2> /dev/null &
+pids="$pids $!"
+export DISPLAY=:97
+unset WAYLAND_DISPLAY
+sleep 1
+openbox > /dev/null 2>&1 &
+pids="$pids $!"
+# The bus a screen reader listens on, marked as having one, as Orca does.
+/usr/libexec/at-spi-bus-launcher --launch-immediately &
+pids="$pids $!"
+trap 'kill $pids 2> /dev/null || true' EXIT
+sleep 1.5
+for property in IsEnabled ScreenReaderEnabled; do
+  busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status "$property" b true
+done
+
+"$app" > desktop-a11y.log 2>&1 &
+pids="$pids $!"
+python3 "$here/desktop-a11y.py" http://127.0.0.1:7979 "$token" "$ZENKUMO_PASSPHRASE" \
+  desktop-a11y-tree.txt 2> >(grep -v "dbind-WARNING\|^$" >&2)

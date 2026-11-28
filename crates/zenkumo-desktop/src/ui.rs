@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -22,10 +21,12 @@ use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::Remembered;
 use crate::sign_in::{Field, FieldError, InstanceAddress, Reached, sign_in};
 use crate::words::{ago, size};
+use notice::{Kind, notice, titled};
 
 mod accounts_page;
 mod devices_page;
 mod drive_mount;
+mod notice;
 mod settings_page;
 mod upkeep_panel;
 
@@ -505,7 +506,7 @@ impl ZenkumoApp {
         let mut card = v_flex()
             .w(px(440.))
             .gap_4()
-            .child(heading("Sign in to your Instance"))
+            .child(heading("sign-in-heading", "Sign in to your Instance"))
             .child(muted(
                 "This computer becomes one of the drive's Devices. Make its Device Token on the Instance with `zenkumo device add <name>`.",
                 cx,
@@ -565,7 +566,7 @@ impl ZenkumoApp {
         let card = v_flex()
             .w(px(400.))
             .gap_4()
-            .child(heading("The drive is locked"))
+            .child(heading("unlock-heading", "The drive is locked"))
             .child(muted(
                 format!("The Instance at {address} serves nothing until it is unlocked with the drive's Passphrase."),
                 cx,
@@ -635,6 +636,10 @@ impl ZenkumoApp {
                         .overflow_hidden()
                         .child(
                             div()
+                                .id("page-title")
+                                .role(Role::Heading)
+                                .aria_level(1)
+                                .aria_label(main.page.title())
                                 .flex_shrink_0()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(main.page.title()),
@@ -673,7 +678,7 @@ impl ZenkumoApp {
                         .min_h_0()
                         .overflow_y_scroll()
                         .p_6()
-                        .children(drive_mount::problem(main))
+                        .children(drive_mount::problem(main, cx))
                         .child(body),
                 ),
             )
@@ -723,17 +728,12 @@ fn render_overview(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> 
     };
     let needs = attention(o, SystemTime::now());
     for (i, what) in needs.iter().enumerate() {
-        page = page.child(
-            div()
-                .id(SharedString::from(format!("attention-{i}")))
-                .role(Role::Alert)
-                .test_support()
-                .aria_label(SharedString::from(what.clone()))
-                .child(Alert::warning(
-                    SharedString::from(format!("attention-alert-{i}")),
-                    what.clone(),
-                )),
-        );
+        page = page.child(notice(
+            SharedString::from(format!("attention-{i}")),
+            Kind::Warning,
+            what.clone(),
+            cx,
+        ));
     }
     let health = if needs.is_empty() {
         "Healthy: nothing needs you".to_owned()
@@ -809,16 +809,14 @@ fn unreachable(
     let last = as_of.map_or_else(|| "never".to_owned(), ago);
     let title = format!("Can't reach the Instance at {address}");
     v_flex()
-        .id("unreachable")
-        .role(Role::Alert)
-        .test_support()
-        .aria_label(SharedString::from(format!(
-            "{title}. Last reached {last}. {why}"
-        )))
         .gap_2()
-        .child(
-            Alert::error("unreachable-alert", format!("Last reached {last}. {why}")).title(title),
-        )
+        .child(titled(
+            "unreachable",
+            Kind::Problem,
+            Some(title.into()),
+            format!("Last reached {last}. {why}"),
+            cx,
+        ))
         .child(
             Button::new("retry")
                 .self_start()
@@ -888,8 +886,13 @@ fn field(
     column
 }
 
-fn heading(text: &'static str) -> impl IntoElement {
+/// A screen's title, which a screen reader can jump to.
+fn heading(id: &'static str, text: &'static str) -> impl IntoElement {
     div()
+        .id(id)
+        .role(Role::Heading)
+        .aria_level(1)
+        .aria_label(text)
         .text_xl()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text)

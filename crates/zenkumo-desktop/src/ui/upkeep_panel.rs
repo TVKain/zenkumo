@@ -3,7 +3,6 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
@@ -13,6 +12,7 @@ use gpui_kit::{
 };
 
 use super::accounts_page::elapsed;
+use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp};
 use crate::upkeep::{self, Upkeep};
 
@@ -70,24 +70,10 @@ pub(super) fn render(main: &Main, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     };
     panel = panel.child(controls);
     if let Some(done) = &main.upkeep_done {
-        panel = panel.child(
-            div()
-                .id("upkeep-done")
-                .role(Role::Status)
-                .test_support()
-                .aria_label(SharedString::from(done.clone()))
-                .child(Alert::success("upkeep-done-alert", done.clone())),
-        );
+        panel = panel.child(notice("upkeep-done", Kind::Done, done.clone(), cx));
     }
     if let Some(problem) = &main.upkeep_problem {
-        panel = panel.child(
-            div()
-                .id("upkeep-problem")
-                .role(Role::Alert)
-                .test_support()
-                .aria_label(SharedString::from(problem.clone()))
-                .child(Alert::error("upkeep-problem-alert", problem.clone())),
-        );
+        panel = panel.child(notice("upkeep-problem", Kind::Problem, problem.clone(), cx));
     }
     panel.into_any_element()
 }

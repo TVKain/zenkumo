@@ -5,7 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui_kit::component::Theme;
-use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use zenkumo_desktop::assets::Assets;
 use zenkumo_desktop::remember::Remembered;
 use zenkumo_desktop::ui::ZenkumoApp;
@@ -20,6 +20,10 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Zenkumo".into()),
+                ..TitlebarOptions::default()
+            }),
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {

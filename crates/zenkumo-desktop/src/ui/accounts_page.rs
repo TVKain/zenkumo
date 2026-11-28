@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -20,6 +19,7 @@ use zenkumo_core::StorageAccountState;
 use zenkumo_instance::Client;
 use zenkumo_instance::admin::Account;
 
+use super::notice::{Kind, notice};
 use super::{Main, ZenkumoApp, field, muted, unreachable};
 use crate::accounts::{
     self, AccountForm, Field, FormError, Provider, force_remove, mark_lost, names_match,
@@ -113,14 +113,12 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
             ),
     );
     if let Some(problem) = &main.account_problem {
-        page = page.child(
-            div()
-                .id("account-problem")
-                .role(Role::Alert)
-                .test_support()
-                .aria_label(SharedString::from(problem.clone()))
-                .child(Alert::error("account-problem-alert", problem.clone())),
-        );
+        page = page.child(notice(
+            "account-problem",
+            Kind::Problem,
+            problem.clone(),
+            cx,
+        ));
     }
     let Some(overview) = &main.overview else {
         if main.unreachable.is_none() {
@@ -211,6 +209,7 @@ fn row(account: &Account, removing: Option<&Removing>, cx: &mut Context<ZenkumoA
                 Button::new(SharedString::from(format!("edit-{name}")))
                     .ghost()
                     .label("Edit")
+                    .accessibility_label(SharedString::from(format!("Edit {name}")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_account_dialog(Some(edit.clone()), window, cx);
                     })),
@@ -220,12 +219,14 @@ fn row(account: &Account, removing: Option<&Removing>, cx: &mut Context<ZenkumoA
                     .ghost()
                     .icon(IconName::Ellipsis)
                     .tooltip(format!("More for {name}"))
+                    .accessibility_label(SharedString::from(format!("More for {name}")))
                     .dropdown_menu(move |menu, _, _| more_menu(menu, &app, &name)),
             )
             .into_any_element()
     };
     h_flex()
         .id(SharedString::from(format!("account-{}", account.name)))
+        .role(Role::ListItem)
         .test_support()
         .aria_label(SharedString::from(label))
         .py_2()
@@ -655,14 +656,12 @@ impl Render for AccountDialog {
         };
         form = form.child(self.limits(cx));
         if let Some(e) = self.error.as_ref().filter(|e| e.field.is_none()) {
-            form = form.child(
-                div()
-                    .id("account-form-error")
-                    .role(Role::Alert)
-                    .test_support()
-                    .aria_label(SharedString::from(e.message.clone()))
-                    .child(Alert::error("account-form-error-alert", e.message.clone())),
-            );
+            form = form.child(notice(
+                "account-form-error",
+                Kind::Problem,
+                e.message.clone(),
+                cx,
+            ));
         }
         form.child(
             h_flex()
