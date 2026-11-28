@@ -15,7 +15,7 @@ use predicates::str::contains;
 use tempfile::TempDir;
 
 /// The CLI on a Device with no Device Token at hand: a run that gets as
-/// far as asking for one fails, since there is no terminal to ask on.
+/// far as needing one fails, since there is no terminal to ask on.
 fn without_a_token(tmp: &TempDir, url: &str) -> assert_cmd::Command {
     let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
@@ -105,7 +105,8 @@ fn plain_http_to_another_machine_is_refused_unless_allowed() {
         )))
         .stderr(contains("--allow-plain-http"))
         .stderr(contains("Device Token:").not());
-    // Allowed, it gets as far as asking for the Device Token.
+    // Allowed, it gets as far as needing the Device Token, and with no
+    // terminal to ask on says so at once, rather than wait (#101).
     for allowed in [
         without_a_token(&tmp, url).args(["--allow-plain-http", "status"]),
         without_a_token(&tmp, url)
@@ -113,8 +114,12 @@ fn plain_http_to_another_machine_is_refused_unless_allowed() {
             .arg("status"),
     ] {
         allowed
+            .timeout(Duration::from_secs(20))
             .assert()
             .failure()
-            .stderr(contains("plain HTTP").not());
+            .stderr(contains("plain HTTP").not())
+            .stderr(contains(
+                "the Device Token is needed and there is no terminal to ask for it on; set ZENKUMO_DEVICE_TOKEN",
+            ));
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -222,10 +222,7 @@ impl LoginArgs {
             }),
             ProviderKind::Discord => {
                 let channel = self.channel.clone().context("discord needs --channel")?;
-                let token = match std::env::var(DISCORD_TOKEN_ENV) {
-                    Ok(token) => token,
-                    Err(_) => rpassword::prompt_password("Discord bot token: ")?,
-                };
+                let token = secret("Discord bot token", DISCORD_TOKEN_ENV)?;
                 Ok(Login::discord(BotToken(token), channel))
             }
         }
@@ -346,10 +343,7 @@ fn writes(command: &Command) -> bool {
 fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<()> {
     // A wrong URL fails before the Device Token is asked for.
     Client::check_url(url, allow_plain_http)?;
-    let token = match std::env::var(DEVICE_TOKEN_ENV) {
-        Ok(token) => token,
-        Err(_) => rpassword::prompt_password("Device Token: ")?,
-    };
+    let token = secret("Device Token", DEVICE_TOKEN_ENV)?;
     let instance = Client::new(url, DeviceToken::new(token), allow_plain_http)?;
     if let Some(request) = admin_request(command)? {
         return print_done(instance.admin(&request)?);
@@ -840,6 +834,25 @@ fn passphrase(prompt: &str) -> Result<String> {
     if let Ok(p) = std::env::var(PASSPHRASE_ENV) {
         return Ok(p);
     }
+    ask(prompt, "the Passphrase", PASSPHRASE_ENV)
+}
+
+/// The secret `what` from the environment variable `env`, or else asked for.
+fn secret(what: &str, env: &str) -> Result<String> {
+    if let Ok(s) = std::env::var(env) {
+        return Ok(s);
+    }
+    ask(&format!("{what}: "), &format!("the {what}"), env)
+}
+
+/// Asks for a secret on the terminal. With no terminal to show the
+/// question on, as in a script, it fails at once rather than wait for an
+/// answer no one will give (#101): on Windows the question would go to a
+/// console no one is watching.
+fn ask(prompt: &str, what: &str, env: &str) -> Result<String> {
+    if !io::stderr().is_terminal() {
+        bail!("{what} is needed and there is no terminal to ask for it on; set {env}");
+    }
     Ok(rpassword::prompt_password(prompt)?)
 }
 
@@ -850,11 +863,11 @@ fn new_passphrase(env: &str) -> Result<String> {
         return Ok(p);
     }
     eprintln!("Choose a Passphrase. If you forget it, the drive cannot be recovered.");
-    let first = rpassword::prompt_password("New Passphrase: ")?;
+    let first = ask("New Passphrase: ", "a new Passphrase", env)?;
     if first.is_empty() {
         bail!("the Passphrase cannot be empty");
     }
-    if rpassword::prompt_password("Repeat Passphrase: ")? != first {
+    if ask("Repeat Passphrase: ", "a new Passphrase", env)? != first {
         bail!("the Passphrases do not match");
     }
     Ok(first)
