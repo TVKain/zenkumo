@@ -1,0 +1,120 @@
+name: Desktop bundles
+
+# The desktop app as it ships (#135): an AppImage, a .dmg and a .zip, each
+# built on its OS, then unpacked and launched on a fresh runner of that OS,
+# with only what a user's system has, to catch a missing library. Unsigned
+# (#136). The release workflow calls it; a pull request that changes how
+# the bundles are made runs it too.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version being released, which the bundles must be.
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/desktop-release.yml
+      - .github/scripts/desktop-*.sh
+      - crates/zenkumo-desktop/packaging/**
+      - crates/zenkumo-desktop/src/main.rs
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    name: desktop bundle (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so the AppImage needs no newer glibc.
+          - { os: linux, runner: ubuntu-22.04 }
+          - { os: macos, runner: macos-latest }
+          - { os: windows, runner: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/zenkumo-desktop
+          key: release
+      - name: GPUI's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libzstd-dev
+      - name: Version
+        run: |
+          version=$(cargo metadata --manifest-path crates/zenkumo-desktop/Cargo.toml \
+            --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "zenkumo-desktop") | .version')
+          if [ -n "${{ inputs.version }}" ] && [ "$version" != "${{ inputs.version }}" ]; then
+            echo "::error::The desktop app is $version, but the release is ${{ inputs.version }}"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: crates/zenkumo-desktop
+        run: cargo build --release --locked
+      - name: Bundle
+        run: echo "BUNDLE=$(.github/scripts/desktop-bundle.sh ${{ matrix.os }} "$VERSION")" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenkumo-desktop-${{ matrix.os }}
+          path: dist/${{ env.BUNDLE }}
+          if-no-files-found: error
+
+  check:
+    name: desktop bundle launches (${{ matrix.os }})
+    needs: bundle
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, runner: ubuntu-latest }
+          - { os: macos, runner: macos-latest }
+          - { os: windows, runner: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts
+            crates/zenkumo-desktop/Cargo.toml
+      # What a desktop has, and no development packages: if the app needs
+      # more, the launch fails.
+      - name: A desktop's libraries, and a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers xvfb imagemagick
+      - uses: actions/download-artifact@v4
+        with:
+          name: zenkumo-desktop-${{ matrix.os }}
+          path: bundle
+      - name: Unpack and launch
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/zenkumo-desktop/Cargo.toml | head -1)
+          .github/scripts/desktop-bundle-check.sh bundle/* "$version"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux' && always()
+        with:
+          name: desktop-bundle-screenshot
+          path: desktop-launch.png
+          if-no-files-found: ignore

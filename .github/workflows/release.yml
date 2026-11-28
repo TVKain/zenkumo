@@ -5,7 +5,8 @@ name: Release
 # unless the version matches Cargo.toml, the whole CI gate passes, the live
 # Discord round trip passes, also with the Linux binary to be shipped, the
 # binaries about to be shipped pass the end-to-end tests on Linux, macOS
-# and Windows, and so do the images. Once published, what can be downloaded
+# and Windows, and so do the images, and the desktop app's bundles are
+# unpacked and launched on each OS. Once published, what can be downloaded
 # is tested again.
 
 on:
@@ -38,6 +39,13 @@ jobs:
             echo "::error::Cargo.toml says $version, but the tag is $GITHUB_REF_NAME"
             exit 1
           fi
+          desktop=$(cargo metadata --manifest-path crates/zenkumo-desktop/Cargo.toml \
+            --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "zenkumo-desktop") | .version')
+          if [ "v$desktop" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The desktop app's Cargo.toml says $desktop, but the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   ci:
@@ -51,6 +59,13 @@ jobs:
     with:
       binary-artifact: zenkumo-x86_64-unknown-linux-musl
     secrets: inherit
+
+  desktop:
+    name: desktop
+    needs: version
+    uses: ./.github/workflows/desktop-release.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
 
   binaries:
     name: binary (${{ matrix.target }})
@@ -180,7 +195,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          pattern: zenkumo-*
+          pattern: zenkumo-*-linux-musl
       # The image uses the static release binaries rather than building again.
       - run: |
           mkdir -p dist/amd64 dist/arm64
@@ -208,7 +223,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [version, ci, discord, binaries, linux, others, image]
+    needs: [version, ci, discord, binaries, linux, others, image, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -219,7 +234,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          # Only the binaries: the image job's build records are artifacts too.
+          # The binaries and desktop bundles: the image job's build records
+          # are artifacts too.
           pattern: zenkumo-*
           merge-multiple: true
       - name: Checksums
@@ -262,12 +278,12 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: The binary on the Release matches its checksum
+      - name: The binary and the desktop bundles on the Release match their checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir published && cd published
-          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -p "zenkumo-$VERSION-${{ matrix.target }}"
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -p "zenkumo-$VERSION-${{ matrix.target }}" -p "zenkumo-desktop-$VERSION-*"
           sha256sum --ignore-missing --strict -c SHA256SUMS
           chmod +x "zenkumo-$VERSION-${{ matrix.target }}"
       - name: The image on GHCR is this version, and :latest is it too

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Zenkumo
+Comment=Look after your Zenkumo Instance and its Virtual Drive
+Exec=zenkumo-desktop
+Icon=zenkumo-desktop
+Categories=Utility;
+Terminal=false
