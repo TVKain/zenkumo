@@ -116,11 +116,7 @@ impl ZenkumoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let url = self
-            .instance
-            .as_ref()
-            .map(|i| i.url.clone())
-            .unwrap_or_default();
+        let url = self.instance.as_ref().map_or_default(|i| i.url.clone());
         let address = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://zenkumo.example.com")
@@ -385,11 +381,7 @@ impl ZenkumoApp {
     }
 
     fn render_unlock(&self, form: &UnlockForm, cx: &mut Context<Self>) -> AnyElement {
-        let address = self
-            .instance
-            .as_ref()
-            .map(|i| i.url.clone())
-            .unwrap_or_default();
+        let address = self.instance.as_ref().map_or_default(|i| i.url.clone());
         let card = v_flex()
             .w(px(400.))
             .gap_4()
@@ -446,11 +438,7 @@ impl ZenkumoApp {
                     .child("Zenkumo"),
             )
             .child(menu);
-        let address = self
-            .instance
-            .as_ref()
-            .map(|i| i.url.clone())
-            .unwrap_or_default();
+        let address = self.instance.as_ref().map_or_default(|i| i.url.clone());
         let toolbar =
             h_flex()
                 .id("toolbar")
