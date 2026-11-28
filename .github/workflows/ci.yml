@@ -92,6 +92,18 @@ jobs:
       - name: Unused dependencies
         run: cargo machete
 
+  # The shipped systemd unit, started under the runner's own systemd (#82).
+  systemd:
+    name: systemd unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --bin zenkumo
+      - name: systemd test
+        run: sudo .github/scripts/systemd-test.sh target/debug/zenkumo
+
   image:
     name: image
     runs-on: ubuntu-latest
