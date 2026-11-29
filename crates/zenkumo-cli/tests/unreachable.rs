@@ -119,7 +119,7 @@ fn plain_http_to_another_machine_is_refused_unless_allowed() {
             .failure()
             .stderr(contains("plain HTTP").not())
             .stderr(contains(
-                "the Sign-in secret is needed and there is no terminal to ask for it on; set ZENKUMO_TOKEN",
+                "this machine isn't signed in to http://192.0.2.1:7878: sign in with `zenkumo login`, or set ZENKUMO_TOKEN",
             ));
     }
 }

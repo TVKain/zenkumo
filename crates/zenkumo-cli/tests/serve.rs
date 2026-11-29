@@ -129,11 +129,6 @@ fn a_password_reset_on_the_box_signs_the_user_out_everywhere() {
         .assert()
         .failure()
         .stderr(contains("isn't signed in to this Instance"));
-    signed_in(&tmp, &instance.url, &laptop, "pw")
-        .args(["user", "reset-password", "khanh"])
-        .assert()
-        .failure()
-        .stderr(contains("on the box itself"));
     let fresh = zenkumo_instance::Client::sign_in(
         &instance.url,
         false,

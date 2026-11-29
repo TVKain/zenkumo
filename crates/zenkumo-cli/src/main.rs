@@ -12,7 +12,9 @@ use zenkumo_core::{
     ReplicationFactor, RestoreOptions, SignInSecret, StorageAccountState,
 };
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
-use zenkumo_instance::{Client, Status, Upkeep, UpkeepJob};
+use zenkumo_instance::{Client, SignInDetails, Status, Upkeep, UpkeepJob};
+
+mod keychain;
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
@@ -23,8 +25,8 @@ struct Cli {
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     /// URL of the Zenkumo Instance to work with from this machine, instead
-    /// of the drive in the home folder. The Sign-in secret is read from the
-    /// `ZENKUMO_TOKEN` environment variable, or asked for.
+    /// of the drive in the home folder. Sign in to it with `zenkumo login`;
+    /// scripts give the Sign-in secret in `ZENKUMO_TOKEN` instead.
     #[arg(long, global = true, env = "ZENKUMO_INSTANCE")]
     instance: Option<String>,
     /// Use plain HTTP beyond this machine: to serve on such an address, or
@@ -112,16 +114,105 @@ enum Command {
     },
     /// Unlock the Instance with the Passphrase, from a signed-in machine.
     Unlock,
+    /// Make a new Instance's Owner with the one-time Setup Code it logged,
+    /// choosing a name and Password, and sign in on this machine.
+    Setup(SignInArgs),
+    /// Sign in to the Instance with your name and Password, keeping the
+    /// Sign-in in this machine's keychain.
+    Login(SignInArgs),
+    /// Sign this machine out of the Instance, and forget its Sign-in.
+    Logout,
     /// Manage the Users who sign in to this Instance.
     #[command(subcommand)]
     User(UserCommand),
+    /// Your Password.
+    #[command(subcommand)]
+    Password(PasswordCommand),
+    /// The machines a User is signed in on.
+    #[command(subcommand)]
+    SignIn(SignInCommand),
+    /// The App Passwords file managers and other WebDAV clients sign in
+    /// with, alongside the User's name.
+    #[command(subcommand)]
+    AppPassword(AppPasswordCommand),
+}
+
+#[derive(Args)]
+struct SignInArgs {
+    /// Your name; asked for if not given.
+    #[arg(long)]
+    user: Option<String>,
+    /// What to call this machine on your list of Sign-ins; its host name
+    /// if not given.
+    #[arg(long)]
+    machine: Option<String>,
+    /// Print the Sign-in secret instead of keeping it, for a script to
+    /// give in `ZENKUMO_TOKEN`.
+    #[arg(long)]
+    print_token: bool,
 }
 
 #[derive(Subcommand)]
 enum UserCommand {
-    /// Set a User's Password without the old one, on the box itself, and
-    /// sign them out everywhere. Works for any User, the Owner included.
+    /// Every User and their Role.
+    List,
+    /// Add a User, an Admin, with their first Password.
+    Add { name: String },
+    /// Remove a User, signing them out everywhere and revoking their App
+    /// Passwords. The Owner can't be removed; hand ownership over first.
+    Remove { name: String },
+    /// Set a User's Password without the old one and sign them out
+    /// everywhere. On the box itself, without --instance, it works for
+    /// any User, the Owner included.
     ResetPassword { name: String },
+    /// Make another User the Owner; you become an Admin.
+    HandOver { name: String },
+}
+
+#[derive(Subcommand)]
+enum PasswordCommand {
+    /// Change your Password, signing out your other Sign-ins.
+    Change,
+}
+
+#[derive(Subcommand)]
+enum SignInCommand {
+    /// A User's Sign-ins: the machine, and its id.
+    List {
+        /// Whose; yours if not given.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Sign out one Sign-in, by its machine or id, or every one.
+    SignOut {
+        #[arg(required_unless_present = "everywhere")]
+        sign_in: Option<String>,
+        /// Sign out every one of the User's Sign-ins, this one too.
+        #[arg(long, conflicts_with = "sign_in")]
+        everywhere: bool,
+        /// Whose; yours if not given.
+        #[arg(long)]
+        user: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppPasswordCommand {
+    /// Make an App Password and print it. It is shown only this once.
+    Add { name: String },
+    /// A User's App Passwords: the name, and its id.
+    List {
+        /// Whose; yours if not given.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Revoke an App Password, by its name or id.
+    Revoke {
+        app_password: String,
+        /// Whose; yours if not given.
+        #[arg(long)]
+        user: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -288,8 +379,8 @@ fn run(cli: Cli) -> Result<()> {
             options,
         );
     }
-    if let Command::Unlock = cli.command {
-        bail!("`unlock` works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
+    if on_an_instance_only(&cli.command) {
+        bail!("this command works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
     }
     // While an Instance serves this home, it is the only writer; local
     // writers take turns (#88).
@@ -362,20 +453,49 @@ fn writes(command: &Command) -> bool {
         | Command::Scrub
         | Command::Repair
         | Command::User(_) => true,
-        Command::Serve { .. } | Command::Unlock => unreachable!("handled before"),
+        Command::Serve { .. }
+        | Command::Unlock
+        | Command::Setup(_)
+        | Command::Login(_)
+        | Command::Logout
+        | Command::Password(_)
+        | Command::SignIn(_)
+        | Command::AppPassword(_) => unreachable!("handled before"),
+    }
+}
+
+/// Whether `command` works only on an Instance, from a signed-in machine.
+fn on_an_instance_only(command: &Command) -> bool {
+    match command {
+        Command::Unlock
+        | Command::Setup(_)
+        | Command::Login(_)
+        | Command::Logout
+        | Command::Password(_)
+        | Command::SignIn(_)
+        | Command::AppPassword(_) => true,
+        Command::User(user) => !matches!(user, UserCommand::ResetPassword { .. }),
+        _ => false,
     }
 }
 
 /// Runs `command` on the Instance at `url`, from this machine.
 fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<()> {
-    if let Command::User(UserCommand::ResetPassword { .. }) = command {
-        bail!(
-            "a Password is reset on the box itself, the Instance's machine: run it there without --instance"
-        );
-    }
-    // A wrong URL fails before the Sign-in secret is asked for.
+    // A wrong URL fails before anything is asked for.
     Client::check_url(url, allow_plain_http)?;
-    let token = secret("Sign-in secret", TOKEN_ENV)?;
+    match command {
+        Command::Setup(args) => return sign_in(url, allow_plain_http, args, true),
+        Command::Login(args) => return sign_in(url, allow_plain_http, args, false),
+        _ => {}
+    }
+    let Some(token) = std::env::var(TOKEN_ENV)
+        .ok()
+        .or_else(|| keychain::kept(url))
+    else {
+        bail!(
+            "this machine isn't signed in to {url}: sign in with `zenkumo login`, or set {TOKEN_ENV}"
+        );
+    };
     let instance = Client::new(url, SignInSecret::new(token), allow_plain_http)?;
     if let Some(request) = admin_request(command)? {
         return print_done(instance.admin(&request)?);
@@ -385,13 +505,27 @@ fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<(
             instance.unlock(&passphrase("Passphrase: ")?)?;
             println!("Unlocked the Instance at {url}.");
         }
+        Command::Logout => {
+            let this = instance.sign_ins()?.this_sign_in;
+            instance.sign_out(&this)?;
+            keychain::forget(url);
+            println!("Signed this machine out of {url}.");
+        }
+        Command::User(user) => on_users(&instance, user)?,
+        Command::Password(PasswordCommand::Change) => {
+            let current = secret("Current Password", PASSWORD_ENV)?;
+            instance.change_password(&current, &new_password(NEW_PASSWORD_ENV)?)?;
+            println!("Changed your Password, and signed out your other Sign-ins.");
+        }
+        Command::SignIn(sign_in) => on_sign_ins(&instance, url, sign_in)?,
+        Command::AppPassword(app_password) => on_app_passwords(&instance, app_password)?,
         Command::Status => print_status(&instance.status()?),
         Command::Put { .. }
         | Command::Get { .. }
         | Command::Ls { .. }
         | Command::Mv { .. }
         | Command::Rm { .. } => bail!(
-            "reach the files on an Instance over WebDAV at {url}/dav, signing in with the Sign-in secret as the password; or unset ZENKUMO_INSTANCE to use the drive on this machine"
+            "reach the files on an Instance over WebDAV at {url}/dav, signing in with your name and an App Password from `zenkumo app-password add`; or unset ZENKUMO_INSTANCE to use the drive on this machine"
         ),
         _ => bail!(
             "this command does not work on an Instance; unset ZENKUMO_INSTANCE to use the drive on this machine"
@@ -473,7 +607,13 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         | Command::Restore { .. }
         | Command::Serve { .. }
         | Command::Unlock
-        | Command::User(_) => {
+        | Command::Setup(_)
+        | Command::Login(_)
+        | Command::Logout
+        | Command::User(_)
+        | Command::Password(_)
+        | Command::SignIn(_)
+        | Command::AppPassword(_) => {
             unreachable!("handled before opening")
         }
         Command::Snapshot
@@ -511,6 +651,238 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         }),
     }
     Ok(())
+}
+
+/// Signs in to the Instance at `url` with a name and Password, making
+/// its Owner first with the Setup Code if `setup`, then keeps the Sign-in
+/// in the keychain, or prints it.
+fn sign_in(url: &str, allow_plain_http: bool, args: &SignInArgs, setup: bool) -> Result<()> {
+    let code = if setup {
+        Some(secret("Setup Code", SETUP_CODE_ENV)?)
+    } else {
+        None
+    };
+    let user = match &args.user {
+        Some(user) => user.clone(),
+        None => ask_plainly("Name: ", "your name", "--user")?,
+    };
+    let password = if setup {
+        new_password(NEW_PASSWORD_ENV)?
+    } else {
+        secret("Password", PASSWORD_ENV)?
+    };
+    let machine = args.machine.clone().unwrap_or_else(this_machines_name);
+    let details = SignInDetails {
+        user: &user,
+        password: &password,
+        machine: &machine,
+    };
+    let secret = match &code {
+        Some(code) => Client::make_owner(url, allow_plain_http, code, &details)?,
+        None => Client::sign_in(url, allow_plain_http, &details)?,
+    };
+    if args.print_token {
+        println!("{}", secret.expose());
+        return Ok(());
+    }
+    if let Err(why) = keychain::keep(url, secret.expose()) {
+        // A Sign-in this machine can't keep is ended at once.
+        let _ = Client::new(url, secret, allow_plain_http).and_then(|c| {
+            let this = c.sign_ins()?.this_sign_in;
+            c.sign_out(&this)
+        });
+        bail!(
+            "this machine has no keychain to keep the Sign-in in ({why}); sign in with --print-token and give the secret in {TOKEN_ENV}"
+        );
+    }
+    let made = if setup {
+        "Made the Owner, and signed"
+    } else {
+        "Signed"
+    };
+    println!("{made} in to {url} as {user}.");
+    Ok(())
+}
+
+fn on_users(instance: &Client, command: &UserCommand) -> Result<()> {
+    match command {
+        UserCommand::List => {
+            let mut out = io::stdout().lock();
+            for user in instance.users()? {
+                let role = match user.role {
+                    zenkumo_core::Role::Owner => "owner",
+                    zenkumo_core::Role::Admin => "admin",
+                };
+                writeln!(out, "{}\t{role}", user.name)?;
+            }
+        }
+        UserCommand::Add { name } => {
+            instance.add_user(name, &new_password(NEW_PASSWORD_ENV)?)?;
+            println!(
+                "Added {name}, an Admin. They sign in with `zenkumo login`, or from the desktop app."
+            );
+        }
+        UserCommand::Remove { name } => {
+            instance.remove_user(name)?;
+            println!("Removed {name}, and signed them out everywhere.");
+        }
+        UserCommand::ResetPassword { name } => {
+            instance.reset_password_of(name, &new_password(NEW_PASSWORD_ENV)?)?;
+            println!("Reset {name}'s Password, and signed them out everywhere.");
+        }
+        UserCommand::HandOver { name } => {
+            instance.hand_over(name)?;
+            println!("{name} is now the Owner, and you are an Admin.");
+        }
+    }
+    Ok(())
+}
+
+fn on_sign_ins(instance: &Client, url: &str, command: &SignInCommand) -> Result<()> {
+    let mine = instance.sign_ins()?;
+    let theirs = |user: &Option<String>| -> Result<Option<String>> {
+        Ok(user.clone().filter(|u| !same_name(u, &mine.user)))
+    };
+    match command {
+        SignInCommand::List { user } => {
+            let sign_ins = match theirs(user)? {
+                Some(user) => instance.sign_ins_of(&user)?,
+                None => mine.sign_ins.clone(),
+            };
+            let mut out = io::stdout().lock();
+            for s in sign_ins {
+                let this = if s.id == mine.this_sign_in {
+                    "\tthis machine"
+                } else {
+                    ""
+                };
+                writeln!(out, "{}\t{}{this}", s.machine, s.id)?;
+            }
+        }
+        SignInCommand::SignOut {
+            sign_in,
+            everywhere: true,
+            user,
+        } => {
+            debug_assert!(sign_in.is_none());
+            if let Some(user) = theirs(user)? {
+                instance.sign_out_everywhere_of(&user)?;
+                println!("Signed {user} out everywhere.");
+            } else {
+                instance.sign_out_everywhere()?;
+                keychain::forget(url);
+                println!("Signed you out everywhere, this machine too.");
+            }
+        }
+        SignInCommand::SignOut { sign_in, user, .. } => {
+            let which = sign_in.as_deref().unwrap_or_default();
+            let user = theirs(user)?;
+            let sign_ins = match &user {
+                Some(user) => instance.sign_ins_of(user)?,
+                None => mine.sign_ins.clone(),
+            };
+            let found = pick(
+                sign_ins.iter().map(|s| (s.id.as_str(), s.machine.as_str())),
+                which,
+                "Sign-in",
+            )?;
+            match &user {
+                Some(user) => instance.sign_out_of(user, &found)?,
+                None => instance.sign_out(&found)?,
+            }
+            if user.is_none() && found == mine.this_sign_in {
+                keychain::forget(url);
+            }
+            println!("Signed out {which}.");
+        }
+    }
+    Ok(())
+}
+
+fn on_app_passwords(instance: &Client, command: &AppPasswordCommand) -> Result<()> {
+    match command {
+        AppPasswordCommand::Add { name } => {
+            let made = instance.make_app_password(name)?;
+            let me = instance.sign_ins()?.user;
+            eprintln!(
+                "Made the App Password {name}. It is shown only now: give it, with your name, {me}, to the file manager."
+            );
+            println!("{}", made.secret.expose());
+        }
+        AppPasswordCommand::List { user } => {
+            let listed = match user {
+                Some(user) => instance.app_passwords_of(user)?,
+                None => instance.app_passwords()?,
+            };
+            let mut out = io::stdout().lock();
+            for a in listed {
+                writeln!(out, "{}\t{}", a.name, a.id)?;
+            }
+        }
+        AppPasswordCommand::Revoke { app_password, user } => {
+            let listed = match user {
+                Some(user) => instance.app_passwords_of(user)?,
+                None => instance.app_passwords()?,
+            };
+            let found = pick(
+                listed.iter().map(|a| (a.id.as_str(), a.name.as_str())),
+                app_password,
+                "App Password",
+            )?;
+            match user {
+                Some(user) => instance.revoke_app_password_of(user, &found)?,
+                None => instance.revoke_app_password(&found)?,
+            }
+            println!("Revoked {app_password}.");
+        }
+    }
+    Ok(())
+}
+
+/// The id of the one `(id, name)` that `which` is the id or the name of.
+fn pick<'a>(
+    items: impl Iterator<Item = (&'a str, &'a str)>,
+    which: &str,
+    what: &str,
+) -> Result<String> {
+    let items: Vec<_> = items.collect();
+    if let Some((id, _)) = items.iter().find(|(id, _)| *id == which) {
+        return Ok((*id).to_owned());
+    }
+    let named: Vec<_> = items
+        .iter()
+        .filter(|(_, name)| same_name(name, which))
+        .collect();
+    match named.as_slice() {
+        [(id, _)] => Ok((*id).to_owned()),
+        [] => bail!("there is no {what} {which}"),
+        _ => bail!(
+            "{} {what}s are called {which}; give the id of one",
+            named.len()
+        ),
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// This machine's host name, as the list of Sign-ins shows it.
+fn this_machines_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| {
+            let out = std::process::Command::new("hostname").output().ok()?;
+            String::from_utf8(out.stdout).ok()
+        })
+        .unwrap_or_default();
+    let name = name.trim();
+    let name = name.strip_suffix(".local").unwrap_or(name);
+    if name.is_empty() {
+        "zenkumo CLI".to_owned()
+    } else {
+        name.chars().take(64).collect()
+    }
 }
 
 /// The administration request `command` is, if it is one, with whatever
@@ -791,7 +1163,13 @@ const PASSPHRASE_ENV: &str = "ZENKUMO_PASSPHRASE";
 const DISCORD_TOKEN_ENV: &str = "ZENKUMO_DISCORD_TOKEN";
 /// Gives this machine's Sign-in secret without a prompt, for scripts.
 const TOKEN_ENV: &str = "ZENKUMO_TOKEN";
-/// Gives the new Password for `user reset-password` without a prompt.
+/// Gives the User's Password for `login` and `password change` without a
+/// prompt.
+const PASSWORD_ENV: &str = "ZENKUMO_PASSWORD";
+/// Gives a new Instance's Setup Code for `setup` without a prompt.
+const SETUP_CODE_ENV: &str = "ZENKUMO_SETUP_CODE";
+/// Gives the new Password for `user add`, `user reset-password`, `setup`
+/// and `password change` without a prompt.
 const NEW_PASSWORD_ENV: &str = "ZENKUMO_NEW_PASSWORD";
 /// Gives the new Passphrase for `passphrase change` without a prompt.
 const NEW_PASSPHRASE_ENV: &str = "ZENKUMO_NEW_PASSPHRASE";
@@ -820,6 +1198,17 @@ fn ask(prompt: &str, what: &str, env: &str) -> Result<String> {
         bail!("{what} is needed and there is no terminal to ask for it on; set {env}");
     }
     Ok(rpassword::prompt_password(prompt)?)
+}
+
+/// Asks for something that isn't a secret, shown as it is typed.
+fn ask_plainly(prompt: &str, what: &str, flag: &str) -> Result<String> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        bail!("{what} is needed and there is no terminal to ask for it on; pass {flag}");
+    }
+    eprint!("{prompt}");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_owned())
 }
 
 /// Asks for a Passphrase twice, unless the environment variable `env`
