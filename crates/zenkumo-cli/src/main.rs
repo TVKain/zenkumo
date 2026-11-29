@@ -281,6 +281,7 @@ fn run(cli: Cli) -> Result<()> {
             passphrase: None,
             scrub_every,
             check_every,
+            ..zenkumo_instance::Options::default()
         };
         return serve(
             &home,

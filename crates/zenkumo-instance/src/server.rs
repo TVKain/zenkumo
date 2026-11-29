@@ -15,10 +15,14 @@ use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use dav_server::{DavConfig, DavHandler};
-use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock, SnapshotSchedule};
+use zenkumo_core::{
+    DeviceToken, Drive, Error, LockedDrive, ServingLock, SetupCode, SnapshotSchedule,
+};
 
 use crate::admin::{self, Admin, Done, Failed};
-use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest, Upkeep};
+use crate::api::{
+    self, AddDevice, AddedDevice, Devices, Refusal, SetupRequest, Status, UnlockRequest, Upkeep,
+};
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
 
@@ -38,6 +42,9 @@ pub struct Options {
     /// How often the Instance retries Unavailable Storage Accounts, checks
     /// whether Scrub is due, and Repairs what is Under-replicated.
     pub check_every: Duration,
+    /// Where a new Instance, one with no Devices yet, logs the one-time
+    /// Setup Code its first Device signs in with (#177).
+    pub setup_code: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Default for Options {
@@ -46,6 +53,11 @@ impl Default for Options {
             passphrase: None,
             scrub_every: Duration::from_hours(7 * 24),
             check_every: Duration::from_mins(5),
+            setup_code: Box::new(|code| {
+                eprintln!(
+                    "zenkumo: this Instance has no Devices yet. Sign in to it from the desktop app with this one-time Setup Code: {code}"
+                );
+            }),
         }
     }
 }
@@ -66,6 +78,12 @@ pub fn serve(
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
+    // Only in memory: it is useless once the first Device has signed in,
+    // and a restart logs a fresh one.
+    let setup_code = locked.devices()?.is_empty().then(SetupCode::generate);
+    if let Some(code) = &setup_code {
+        (options.setup_code)(code.expose());
+    }
     let phase = match &options.passphrase {
         Some(passphrase) => Phase::Unlocked(unlocked(locked.unlock(passphrase)?)),
         None => Phase::Locked(locked),
@@ -73,6 +91,10 @@ pub fn serve(
     let instance = Arc::new(Instance {
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
+        setup: Mutex::new(Setup {
+            code: setup_code,
+            guard: UnlockGuard::default(),
+        }),
         jobs: tokio::sync::Mutex::new(()),
         waiting: AtomicUsize::new(0),
         upkeep: Mutex::new(None),
@@ -87,6 +109,7 @@ pub fn serve(
         .build_handler();
     let app = Router::new()
         .route(api::UNLOCK, post(unlock))
+        .route(api::SETUP, post(sign_in_with_setup_code))
         .route(api::STATUS, get(status))
         .route(api::ADMIN, post(administer))
         .route(api::DEVICES, get(devices).post(add_device))
@@ -308,6 +331,7 @@ struct App {
 pub(crate) struct Instance {
     phase: Mutex<Phase>,
     guard: Mutex<UnlockGuard>,
+    setup: Mutex<Setup>,
     /// Held while a command that runs in steps does, so such commands run
     /// one at a time, though other requests run between their steps.
     jobs: tokio::sync::Mutex<()>,
@@ -356,6 +380,14 @@ impl Instance {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
+}
+
+/// The one-time Setup Code a new Instance's first Device signs in with,
+/// until one has.
+struct Setup {
+    code: Option<SetupCode>,
+    /// Slows guessing the code as a wrong Passphrase is slowed.
+    guard: UnlockGuard,
 }
 
 /// Slows Passphrase guessing: each wrong Passphrase doubles how long the
@@ -534,6 +566,64 @@ async fn unlock(
         },
     )
     .await
+}
+
+/// Adds the first Device of a new Instance, locked or not, for whoever
+/// presents the Setup Code it logged. No Device Token: this is how the
+/// first Device gets one.
+async fn sign_in_with_setup_code(
+    State(app): State<Arc<App>>,
+    Json(request): Json<SetupRequest>,
+) -> Result<(StatusCode, Json<AddedDevice>), Refused> {
+    let instance = Arc::clone(&app.instance);
+    tokio::task::spawn_blocking(move || {
+        let mut phase = instance.phase();
+        let mut setup = instance
+            .setup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Setup { code, guard } = &mut *setup;
+        let Some(expected) = code else {
+            return Err(Refused(
+                StatusCode::GONE,
+                "this Instance has Devices already; add this one from one of them, which gives it a Device Token".into(),
+            ));
+        };
+        if let Some(wait) = guard.wait() {
+            return Err(Refused(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "too many wrong Setup Codes; try again in {}s",
+                    wait.as_secs() + 1
+                ),
+            ));
+        }
+        if !expected.matches(&request.code) {
+            guard.failed();
+            return Err(Refused(
+                StatusCode::FORBIDDEN,
+                "that is not this Instance's Setup Code; it is in the Instance's log".into(),
+            ));
+        }
+        let token = match &mut *phase {
+            Phase::Locked(locked) => locked.add_device(&request.name)?,
+            Phase::Unlocked(drive) => drive.add_device(&request.name)?,
+        };
+        *code = None;
+        Ok((
+            StatusCode::CREATED,
+            Json(AddedDevice {
+                token: token.expose().to_owned(),
+            }),
+        ))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(Refused(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the Instance failed: {e}"),
+        ))
+    })
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {

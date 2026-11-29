@@ -13,7 +13,9 @@ use zenkumo_core::DeviceToken;
 use crate::admin::{Admin, Done};
 pub mod files;
 
-use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
+use crate::api::{
+    self, AddDevice, AddedDevice, Devices, Refusal, SetupRequest, Status, UnlockRequest,
+};
 
 /// How long the Instance has to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,6 +33,9 @@ pub enum ClientError {
     /// The Passphrase given to unlock with is not the drive's.
     #[error("{0}")]
     WrongPassphrase(String),
+    /// The Setup Code given is not the one the Instance logged.
+    #[error("{0}")]
+    WrongSetupCode(String),
     /// The Instance is locked: it serves nothing until it is unlocked.
     #[error("{0}")]
     Locked(String),
@@ -147,6 +152,31 @@ impl Client {
             connect,
             answer,
         })
+    }
+
+    /// Signs this Device in to a new Instance, one with no Devices yet, with
+    /// the one-time Setup Code from the Instance's log, under `name`.
+    /// Returns its Device Token (#177).
+    pub fn sign_in_with_setup_code(
+        url: &str,
+        allow_plain_http: bool,
+        code: &str,
+        name: &str,
+    ) -> Result<DeviceToken, ClientError> {
+        let client = Client::new(url, DeviceToken::new(""), allow_plain_http)?;
+        let response = client
+            .quick
+            .post(client.url(api::SETUP))
+            .send_json(&SetupRequest {
+                code: code.to_owned(),
+                name: name.to_owned(),
+            });
+        let mut response = client.answer(response).map_err(|e| match e {
+            ClientError::WrongPassphrase(why) => ClientError::WrongSetupCode(why),
+            e => e,
+        })?;
+        let added: AddedDevice = client.json(&mut response)?;
+        Ok(DeviceToken::new(added.token))
     }
 
     /// Unlocks the Instance with the Passphrase.
