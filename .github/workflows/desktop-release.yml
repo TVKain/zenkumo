@@ -17,6 +17,9 @@ on:
     paths:
       - .github/workflows/desktop-release.yml
       - .github/scripts/desktop-*.sh
+      - .github/scripts/exe-has-icon.py
+      - crates/zenkumo-desktop/build.rs
+      - crates/zenkumo-desktop/Cargo.toml
       - crates/zenkumo-desktop/packaging/**
       - crates/zenkumo-desktop/src/main.rs
 

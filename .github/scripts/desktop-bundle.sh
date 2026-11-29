@@ -12,6 +12,7 @@ version=$2
 here=$(cd "$(dirname "$0")/../.." && pwd)
 desktop=$here/crates/zenkumo-desktop
 packaging=$desktop/packaging
+icons=$packaging/icons
 bin=$desktop/target/release/zenkumo-desktop
 work=$(mktemp -d)
 mkdir -p "$here/dist"
@@ -33,7 +34,10 @@ SUMS
     mkdir -p "$app/usr/bin"
     cp "$bin" "$app/usr/bin/"
     cp "$packaging/zenkumo-desktop.desktop" "$packaging/zenkumo-desktop.svg" "$app/"
-    cp "$packaging/zenkumo-desktop.svg" "$app/.DirIcon"
+    cp "$icons/zenkumo-desktop.png" "$app/.DirIcon"
+    mkdir -p "$app/usr/share/icons/hicolor/256x256/apps" "$app/usr/share/icons/hicolor/scalable/apps"
+    cp "$icons/zenkumo-desktop.png" "$app/usr/share/icons/hicolor/256x256/apps/"
+    cp "$packaging/zenkumo-desktop.svg" "$app/usr/share/icons/hicolor/scalable/apps/"
     cat > "$app/AppRun" <<'RUN'
 #!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
@@ -46,8 +50,15 @@ RUN
   macos)
     name=zenkumo-desktop-$version-aarch64-apple-darwin.dmg
     app=$work/dmg/Zenkumo.app
-    mkdir -p "$app/Contents/MacOS"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$bin" "$app/Contents/MacOS/"
+    iconset=$work/AppIcon.iconset
+    mkdir "$iconset"
+    for px in 16 32 128 256 512; do
+      sips -z $px $px "$icons/zenkumo-desktop-1024.png" --out "$iconset/icon_${px}x${px}.png" >/dev/null
+      sips -z $((px * 2)) $((px * 2)) "$icons/zenkumo-desktop-1024.png" --out "$iconset/icon_${px}x${px}@2x.png" >/dev/null
+    done
+    iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"
     sed "s/@VERSION@/$version/g" "$packaging/Info.plist" > "$app/Contents/Info.plist"
     # Ad hoc: no identity, but a bundle Apple Silicon will run.
     codesign --force --deep --sign - "$app" >&2
@@ -57,6 +68,7 @@ RUN
   windows)
     name=zenkumo-desktop-$version-x86_64-pc-windows-msvc.zip
     mkdir "$work/Zenkumo"
+    # Its icon is in the .exe (build.rs).
     cp "$bin.exe" "$work/Zenkumo/"
     (cd "$work" && 7z a -tzip -bso0 "$here/dist/$name" Zenkumo >&2)
     ;;

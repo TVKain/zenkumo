@@ -1,6 +1,8 @@
-//! The icons the app draws: gpui-kit's own, plus the few it lacks.
+//! The icons the app draws: gpui-kit's own, plus the few it lacks; and the
+//! app's own icon.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
@@ -24,4 +26,22 @@ impl AssetSource for Assets {
         paths.dedup();
         Ok(paths)
     }
+}
+
+/// What the app's windows say they belong to: Wayland finds the desktop
+/// entry, and so the icon, by it.
+pub const APP_ID: &str = "zenkumo-desktop";
+
+/// The app's icon at 256 px, for X11 windows; Windows takes it from the
+/// .exe, macOS from the bundle.
+///
+/// # Panics
+///
+/// Never: the icon is built in, and a test decodes it.
+#[must_use]
+pub fn window_icon() -> Arc<image::RgbaImage> {
+    let png = include_bytes!("../packaging/icons/zenkumo-desktop.png");
+    let icon = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .expect("the icon, made by packaging/icons/make-icons.sh, is a PNG");
+    Arc::new(icon.into_rgba8())
 }
