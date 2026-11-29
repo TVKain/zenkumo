@@ -205,6 +205,7 @@ async fn a_wrong_passphrase_is_said_next_to_the_field(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn signing_in_remembers_the_instance_and_the_device_token(cx: &mut TestAppContext) {
     let instance = instance(true);
+    instance.add_account("a", None);
     let window = open(cx, remembered(&instance, false));
 
     wait_for_id(cx, window, "address").await;
@@ -324,9 +325,13 @@ async fn what_needs_attention_is_said_on_the_overview(cx: &mut TestAppContext) {
     let window = open(cx, remembered(&instance, true));
     on_overview(cx, window).await;
 
-    wait_for_id(cx, window, "attention-0").await;
+    wait_for_id(cx, window, "attention-1").await;
     assert_eq!(
         label(cx, window, "attention-0"),
+        "Uploads will fail: each file needs 1 Storage Account with room; 0 have room"
+    );
+    assert_eq!(
+        label(cx, window, "attention-1"),
         "1 Storage Account is Full: new Replicas go to the others"
     );
 }
@@ -1215,6 +1220,50 @@ async fn files_picked_to_upload_go_into_the_folder_shown(cx: &mut TestAppContext
     assert!(exists(cx, window, "entry-a.txt"));
     assert_eq!(on_drive(&instance, "/Photos/a.txt"), b"first");
     assert_eq!(on_drive(&instance, "/Photos/bé.jpg"), b"second");
+}
+
+#[gpui_kit::test]
+async fn the_files_page_says_uploads_will_fail_and_offers_a_storage_account(
+    cx: &mut TestAppContext,
+) {
+    let instance = instance(true);
+    let window = open(cx, remembered(&instance, true));
+
+    wait_for_id(cx, window, "no-room").await;
+    assert_eq!(
+        label(cx, window, "no-room"),
+        "Uploads will fail: each file needs 1 Storage Account with room; 0 have room"
+    );
+    click(cx, window, "no-room-add");
+    wait_for_id(cx, window, "account-name").await;
+}
+
+#[gpui_kit::test]
+async fn a_failed_upload_says_why_in_full_under_its_row(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "upload-files").await;
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("activity-share.png"), "png").unwrap();
+
+    click(cx, window, "upload-files");
+    let picked = vec![here.path().join("activity-share.png")];
+    cx.simulate_path_prompt_response(move |_| Some(picked));
+
+    wait_for_id(cx, window, "transfer-0-why").await;
+    assert_eq!(
+        label(cx, window, "transfer-0-why"),
+        "Not enough Storage Accounts have room: add one, or lower the Replication Factor"
+    );
+    let width = cx
+        .update_window(window, |_, window, _| {
+            f32::from(window.find("transfer-0-why").bounds().size.width)
+        })
+        .unwrap();
+    assert!(
+        width > 400.,
+        "the reason has the row's width, not a cut-off column: {width}"
+    );
 }
 
 #[gpui_kit::test]

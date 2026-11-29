@@ -360,6 +360,8 @@ fn failed(remote: &str, error: &ClientError) -> Stopped {
         ClientError::NotFound(_) => {
             format!("{remote} is no longer on the drive")
         }
+        // Not about this file: about the drive.
+        e @ ClientError::NoRoom => e.to_string(),
         e => format!("{remote}: {e}"),
     })
 }

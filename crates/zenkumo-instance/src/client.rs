@@ -40,6 +40,9 @@ pub enum ClientError {
     /// Something is already at this path on the drive.
     #[error("there is already something at {0} on the drive")]
     AlreadyThere(String),
+    /// Too few Storage Accounts have room for every Replica of a write.
+    #[error("not enough Storage Accounts have room: add one, or lower the Replication Factor")]
+    NoRoom,
     #[error("`{url}` is not the URL of an Instance; give one such as https://zenkumo.example.com")]
     BadUrl { url: String },
     #[error(
