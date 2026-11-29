@@ -152,7 +152,8 @@ enum AccountCommand {
         /// Most Zenkumo may store here, like 15GB or 512MiB.
         #[arg(long, value_parser = zenkumo_core::parse_size)]
         cap: Option<u64>,
-        /// Space to leave free for your own use of the account.
+        /// Space to leave free for your own use of the account. Without it,
+        /// a folder keeps a tenth of its disk, at least 2 GiB, free.
         #[arg(long, value_parser = zenkumo_core::parse_size, default_value = "0")]
         reserve: u64,
         /// Take the account over from the Zenkumo Instance that owns it.
@@ -209,7 +210,8 @@ enum ProviderKind {
 
 #[derive(Args)]
 struct LoginArgs {
-    /// Folder for the local-dir Provider.
+    /// Folder for the local-dir Provider. When adding one, leave it out for
+    /// a folder the Instance picks in its home, always its to write.
     #[arg(long)]
     path: Option<PathBuf>,
     /// The Discord channel's ID. The bot needs permission there to view
@@ -230,6 +232,14 @@ impl LoginArgs {
                 let token = secret("Discord bot token", DISCORD_TOKEN_ENV)?;
                 Ok(Login::discord(BotToken(token), channel))
             }
+        }
+    }
+
+    /// The login for a new account: `None` for a folder the Instance picks.
+    fn added(&self, provider: ProviderKind) -> Result<Option<Login>> {
+        match (provider, &self.path) {
+            (ProviderKind::LocalDir, None) => Ok(None),
+            _ => self.login(provider).map(Some),
         }
     }
 
@@ -539,7 +549,7 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             take_over,
         }) => Admin::AddAccount {
             name: name.clone(),
-            login: login.login(*provider)?,
+            login: login.added(*provider)?,
             cap: *cap,
             reserve: *reserve,
             take_over: *take_over,

@@ -180,6 +180,11 @@ pub trait Provider: Send {
     fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError>;
     /// The Provider's current free space in bytes, if it can report it.
     fn free_space(&self) -> Result<Option<u64>, ProviderError>;
+    /// The size of the disk the Provider stores on, if it is one: the
+    /// automatic Reserve keeps part of it free.
+    fn disk_size(&self) -> Result<Option<u64>, ProviderError> {
+        Ok(None)
+    }
 }
 
 /// Stores blobs as files in a local folder. A test/dev Provider.
@@ -274,7 +279,13 @@ impl Provider for LocalDirProvider {
     }
 
     fn free_space(&self) -> Result<Option<u64>, ProviderError> {
-        Ok(None)
+        self.reachable()?;
+        Ok(Some(fs4::available_space(&self.root)?))
+    }
+
+    fn disk_size(&self) -> Result<Option<u64>, ProviderError> {
+        self.reachable()?;
+        Ok(Some(fs4::total_space(&self.root)?))
     }
 }
 

@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
 
@@ -100,6 +100,8 @@ pub enum Stat {
 }
 
 pub struct Drive {
+    /// The folder the Instance keeps its Catalog in.
+    home: PathBuf,
     catalog: Catalog,
     key: MasterKey,
     /// This Zenkumo Instance's identity, as written in Owner Markers.
@@ -162,6 +164,14 @@ impl PlacementTarget<'_> {
 /// than running out on a few accounts while others stay empty (#116).
 /// Each pick's Owner Marker is checked, so a takeover mid-Put stops
 /// writes at once.
+/// `room` to its 8 leading bits. Folders on one disk read its free space a
+/// moment apart, a few bytes different as other programs write; placement
+/// treats them as equal.
+fn roughly(room: u64) -> u64 {
+    let drop = room.bit_width().saturating_sub(8);
+    room >> drop << drop
+}
+
 fn choose_replica_targets(
     targets: &mut [PlacementTarget<'_>],
     needed: usize,
@@ -175,8 +185,9 @@ fn choose_replica_targets(
     let mut by_room: Vec<(usize, &'static str)> = (0..targets.len())
         .map(|i| (i, targets[i].account.provider_id()))
         .collect();
-    // Stable, so accounts with equal Room keep the order they were added in.
-    by_room.sort_by_key(|&(i, _)| Reverse(targets[i].room.unwrap_or(u64::MAX)));
+    // Stable, so accounts with about equal Room keep the order they were
+    // added in.
+    by_room.sort_by_key(|&(i, _)| Reverse(targets[i].room.map_or(u64::MAX, roughly)));
     let picked = spread_over_providers(
         &mut by_room,
         needed.saturating_sub(placed.len()),
@@ -247,7 +258,7 @@ impl Drive {
             &instance_id,
             options.replication_factor,
         )?;
-        Drive::over(catalog, key)
+        Drive::over(home, catalog, key)
     }
 
     /// Opens an existing Virtual Drive; a wrong Passphrase is rejected.
@@ -258,7 +269,7 @@ impl Drive {
         }
         let catalog = Catalog::open(&catalog_file)?;
         let key = MasterKey::unlock(passphrase, &catalog.locked_master_key()?)?;
-        let mut drive = Drive::over(catalog, key)?;
+        let mut drive = Drive::over(home, catalog, key)?;
         drive.resume_owed_snapshot()?;
         if drive.take_over_pending_storage_accounts()? {
             // Their old Instance's snapshots are gone; give them this one's.
@@ -268,11 +279,12 @@ impl Drive {
     }
 
     /// The Virtual Drive kept by `catalog`, unlocked with `key`.
-    fn over(mut catalog: Catalog, key: MasterKey) -> Result<Drive> {
+    fn over(home: &Path, mut catalog: Catalog, key: MasterKey) -> Result<Drive> {
         // Puts an Instance never finished, as after a crash, or that a
         // restored snapshot caught under way.
         catalog.remove_unfinished_puts()?;
         Ok(Drive {
+            home: home.to_path_buf(),
             instance_id: catalog.instance_id()?,
             accounts: accounts::load(&catalog, &key)?,
             catalog,
@@ -870,4 +882,22 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(filled)
+}
+
+#[cfg(test)]
+mod roughly_tests {
+    use super::roughly;
+
+    #[test]
+    fn rooms_a_few_bytes_apart_are_about_equal_and_far_apart_are_not() {
+        let gib: u64 = 1 << 30;
+        assert_eq!(roughly(5 * gib + 4096), roughly(5 * gib + 12_288));
+        assert!(roughly(5 * gib) > roughly(3 * gib));
+        assert!(
+            roughly(5_000_000) > roughly(3_000_000),
+            "small fake disks too"
+        );
+        assert_eq!(roughly(200), 200, "small Rooms are exact");
+        assert_eq!(roughly(0), 0);
+    }
 }

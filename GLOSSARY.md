@@ -71,7 +71,7 @@ An optional user-set limit on how many bytes Zenkumo may store on a Storage Acco
 _Avoid_: Quota, limit (unqualified)
 
 **Reserve**:
-Space on a Storage Account that Zenkumo leaves free for the user's own non-Zenkumo use of that account.
+Space on a Storage Account that Zenkumo leaves free for the user's own non-Zenkumo use of that account. Zenkumo chooses it: on a disk, a tenth of the disk and at least 2 GiB; on a Provider that reports no free space, none.
 _Avoid_: Headroom, buffer, margin
 
 **Room**:
