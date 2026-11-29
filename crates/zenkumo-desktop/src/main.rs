@@ -37,6 +37,9 @@ fn main() {
     let hidden = args.iter().any(|a| a == HIDDEN);
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // Before anything is shown, so the taskbar and the notifications
+        // name Zenkumo; without it they still show, as PowerShell's.
+        let _ = zenkumo_desktop::toasts::register();
         let tray = Tray::start().map(|t| Rc::new(RefCell::new(t)));
         if let Some(tray) = &tray {
             if let (Some(autostart), Some(app)) = (Autostart::on_this_computer(), this_app()) {
@@ -129,11 +132,7 @@ fn say_it_is_still_running() {
 fn tell(notice: &Notice) {
     let (title, body) = (notice.title.clone(), notice.body.clone());
     std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new()
-            .appname("Zenkumo")
-            .summary(&title)
-            .body(&body)
-            .show();
+        let _ = zenkumo_desktop::toasts::notice(&title, &body).show();
     });
 }
 
