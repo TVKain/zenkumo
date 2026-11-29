@@ -7,17 +7,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zenkumo_core::{
-    DeviceToken, Drive, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount,
+    DeviceToken, Drive, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount, Progress,
     ReplicationFactor, Takeover,
 };
 use zenkumo_instance::admin::{Admin, Done};
-use zenkumo_instance::{Client, Options, serve};
+use zenkumo_instance::{Client, Options, Upkeep, UpkeepJob, serve};
 
 /// How long the slow Provider takes over each read.
 const READ: Duration = Duration::from_millis(800);
 
-#[test]
-fn the_instance_answers_while_a_scrub_runs_on_a_slow_provider() {
+/// An Instance on one slow Provider holding three one-Chunk files, and a
+/// way to make a Device's client for it. Keep the folder while it runs.
+fn slow_instance() -> (tempfile::TempDir, impl Fn() -> Client) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let account = dir.path().join("slow");
@@ -60,7 +61,13 @@ fn the_instance_answers_while_a_scrub_runs_on_a_slow_provider() {
         })
     });
     started.recv().unwrap();
-    let client = || Client::new(&url, DeviceToken::new(token.clone()), false).unwrap();
+    let client = move || Client::new(&url, DeviceToken::new(token.clone()), false).unwrap();
+    (dir, client)
+}
+
+#[test]
+fn the_instance_answers_while_a_scrub_runs_on_a_slow_provider() {
+    let (_dir, client) = slow_instance();
 
     let scrubbing = {
         let client = client();
@@ -99,4 +106,32 @@ fn the_instance_answers_while_a_scrub_runs_on_a_slow_provider() {
         Done::Scrubbed { report } => assert_eq!(report.checked, 3),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn the_status_says_how_far_a_running_scrub_has_got() {
+    let (_dir, client) = slow_instance();
+
+    let scrubbing = {
+        let client = client();
+        thread::spawn(move || client.admin(&Admin::Scrub))
+    };
+    let mut seen = Vec::new();
+    while !scrubbing.is_finished() {
+        if let Some(upkeep) = client().status().unwrap().upkeep
+            && seen.last() != Some(&upkeep)
+        {
+            seen.push(upkeep);
+        }
+        thread::sleep(READ / 8);
+    }
+    scrubbing.join().unwrap().unwrap();
+
+    // The Instance's own Scrub, due at start, and then the one asked for.
+    let scrub = |done| Upkeep {
+        job: UpkeepJob::Scrub,
+        progress: Progress { done, of: 3 },
+    };
+    assert!(seen.ends_with(&[scrub(0), scrub(1), scrub(2)]), "{seen:?}");
+    assert_eq!(client().status().unwrap().upkeep, None);
 }

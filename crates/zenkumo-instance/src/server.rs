@@ -5,7 +5,7 @@ use std::io;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as UrlPath, Request, State};
@@ -18,7 +18,7 @@ use dav_server::{DavConfig, DavHandler};
 use zenkumo_core::{DeviceToken, Drive, Error, LockedDrive, ServingLock, SnapshotSchedule};
 
 use crate::admin::{self, Admin, Done, Failed};
-use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest};
+use crate::api::{self, AddDevice, AddedDevice, Devices, Refusal, Status, UnlockRequest, Upkeep};
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
 
@@ -75,6 +75,7 @@ pub fn serve(
         guard: Mutex::new(UnlockGuard::default()),
         jobs: tokio::sync::Mutex::new(()),
         waiting: AtomicUsize::new(0),
+        upkeep: Mutex::new(None),
     });
     ready()?;
     // Locks are enforced, and expire (ADR 0009).
@@ -213,10 +214,12 @@ fn scrub_due(drive: &Drive, scrub_every: Duration) -> bool {
 /// Runs `admin` on the drive, taking it once per step so other requests
 /// run between steps; `None` if the drive is locked.
 async fn in_steps(instance: &Arc<Instance>, admin: Admin) -> Option<Result<Done, Failed>> {
+    let _upkeep = UpkeepShown(instance);
     let mut next = with_unlocked(instance, move |drive| admin::start(drive, admin)).await?;
     loop {
         match next {
             Ok(admin::Step::More(job)) => {
+                instance.set_upkeep(Some(job.upkeep()));
                 instance.give_way().await;
                 next = with_unlocked(instance, move |drive| admin::step(drive, job)).await?;
             }
@@ -226,6 +229,16 @@ async fn in_steps(instance: &Arc<Instance>, admin: Admin) -> Option<Result<Done,
             }
             Err(e) => return Some(Err(e)),
         }
+    }
+}
+
+/// Shows no command running once the one shown ends, however it ends: done,
+/// failed, locked, or its request dropped.
+struct UpkeepShown<'a>(&'a Instance);
+
+impl Drop for UpkeepShown<'_> {
+    fn drop(&mut self) {
+        self.0.set_upkeep(None);
     }
 }
 
@@ -301,6 +314,8 @@ pub(crate) struct Instance {
     /// Requests waiting for the drive, which a long command lets go first
     /// (#175).
     waiting: AtomicUsize,
+    /// The command running in steps, and how far it has got.
+    upkeep: Mutex<Option<Upkeep>>,
 }
 
 pub(crate) enum Phase {
@@ -324,6 +339,18 @@ impl Instance {
     /// waiting for the drive. The lock is not fair: without this, a step
     /// could take the drive straight back ahead of a request that waited
     /// through the whole step before it (#175).
+    /// Records the running command's progress, or that none is running.
+    fn set_upkeep(&self, upkeep: Option<Upkeep>) {
+        *self.upkeep.lock().unwrap_or_else(PoisonError::into_inner) = upkeep;
+    }
+
+    fn upkeep(&self) -> Option<Upkeep> {
+        self.upkeep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     async fn give_way(&self) {
         while self.waiting.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -510,11 +537,13 @@ async fn unlock(
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {
-    on_drive(&app, &headers, |drive| {
+    let upkeep = app.instance.upkeep();
+    on_drive(&app, &headers, move |drive| {
         Ok(Json(Status {
             replication_factor: drive.replication_factor()?.get(),
             under_replicated_files: drive.under_replicated_files()?,
             last_scrub: drive.last_scrub()?,
+            upkeep,
         }))
     })
     .await
@@ -572,6 +601,7 @@ async fn administer(
     } else {
         None
     };
+    let _upkeep = UpkeepShown(&app.instance);
     let mut next = on_drive(&app, &headers, move |drive| {
         Ok(admin::start(drive, request)?)
     })
@@ -580,6 +610,7 @@ async fn administer(
         match next {
             admin::Step::Done(done) => return Ok(Json(done)),
             admin::Step::More(job) => {
+                app.instance.set_upkeep(Some(job.upkeep()));
                 app.instance.give_way().await;
                 next = on_drive(&app, &headers, move |drive| Ok(admin::step(drive, job)?)).await?;
             }

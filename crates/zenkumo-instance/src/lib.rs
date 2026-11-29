@@ -12,6 +12,6 @@ mod locks;
 mod server;
 mod webdav;
 
-pub use api::{Devices, Status};
+pub use api::{Devices, Status, Upkeep, UpkeepJob};
 pub use client::{Client, ClientError, files};
 pub use server::{Options, serve};

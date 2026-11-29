@@ -170,6 +170,24 @@ pub enum Job {
     },
 }
 
+impl Job {
+    /// What it is, and how far it has got.
+    #[must_use]
+    pub fn upkeep(&self) -> crate::Upkeep {
+        let (job, progress) = match self {
+            Job::Scrub(scrub) => (crate::UpkeepJob::Scrub, scrub.progress()),
+            Job::Repair(repair) => (crate::UpkeepJob::Repair, repair.progress()),
+            Job::Remove { name, removal } => (
+                crate::UpkeepJob::Drain {
+                    account: name.clone(),
+                },
+                removal.progress(),
+            ),
+        };
+        crate::Upkeep { job, progress }
+    }
+}
+
 impl Admin {
     /// Whether it may take hours, a Chunk at a time: such commands run one
     /// at a time.
