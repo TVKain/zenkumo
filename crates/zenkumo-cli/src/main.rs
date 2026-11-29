@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
-    BotToken, DeviceToken, Drive, Entry, InitOptions, KdfCost, LocalWriteLock, Login,
-    ReplicationFactor, RestoreOptions, StorageAccountState,
+    BotToken, Drive, Entry, InitOptions, KdfCost, LocalWriteLock, LockedDrive, Login,
+    ReplicationFactor, RestoreOptions, SignInSecret, StorageAccountState,
 };
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
 use zenkumo_instance::{Client, Status, Upkeep, UpkeepJob};
@@ -22,15 +22,15 @@ struct Cli {
     /// Defaults to the `ZENKUMO_HOME` environment variable, then the platform data folder.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
-    /// URL of the Zenkumo Instance to work with from this Device, instead
-    /// of the drive in the home folder. The Device Token is read from the
-    /// `ZENKUMO_DEVICE_TOKEN` environment variable, or asked for.
+    /// URL of the Zenkumo Instance to work with from this machine, instead
+    /// of the drive in the home folder. The Sign-in secret is read from the
+    /// `ZENKUMO_TOKEN` environment variable, or asked for.
     #[arg(long, global = true, env = "ZENKUMO_INSTANCE")]
     instance: Option<String>,
     /// Use plain HTTP beyond this machine: to serve on such an address, or
     /// to reach an Instance at an `http://` URL. Without TLS from a reverse
     /// proxy or a private network such as Tailscale, anyone on the way can
-    /// read the files, the Device Token and the Passphrase.
+    /// read the files, the Sign-in secret, Passwords and the Passphrase.
     #[arg(
         long,
         global = true,
@@ -92,14 +92,14 @@ enum Command {
     /// Make new Replicas until every Chunk meets the Replication Factor, and
     /// remove extras. Exits with an error while files stay Under-replicated.
     Repair,
-    /// Run this Zenkumo Instance as a service that Devices reach over the
-    /// network. It starts locked: unlock it from a Device with `zenkumo unlock`.
+    /// Run this Zenkumo Instance as a service that signed-in machines reach
+    /// over the network. It starts locked: unlock it with `zenkumo unlock`.
     Serve {
         /// Address to listen on.
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: SocketAddr,
         /// Unlock at startup with the Passphrase in this file, with no
-        /// Device needed. Whoever takes the box then has every file.
+        /// one signed in needed. Whoever takes the box then has every file.
         #[arg(long, env = "ZENKUMO_PASSPHRASE_FILE")]
         passphrase_file: Option<PathBuf>,
         /// How often to Scrub while unlocked, like 7d or 12h.
@@ -110,21 +110,18 @@ enum Command {
         #[arg(long, value_parser = parse_duration, default_value = "5m")]
         check_every: Duration,
     },
-    /// Unlock the Instance with the Passphrase, from a Device.
+    /// Unlock the Instance with the Passphrase, from a signed-in machine.
     Unlock,
-    /// Manage the Devices allowed to reach this Instance.
+    /// Manage the Users who sign in to this Instance.
     #[command(subcommand)]
-    Device(DeviceCommand),
+    User(UserCommand),
 }
 
 #[derive(Subcommand)]
-enum DeviceCommand {
-    /// Allow a new Device, and show its Device Token once.
-    Add { name: String },
-    /// List the Devices allowed to reach this Instance.
-    Ls,
-    /// Shut out a Device at once. Every other Device keeps its access.
-    Revoke { name: String },
+enum UserCommand {
+    /// Set a User's Password without the old one, on the box itself, and
+    /// sign them out everywhere. Works for any User, the Owner included.
+    ResetPassword { name: String },
 }
 
 #[derive(Subcommand)]
@@ -304,7 +301,15 @@ fn run(cli: Cli) -> Result<()> {
                 );
             })
         })
-        .transpose()?;
+        .transpose()
+        .map_err(|e| match (&e, &cli.command) {
+            (zenkumo_core::Error::Served(url), Command::User(UserCommand::ResetPassword { .. })) => {
+                anyhow::anyhow!(
+                    "the Instance at {url} serves this drive; stop it, reset the Password, then start it again"
+                )
+            }
+            _ => e.into(),
+        })?;
     if let Command::Init { replication_factor } = cli.command {
         let passphrase = new_passphrase(PASSPHRASE_ENV)?;
         Drive::init(
@@ -323,6 +328,13 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Restore { provider, login } = cli.command {
         return restore(&home, provider, &login);
     }
+    // The box is the root of trust: no Passphrase or Password needed.
+    if let Command::User(UserCommand::ResetPassword { name }) = &cli.command {
+        let password = new_password(NEW_PASSWORD_ENV)?;
+        LockedDrive::open(&home)?.reset_password(name, &password)?;
+        println!("Reset {name}'s Password, and signed them out everywhere.");
+        return Ok(());
+    }
 
     let mut drive = Drive::open(&home, &passphrase("Passphrase: ")?)?;
     let result = command(&mut drive, cli.command);
@@ -337,8 +349,7 @@ fn writes(command: &Command) -> bool {
         | Command::Get { .. }
         | Command::Status
         | Command::Config(ConfigCommand::ReplicationFactor { factor: None })
-        | Command::Account(AccountCommand::Ls)
-        | Command::Device(DeviceCommand::Ls) => false,
+        | Command::Account(AccountCommand::Ls) => false,
         Command::Init { .. }
         | Command::Restore { .. }
         | Command::Snapshot
@@ -350,17 +361,22 @@ fn writes(command: &Command) -> bool {
         | Command::Rm { .. }
         | Command::Scrub
         | Command::Repair
-        | Command::Device(_) => true,
+        | Command::User(_) => true,
         Command::Serve { .. } | Command::Unlock => unreachable!("handled before"),
     }
 }
 
-/// Runs `command` on the Instance at `url`, from this Device.
+/// Runs `command` on the Instance at `url`, from this machine.
 fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<()> {
-    // A wrong URL fails before the Device Token is asked for.
+    if let Command::User(UserCommand::ResetPassword { .. }) = command {
+        bail!(
+            "a Password is reset on the box itself, the Instance's machine: run it there without --instance"
+        );
+    }
+    // A wrong URL fails before the Sign-in secret is asked for.
     Client::check_url(url, allow_plain_http)?;
-    let token = secret("Device Token", DEVICE_TOKEN_ENV)?;
-    let instance = Client::new(url, DeviceToken::new(token), allow_plain_http)?;
+    let token = secret("Sign-in secret", TOKEN_ENV)?;
+    let instance = Client::new(url, SignInSecret::new(token), allow_plain_http)?;
     if let Some(request) = admin_request(command)? {
         return print_done(instance.admin(&request)?);
     }
@@ -369,25 +385,13 @@ fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<(
             instance.unlock(&passphrase("Passphrase: ")?)?;
             println!("Unlocked the Instance at {url}.");
         }
-        Command::Device(DeviceCommand::Add { name }) => {
-            print_new_device(name, &instance.add_device(name)?);
-        }
-        Command::Device(DeviceCommand::Ls) => {
-            for name in instance.devices()? {
-                println!("{name}");
-            }
-        }
-        Command::Device(DeviceCommand::Revoke { name }) => {
-            instance.revoke_device(name)?;
-            println!("Revoked Device {name}.");
-        }
         Command::Status => print_status(&instance.status()?),
         Command::Put { .. }
         | Command::Get { .. }
         | Command::Ls { .. }
         | Command::Mv { .. }
         | Command::Rm { .. } => bail!(
-            "reach the files on an Instance over WebDAV at {url}/dav, signing in with the Device Token as the password; or unset ZENKUMO_INSTANCE to use the drive on this machine"
+            "reach the files on an Instance over WebDAV at {url}/dav, signing in with the Sign-in secret as the password; or unset ZENKUMO_INSTANCE to use the drive on this machine"
         ),
         _ => bail!(
             "this command does not work on an Instance; unset ZENKUMO_INSTANCE to use the drive on this machine"
@@ -454,12 +458,6 @@ fn restore(home: &Path, provider: ProviderKind, login: &LoginArgs) -> Result<()>
     Ok(())
 }
 
-fn print_new_device(name: &str, token: &DeviceToken) {
-    println!("Added Device {name}.");
-    println!("Device Token: {}", token.expose());
-    println!("Keep it secret: it is shown only this once.");
-}
-
 fn warn_of_snapshot_problem(drive: &Drive) {
     if let Some(problem) = drive.snapshot_problem() {
         eprintln!("zenkumo: warning: {problem}");
@@ -474,20 +472,9 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         Command::Init { .. }
         | Command::Restore { .. }
         | Command::Serve { .. }
-        | Command::Unlock => {
+        | Command::Unlock
+        | Command::User(_) => {
             unreachable!("handled before opening")
-        }
-        Command::Device(DeviceCommand::Add { name }) => {
-            print_new_device(&name, &drive.add_device(&name)?);
-        }
-        Command::Device(DeviceCommand::Ls) => {
-            for name in drive.devices()? {
-                println!("{name}");
-            }
-        }
-        Command::Device(DeviceCommand::Revoke { name }) => {
-            drive.revoke_device(&name)?;
-            println!("Revoked Device {name}.");
         }
         Command::Snapshot
         | Command::Config(_)
@@ -802,8 +789,10 @@ const PASSPHRASE_ENV: &str = "ZENKUMO_PASSPHRASE";
 /// Gives the Discord bot token without a prompt, keeping it out of the
 /// shell's history.
 const DISCORD_TOKEN_ENV: &str = "ZENKUMO_DISCORD_TOKEN";
-/// Gives this Device's Device Token without a prompt.
-const DEVICE_TOKEN_ENV: &str = "ZENKUMO_DEVICE_TOKEN";
+/// Gives this machine's Sign-in secret without a prompt, for scripts.
+const TOKEN_ENV: &str = "ZENKUMO_TOKEN";
+/// Gives the new Password for `user reset-password` without a prompt.
+const NEW_PASSWORD_ENV: &str = "ZENKUMO_NEW_PASSWORD";
 /// Gives the new Passphrase for `passphrase change` without a prompt.
 const NEW_PASSPHRASE_ENV: &str = "ZENKUMO_NEW_PASSPHRASE";
 
@@ -846,6 +835,19 @@ fn new_passphrase(env: &str) -> Result<String> {
     }
     if ask("Repeat Passphrase: ", "a new Passphrase", env)? != first {
         bail!("the Passphrases do not match");
+    }
+    Ok(first)
+}
+
+/// Asks for a new Password twice, unless the environment variable `env`
+/// gives it.
+fn new_password(env: &str) -> Result<String> {
+    if let Ok(p) = std::env::var(env) {
+        return Ok(p);
+    }
+    let first = ask("New Password: ", "a new Password", env)?;
+    if ask("Repeat Password: ", "a new Password", env)? != first {
+        bail!("the Passwords do not match");
     }
     Ok(first)
 }

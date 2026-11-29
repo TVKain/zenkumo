@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use common::{Instance, drive_with_an_owner, on_the_box, signed_in};
 use tempfile::TempDir;
 
 /// The blobs of Chunks in a local-dir Storage Account, which keeps them in
@@ -30,7 +30,7 @@ fn chunk_blobs(dir: &Path) -> Vec<PathBuf> {
     blobs
 }
 
-/// `zenkumo status` from the Device, once `done` holds for it; panics
+/// `zenkumo status` from the signed-in machine, once `done` holds for it; panics
 /// after a while.
 fn status_once(
     tmp: &TempDir,
@@ -40,7 +40,7 @@ fn status_once(
 ) -> String {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let out = on_a_device(tmp, &instance.url, token, "pw")
+        let out = signed_in(tmp, &instance.url, token, "pw")
             .arg("status")
             .assert()
             .success();
@@ -55,7 +55,7 @@ fn status_once(
 
 fn serve_unlocked(tmp: &TempDir, token: &str) -> Instance {
     let instance = Instance::start_with(tmp, &["--listen", "127.0.0.1:0", "--check-every", "1s"]);
-    on_a_device(tmp, &instance.url, token, "pw")
+    signed_in(tmp, &instance.url, token, "pw")
         .arg("unlock")
         .assert()
         .success();
@@ -65,7 +65,7 @@ fn serve_unlocked(tmp: &TempDir, token: &str) -> Instance {
 #[test]
 fn a_scheduled_scrub_shows_in_status_and_repair_follows() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     for name in ["a", "b", "c"] {
         on_the_box(&tmp)
             .args(["account", "add", name, "local-dir", "--path", name])
@@ -109,7 +109,7 @@ fn a_scheduled_scrub_shows_in_status_and_repair_follows() {
 #[test]
 fn a_storage_account_that_comes_back_is_used_again_without_a_restart() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     on_the_box(&tmp)
         .args(["account", "add", "disk", "local-dir", "--path", "disk"])
         .assert()
@@ -119,7 +119,7 @@ fn a_storage_account_that_comes_back_is_used_again_without_a_restart() {
 
     let instance = serve_unlocked(&tmp, &token);
     let ls = || {
-        let out = on_a_device(&tmp, &instance.url, &token, "pw")
+        let out = signed_in(&tmp, &instance.url, &token, "pw")
             .args(["account", "ls"])
             .assert()
             .success();
@@ -139,7 +139,7 @@ fn a_storage_account_that_comes_back_is_used_again_without_a_restart() {
 #[test]
 fn status_on_the_box_shows_the_last_scrub_too() {
     let tmp = TempDir::new().unwrap();
-    drive_with_a_device(&tmp);
+    drive_with_an_owner(&tmp);
     on_the_box(&tmp)
         .arg("status")
         .assert()

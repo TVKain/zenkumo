@@ -14,7 +14,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::{
     App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use zenkumo_core::DeviceToken;
+use zenkumo_core::SignInSecret;
 use zenkumo_desktop::assets::{APP_ID, Assets, window_icon};
 use zenkumo_desktop::autostart::{Autostart, HIDDEN};
 use zenkumo_desktop::background::{Notice, Watch, look};
@@ -151,7 +151,7 @@ fn watch_the_instance(tray: Rc<RefCell<Tray>>, cx: &mut App) {
                     cx.background_spawn(async move {
                         Client::new(
                             &instance.url,
-                            DeviceToken::new(token),
+                            SignInSecret::new(token),
                             instance.allow_plain_http,
                         )
                         .ok()

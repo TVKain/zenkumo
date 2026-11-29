@@ -1,19 +1,20 @@
-//! `zenkumo serve`: the Instance serving Devices over the network (#47).
+//! `zenkumo serve`: the Instance serving signed-in machines over the
+//! network (#47).
 
 mod common;
 
-use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use common::{Instance, OWNER, drive_with_an_owner, on_the_box, signed_in};
 use std::path::Path;
 
 use predicates::str::contains;
 use tempfile::TempDir;
 
 #[test]
-fn a_locked_instance_serves_nothing_until_a_device_unlocks_it() {
+fn a_locked_instance_serves_nothing_until_a_user_unlocks_it() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
-    let device = |passphrase| on_a_device(&tmp, &instance.url, &token, passphrase);
+    let device = |passphrase| signed_in(&tmp, &instance.url, &token, passphrase);
 
     device("pw")
         .arg("status")
@@ -38,9 +39,9 @@ fn a_locked_instance_serves_nothing_until_a_device_unlocks_it() {
 #[test]
 fn unlocking_needs_the_right_passphrase_and_repeated_guesses_are_slowed() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
-    let device = |passphrase| on_a_device(&tmp, &instance.url, &token, passphrase);
+    let device = |passphrase| signed_in(&tmp, &instance.url, &token, passphrase);
 
     device("wrong")
         .arg("unlock")
@@ -61,16 +62,16 @@ fn unlocking_needs_the_right_passphrase_and_repeated_guesses_are_slowed() {
 }
 
 #[test]
-fn an_unknown_device_token_is_refused_even_with_the_passphrase() {
+fn a_machine_that_never_signed_in_is_refused_even_with_the_passphrase() {
     let tmp = TempDir::new().unwrap();
-    let _token = drive_with_a_device(&tmp);
+    let _token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
     let stranger = |cmd: &str| {
-        on_a_device(&tmp, &instance.url, "not-a-device-token", "pw")
+        signed_in(&tmp, &instance.url, "made-up", "pw")
             .arg(cmd)
             .assert()
             .failure()
-            .stderr(contains("not a Device Token of this Instance"))
+            .stderr(contains("isn't signed in to this Instance"))
     };
 
     stranger("unlock");
@@ -80,16 +81,16 @@ fn an_unknown_device_token_is_refused_even_with_the_passphrase() {
 #[test]
 fn a_restarted_instance_is_locked_again() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     let first = Instance::start(&tmp);
-    on_a_device(&tmp, &first.url, &token, "pw")
+    signed_in(&tmp, &first.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
     drop(first);
 
     let second = Instance::start(&tmp);
-    on_a_device(&tmp, &second.url, &token, "pw")
+    signed_in(&tmp, &second.url, &token, "pw")
         .arg("status")
         .assert()
         .failure()
@@ -97,22 +98,62 @@ fn a_restarted_instance_is_locked_again() {
 }
 
 #[test]
-fn a_device_token_is_shown_once_and_names_must_be_unique() {
+fn a_password_reset_on_the_box_signs_the_user_out_everywhere() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
-    assert!(token.len() >= 32, "token too short to be secret: {token}");
+    let laptop = drive_with_an_owner(&tmp);
+    assert!(laptop.len() >= 32, "secret too short to be secret");
+    let new = "reset on the box itself";
 
     on_the_box(&tmp)
-        .args(["device", "add", "laptop"])
+        .args(["user", "reset-password", "khanh"])
+        .env("ZENKUMO_NEW_PASSWORD", new)
+        .assert()
+        .success()
+        .stdout(contains("signed them out everywhere"));
+    on_the_box(&tmp)
+        .args(["user", "reset-password", "nobody"])
+        .env("ZENKUMO_NEW_PASSWORD", new)
         .assert()
         .failure()
-        .stderr(contains("a Device named laptop already exists"));
+        .stderr(contains("nobody"));
+    on_the_box(&tmp)
+        .args(["user", "reset-password", "khanh"])
+        .env("ZENKUMO_NEW_PASSWORD", "too short")
+        .assert()
+        .failure()
+        .stderr(contains("at least 12 characters"));
+
+    let instance = Instance::start(&tmp);
+    signed_in(&tmp, &instance.url, &laptop, "pw")
+        .arg("unlock")
+        .assert()
+        .failure()
+        .stderr(contains("isn't signed in to this Instance"));
+    signed_in(&tmp, &instance.url, &laptop, "pw")
+        .args(["user", "reset-password", "khanh"])
+        .assert()
+        .failure()
+        .stderr(contains("on the box itself"));
+    let fresh = zenkumo_instance::Client::sign_in(
+        &instance.url,
+        false,
+        &zenkumo_instance::SignInDetails {
+            user: OWNER,
+            password: new,
+            machine: "laptop",
+        },
+    )
+    .unwrap();
+    signed_in(&tmp, &instance.url, fresh.expose(), "pw")
+        .arg("unlock")
+        .assert()
+        .success();
 }
 
 #[test]
 fn a_served_home_refuses_local_writes_until_the_instance_stops() {
     let tmp = TempDir::new().unwrap();
-    drive_with_a_device(&tmp);
+    drive_with_an_owner(&tmp);
     on_the_box(&tmp)
         .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
         .assert()
@@ -126,10 +167,11 @@ fn a_served_home_refuses_local_writes_until_the_instance_stops() {
         .failure()
         .stderr(contains(format!("the Instance at {}", instance.url)));
     on_the_box(&tmp)
-        .args(["device", "add", "phone"])
+        .args(["user", "reset-password", "khanh"])
+        .env("ZENKUMO_NEW_PASSWORD", "reset on the box itself")
         .assert()
         .failure()
-        .stderr(contains("the Instance at"));
+        .stderr(contains("stop it, reset the Password, then start it again"));
     // Reading does not get in the Instance's way.
     on_the_box(&tmp).args(["ls", "/"]).assert().success();
 
@@ -144,7 +186,7 @@ fn a_served_home_refuses_local_writes_until_the_instance_stops() {
 #[test]
 fn the_instance_serves_plain_http_beyond_localhost_only_when_told_to() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     on_the_box(&tmp)
         .args(["serve", "--listen", "0.0.0.0:0"])
         .timeout(std::time::Duration::from_secs(10))
@@ -154,7 +196,7 @@ fn the_instance_serves_plain_http_beyond_localhost_only_when_told_to() {
 
     let instance = Instance::start_with(&tmp, &["--listen", "0.0.0.0:0", "--allow-plain-http"]);
     let port = instance.url.rsplit(':').next().unwrap();
-    on_a_device(&tmp, &format!("http://127.0.0.1:{port}"), &token, "pw")
+    signed_in(&tmp, &format!("http://127.0.0.1:{port}"), &token, "pw")
         .arg("unlock")
         .assert()
         .success();
@@ -163,7 +205,7 @@ fn the_instance_serves_plain_http_beyond_localhost_only_when_told_to() {
 #[test]
 fn plain_http_is_allowed_from_the_environment_as_a_yes_or_no_is_usually_written() {
     let tmp = TempDir::new().unwrap();
-    drive_with_a_device(&tmp);
+    drive_with_an_owner(&tmp);
     for no in ["0", "no", "off", "false"] {
         on_the_box(&tmp)
             .args(["serve", "--listen", "0.0.0.0:0"])
@@ -186,13 +228,13 @@ fn plain_http_is_allowed_from_the_environment_as_a_yes_or_no_is_usually_written(
 #[test]
 fn with_a_passphrase_file_the_instance_starts_unlocked_and_warns() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     std::fs::write(tmp.path().join("passphrase"), "pw\n").unwrap();
     let instance = Instance::start_with(
         &tmp,
         &["--listen", "127.0.0.1:0", "--passphrase-file", "passphrase"],
     );
-    on_a_device(&tmp, &instance.url, &token, "unused")
+    signed_in(&tmp, &instance.url, &token, "unused")
         .arg("status")
         .assert()
         .success();

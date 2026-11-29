@@ -1,4 +1,4 @@
-//! The Virtual Drive as a WebDAV filesystem, so a Device's file manager can
+//! The Virtual Drive as a WebDAV filesystem, so a computer's file manager can
 //! reach it (ADR 0007).
 //!
 //! A Put is stored as it arrives, each Chunk once enough of it has come,

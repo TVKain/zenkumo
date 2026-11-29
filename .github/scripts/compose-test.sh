@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Follows packaging/compose.yaml's own steps, with IMAGE in place of the
-# published one and the zenkumo binary on the Device side:
+# published one and the zenkumo binary on a signed-in machine:
 #
 #   - the first `up` makes the Virtual Drive, and the Instance logs a
-#     Setup Code that signs in the first Device;
+#     Setup Code that makes its Owner;
 #   - the Instance runs read-only, as uid 10001, and starts locked;
-#   - from the Device it unlocks, takes two folder Storage Accounts the
+#   - signed in as the Owner, it unlocks, takes two folder Storage Accounts the
 #     Instance keeps in its own volume, and puts and gets a file;
 #   - a second `up` changes nothing, and a restart locks it again with the
 #     file still there.
 #
 # Usage: compose-test.sh IMAGE ZENKUMO_BINARY
 set -euo pipefail
+. "$(dirname "$(realpath "$0")")/owner.sh"
 
 image=$1
 zenkumo=$(realpath "$2")
@@ -35,8 +36,8 @@ trap cleanup EXIT
 
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; dc logs >&2 || true; exit 1; }
-on_a_device() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_DEVICE_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+signed_in() {
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
     HOME="$(mktemp -d)" "$zenkumo" "$@"
 }
 dav() { curl -sS -u "desktop:$token" -o /dev/null -w '%{http_code}' "$@"; }
@@ -55,11 +56,8 @@ serving
 code=$(dc logs --no-log-prefix zenkumo | sed -n 's/.*Setup Code: //p' | tail -1)
 [ -n "$code" ] || fail "no Setup Code in the Instance's log"
 
-step "the first Device signs in with it, as the desktop app does"
-token=$(curl -sS -X POST -H 'Content-Type: application/json' \
-  -d "{\"code\":\"$code\",\"name\":\"desktop\"}" "$url/api/setup" |
-  sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
-[ -n "$token" ] || fail "signing in with the Setup Code"
+step "the Owner is made with it, as the desktop app does"
+token=$(make_owner "$url" echo "Setup Code: $code") || fail "making the Owner with the Setup Code"
 
 step "it runs read-only, as uid 10001, and starts locked"
 [ "$(dc exec -T zenkumo id -u)" = 10001 ] || fail "not running as uid 10001"
@@ -67,11 +65,11 @@ container=$(dc ps -q zenkumo)
 [ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$container")" = true ] || fail "not read-only"
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
 
-step "a Device unlocks it, adds folder accounts, and puts and gets a file"
-on_a_device unlock >/dev/null
+step "the Owner unlocks it, adds folder accounts, and puts and gets a file"
+signed_in unlock >/dev/null
 # Two, for the default Replication Factor of 2.
 for name in one two; do
-  on_a_device account add "$name" local-dir >/dev/null || fail "adding folder account $name"
+  signed_in account add "$name" local-dir >/dev/null || fail "adding folder account $name"
 done
 [ "$(dav -T - "$url/dav/notes.txt" <<< "remember the milk")" = 201 ] || fail "PUT"
 got=$(curl -sS -u "desktop:$token" "$url/dav/notes.txt")
@@ -85,7 +83,7 @@ dc logs --no-log-prefix setup | grep -q "already set up" || fail "setup ran agai
 dc restart zenkumo >/dev/null 2>&1
 serving
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked after a restart"
-on_a_device unlock >/dev/null
+signed_in unlock >/dev/null
 got=$(curl -sS -u "desktop:$token" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "after a restart GET gave: $got"
 

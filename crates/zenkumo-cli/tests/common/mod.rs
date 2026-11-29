@@ -1,5 +1,5 @@
-//! A running Instance, and the CLI on the box and on a Device, for tests
-//! of `zenkumo serve`.
+//! A running Instance, and the CLI on the box and on a signed-in machine,
+//! for tests of `zenkumo serve`.
 
 #![allow(dead_code)]
 
@@ -118,31 +118,33 @@ pub fn on_the_box(tmp: &TempDir) -> Command {
     cmd
 }
 
-/// The CLI on a Device, talking to the Instance at `url`; it has no home.
-pub fn on_a_device(tmp: &TempDir, url: &str, token: &str, passphrase: &str) -> Command {
+/// The CLI on a signed-in machine, talking to the Instance at `url`; it
+/// has no home.
+pub fn signed_in(tmp: &TempDir, url: &str, secret: &str, passphrase: &str) -> Command {
     let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
         .env("ZENKUMO_INSTANCE", url)
-        .env("ZENKUMO_DEVICE_TOKEN", token)
+        .env("ZENKUMO_TOKEN", secret)
         .env("ZENKUMO_PASSPHRASE", passphrase)
         .current_dir(tmp.path());
     cmd
 }
 
-/// A drive with one Device, "laptop"; returns its Device Token.
-pub fn drive_with_a_device(tmp: &TempDir) -> String {
+/// The Owner's name and Password in a drive from [`drive_with_an_owner`].
+pub const OWNER: &str = "Khanh";
+pub const OWNER_PASSWORD: &str = "correct horse battery";
+
+/// A drive whose Owner is signed in on "laptop"; returns that Sign-in's
+/// secret. The Owner is made as the Setup Code makes one, without serving.
+pub fn drive_with_an_owner(tmp: &TempDir) -> String {
     on_the_box(tmp)
         .args(["init", "--replication-factor", "1"])
         .assert()
         .success();
-    let out = on_the_box(tmp)
-        .args(["device", "add", "laptop"])
-        .assert()
-        .success();
-    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("Device Token: "))
-        .unwrap_or_else(|| panic!("no Device Token in {stdout:?}"))
+    zenkumo_core::LockedDrive::open(&tmp.path().join("home"))
+        .unwrap()
+        .make_owner(OWNER, OWNER_PASSWORD, "laptop")
+        .unwrap()
+        .expose()
         .to_owned()
 }

@@ -210,6 +210,12 @@ impl MasterKey {
     }
 }
 
+/// Argon2id of a Password, as a Passphrase is derived, to check it later
+/// without keeping it.
+pub(crate) fn hash_password(password: &str, salt: &[u8], kdf: KdfParams) -> Result<[u8; KEY_LEN]> {
+    derive(password, salt, kdf)
+}
+
 fn derive(passphrase: &str, salt: &[u8], kdf: KdfParams) -> Result<[u8; KEY_LEN]> {
     let params = Params::new(
         kdf.memory_kib,

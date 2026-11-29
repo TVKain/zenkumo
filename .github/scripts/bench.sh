@@ -4,7 +4,7 @@
 #
 #   1. A file of BIG_FILE bytes through the CLI: put and get throughput,
 #      and peak memory no more than a small file's, give or take.
-#   2. The same size over WebDAV, as a Device sends it: put and get
+#   2. The same size over WebDAV, as a signed-in machine sends it: put and get
 #      throughput, time to first byte, random 1 MiB Range reads (alone, and
 #      while another upload runs), the Instance's peak memory, and an
 #      upload cut off halfway leaving nothing behind.
@@ -30,6 +30,7 @@
 #   TMPDIR      where the drives go; needs room for twice BIG_FILE
 # Needs curl, rclone, GNU coreutils and GNU time (/usr/bin/time).
 set -euo pipefail
+. "$(dirname "$(realpath "$0")")/owner.sh"
 
 zenkumo=$(realpath "$1")
 big_file=${BIG_FILE:-20G}
@@ -111,21 +112,23 @@ new_drive() {
   on "$1" init --replication-factor 1 >/dev/null
   on "$1" account add disk local-dir --path "$1-blobs" >/dev/null
 }
-# serve HOME: an Instance on the drive, unlocked, with a Device for curl.
+# serve HOME: an Instance on the drive, unlocked, with its Owner signed in
+# for curl.
 serve() {
   local home=$1 token
-  token=$(on "$home" device add bench | sed -n 's/^Device Token: //p')
-  [ -n "$token" ] || fail "no Device Token"
-  printf 'user = "bench:%s"\n' "$token" > "$work/curl.auth"
   printf 'pw\n' > "$work/passphrase"
   ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE_FILE=$work/passphrase \
     "$zenkumo" serve --listen "127.0.0.1:$port" > "$work/serve.log" 2>&1 &
   instance=$!
   for _ in $(seq 100); do
-    grep -q "Listening on" "$work/serve.log" && return
+    grep -q "Listening on" "$work/serve.log" && break
     sleep 0.2
   done
-  fail "the Instance did not start"
+  grep -q "Listening on" "$work/serve.log" || fail "the Instance did not start"
+  # A drive served again already has its Owner.
+  token=$(make_owner "http://127.0.0.1:$port" cat "$work/serve.log" 2>/dev/null ||
+    sign_in_as_owner "http://127.0.0.1:$port" bench) || fail "signing in as the Owner"
+  printf 'user = "bench:%s"\n' "$token" > "$work/curl.auth"
 }
 unserve() {
   kill -TERM "$instance"

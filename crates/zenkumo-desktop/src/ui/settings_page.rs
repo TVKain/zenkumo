@@ -468,7 +468,7 @@ impl Render for SettingsPage {
             .children(self.launch_at_login(cx))
             .child(section(
                 "Sign out",
-                "Forgets this Instance's address and Device Token on this computer. The Device stays allowed; revoke it on Devices to shut it out.",
+                "Signs this computer out, and forgets this Instance's address on it.",
                 h_flex().child(
                     Button::new("settings-sign-out")
                         .outline()

@@ -48,7 +48,7 @@ Unmount, and signing out, unmount it again.
 
 ## Hand check
 
-To be filled in once, by hand. Mount `http(s)://<instance>/dav/` with the Device's name as the user and its Device Token as the password, then try each of these:
+To be filled in once, by hand. Mount `http(s)://<instance>/dav/` with your name as the user and a Sign-in's secret as the password, then try each of these:
 
 | | Finder | Windows Explorer |
 |---|---|---|
@@ -60,5 +60,5 @@ To be filled in once, by hand. Mount `http(s)://<instance>/dav/` with the Device
 | Duplicates a file (COPY) | | |
 | Deletes | | |
 | Edits a file in place and saves | | |
-| A file open on one Device can't be saved over from another | | |
+| A file open on one computer can't be saved over from another | | |
 | Errors or warnings shown | | |

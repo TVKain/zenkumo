@@ -1,6 +1,6 @@
-//! WebDAV locks, held in memory and enforced (ADR 0009). A Device that
+//! WebDAV locks, held in memory and enforced (ADR 0009). A computer that
 //! locks a file, as Finder and Office do while one is open, keeps the other
-//! Devices from changing it until it unlocks.
+//! computers from changing it until it unlocks.
 //!
 //! Every lock expires, at most an hour after it is taken or refreshed, so a
 //! client that dies holding one shuts nobody out for long. Locks are gone

@@ -1,5 +1,6 @@
-//! The Instance's side: it starts locked, and serves a Device only once
-//! that Device's Device Token is recognised and the drive is unlocked.
+//! The Instance's side: it starts locked, and serves a machine only once
+//! it presents a Sign-in secret of this Instance and the drive is unlocked
+//! (ADR 0013).
 
 use std::io;
 use std::net::TcpListener;
@@ -16,12 +17,13 @@ use axum::{Json, Router};
 use base64::Engine;
 use dav_server::{DavConfig, DavHandler};
 use zenkumo_core::{
-    DeviceToken, Drive, Error, LockedDrive, ServingLock, SetupCode, SnapshotSchedule,
+    Drive, Error, LockedDrive, ServingLock, SetupCode, SignInSecret, SignedIn, SnapshotSchedule,
 };
 
 use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{
-    self, AddDevice, AddedDevice, Devices, Refusal, SetupRequest, Status, UnlockRequest, Upkeep,
+    self, ChangePassword, NewSignIn, Refusal, SetupRequest, SignIn, SignInRequest, SignIns, Status,
+    UnlockRequest, Upkeep,
 };
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
@@ -35,15 +37,15 @@ const MAX_UNLOCK_DELAY: Duration = Duration::from_secs(60);
 /// How an Instance is run.
 pub struct Options {
     /// Unlock at startup with this, unattended, instead of waiting for a
-    /// Device to.
+    /// User to.
     pub passphrase: Option<String>,
     /// How often Scrub runs while unlocked.
     pub scrub_every: Duration,
     /// How often the Instance retries Unavailable Storage Accounts, checks
     /// whether Scrub is due, and Repairs what is Under-replicated.
     pub check_every: Duration,
-    /// Where a new Instance, one with no Devices yet, logs the one-time
-    /// Setup Code its first Device signs in with (#177).
+    /// Where a new Instance, one with no Users yet, logs the one-time
+    /// Setup Code its Owner is made with (#177, ADR 0013).
     pub setup_code: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -55,7 +57,7 @@ impl Default for Options {
             check_every: Duration::from_mins(5),
             setup_code: Box::new(|code| {
                 eprintln!(
-                    "zenkumo: this Instance has no Devices yet. Sign in to it from the desktop app with this one-time Setup Code: {code}"
+                    "zenkumo: this Instance has no Owner yet. Make yours from the desktop app with this one-time Setup Code: {code}"
                 );
             }),
         }
@@ -78,9 +80,9 @@ pub fn serve(
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
     let locked = LockedDrive::open(home)?;
-    // Only in memory: it is useless once the first Device has signed in,
-    // and a restart logs a fresh one.
-    let setup_code = locked.devices()?.is_empty().then(SetupCode::generate);
+    // Only in memory: it is useless once the Owner is made, and a restart
+    // logs a fresh one.
+    let setup_code = (!locked.has_users()?).then(SetupCode::generate);
     if let Some(code) = &setup_code {
         (options.setup_code)(code.expose());
     }
@@ -91,6 +93,7 @@ pub fn serve(
     let instance = Arc::new(Instance {
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
+        sign_in_guard: Mutex::new(UnlockGuard::default()),
         setup: Mutex::new(Setup {
             code: setup_code,
             guard: UnlockGuard::default(),
@@ -109,11 +112,13 @@ pub fn serve(
         .build_handler();
     let app = Router::new()
         .route(api::UNLOCK, post(unlock))
-        .route(api::SETUP, post(sign_in_with_setup_code))
+        .route(api::SETUP, post(make_owner))
+        .route(api::SIGN_IN, post(sign_in))
         .route(api::STATUS, get(status))
         .route(api::ADMIN, post(administer))
-        .route(api::DEVICES, get(devices).post(add_device))
-        .route(api::DEVICE, delete(revoke_device))
+        .route(api::SIGN_INS, get(sign_ins).delete(sign_out_everywhere))
+        .route(api::SIGN_IN_BY_ID, delete(sign_out))
+        .route(api::PASSWORD, post(change_password))
         .route(DAV, any(webdav))
         .route(&format!("{DAV}/"), any(webdav))
         .route(&format!("{DAV}/{{*path}}"), any(webdav))
@@ -331,6 +336,8 @@ struct App {
 pub(crate) struct Instance {
     phase: Mutex<Phase>,
     guard: Mutex<UnlockGuard>,
+    /// Slows Password guessing as `guard` slows Passphrase guessing.
+    sign_in_guard: Mutex<UnlockGuard>,
     setup: Mutex<Setup>,
     /// Held while a command that runs in steps does, so such commands run
     /// one at a time, though other requests run between their steps.
@@ -382,8 +389,7 @@ impl Instance {
     }
 }
 
-/// The one-time Setup Code a new Instance's first Device signs in with,
-/// until one has.
+/// The one-time Setup Code a new Instance's Owner is made with, until it is.
 struct Setup {
     code: Option<SetupCode>,
     /// Slows guessing the code as a wrong Passphrase is slowed.
@@ -442,12 +448,17 @@ impl From<Failed> for Refused {
 
 fn status_for(e: &Error) -> StatusCode {
     match e {
-        Error::WrongPassphrase => StatusCode::FORBIDDEN,
-        Error::EmptyPassphrase | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
-        Error::UnknownDevice(_) | Error::UnknownStorageAccount(_) | Error::NotFound(_) => {
-            StatusCode::NOT_FOUND
-        }
-        Error::DeviceExists(_)
+        Error::WrongPassphrase | Error::WrongPassword => StatusCode::FORBIDDEN,
+        Error::EmptyPassphrase
+        | Error::InvalidPath(_)
+        | Error::PasswordTooShort
+        | Error::InvalidName(_) => StatusCode::BAD_REQUEST,
+        Error::UnknownUser(_)
+        | Error::UnknownSignIn(_)
+        | Error::UnknownStorageAccount(_)
+        | Error::NotFound(_) => StatusCode::NOT_FOUND,
+        Error::UserExists(_)
+        | Error::AlreadySetUp
         | Error::StorageAccountExists(_)
         | Error::StorageAccountAlreadyAdded { .. }
         | Error::OwnedByAnotherInstance(_)
@@ -465,7 +476,7 @@ impl IntoResponse for Refused {
         let mut response = (self.0, Json(Refusal { error: self.1 })).into_response();
         if unauthorized {
             // WebDAV clients ask for a password only when told to; the
-            // Device Token is the password.
+            // Sign-in secret is the password.
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"Zenkumo\""),
@@ -475,12 +486,12 @@ impl IntoResponse for Refused {
     }
 }
 
-/// The Device Token a request presents: as a bearer token, or as the
+/// The Sign-in secret a request presents: as a bearer token, or as the
 /// password of Basic auth, which is what WebDAV clients send.
-fn presented_token(headers: &HeaderMap) -> Option<DeviceToken> {
+fn presented_secret(headers: &HeaderMap) -> Option<SignInSecret> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    if let Some(token) = value.strip_prefix("Bearer ") {
-        return Some(DeviceToken::new(token));
+    if let Some(secret) = value.strip_prefix("Bearer ") {
+        return Some(SignInSecret::new(secret));
     }
     let encoded = value.strip_prefix("Basic ")?;
     let decoded = base64::engine::general_purpose::STANDARD
@@ -490,34 +501,50 @@ fn presented_token(headers: &HeaderMap) -> Option<DeviceToken> {
         .ok()?
         .split_once(':')
         .map(|(u, p)| (u.to_owned(), p.to_owned()))?;
-    Some(DeviceToken::new(password))
+    Some(SignInSecret::new(password))
 }
 
-/// Runs `work` on a blocking thread, as the Device presenting `headers`,
-/// with the drive in whatever phase it is in.
-async fn as_device<T: Send + 'static>(
+/// `$body` with `$drive` bound to the drive, locked or not: Users sign in,
+/// and look after their Sign-ins, before it is unlocked.
+macro_rules! either {
+    ($phase:expr, $drive:ident => $body:expr) => {
+        match $phase {
+            Phase::Locked($drive) => $body,
+            Phase::Unlocked($drive) => $body,
+        }
+    };
+}
+
+/// Runs `work` on a blocking thread, with the drive in whatever phase it is
+/// in, unless the request presents no Sign-in secret of this Instance.
+async fn as_user<T: Send + 'static>(
     instance: Arc<Instance>,
     headers: &HeaderMap,
-    work: impl FnOnce(&Instance, &mut Phase) -> Result<T, Refused> + Send + 'static,
+    work: impl FnOnce(&Instance, &mut Phase, SignedIn) -> Result<T, Refused> + Send + 'static,
 ) -> Result<T, Refused> {
-    let token = presented_token(headers);
-    tokio::task::spawn_blocking(move || {
+    let secret = presented_secret(headers);
+    blocking(move || {
         let mut phase = instance.phase();
-        let device = match (&token, &*phase) {
-            (None, _) => None,
-            (Some(t), Phase::Locked(locked)) => locked.device(t)?,
-            (Some(t), Phase::Unlocked(drive)) => drive.device(t)?,
+        let signed_in = match &secret {
+            None => None,
+            Some(secret) => either!(&*phase, drive => drive.signed_in(secret)?),
         };
-        if device.is_none() {
+        let Some(signed_in) = signed_in else {
             return Err(Refused(
                 StatusCode::UNAUTHORIZED,
-                "not a Device Token of this Instance".into(),
+                "this machine isn't signed in to this Instance; sign in with your name and Password".into(),
             ));
-        }
-        work(&instance, &mut phase)
+        };
+        work(&instance, &mut phase, signed_in)
     })
     .await
-    .unwrap_or_else(|e| {
+}
+
+/// Runs `work` on a blocking thread, where the drive may be used.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Refused> + Send + 'static,
+) -> Result<T, Refused> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
         Err(Refused(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("the Instance failed: {e}"),
@@ -525,68 +552,79 @@ async fn as_device<T: Send + 'static>(
     })
 }
 
+/// Runs `attempt` unless `guard` says to wait, slowing the next attempt
+/// when it fails with `wrong`.
+fn guarded<T>(
+    guard: &Mutex<UnlockGuard>,
+    what: &str,
+    wrong: fn(&Error) -> bool,
+    attempt: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Refused> {
+    let mut guard = guard.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(wait) = guard.wait() {
+        return Err(Refused(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many {what}; try again in {}s", wait.as_secs() + 1),
+        ));
+    }
+    match attempt() {
+        Ok(done) => {
+            guard.succeeded();
+            Ok(done)
+        }
+        Err(e) => {
+            if wrong(&e) {
+                guard.failed();
+            }
+            Err(e.into())
+        }
+    }
+}
+
 async fn unlock(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(request): Json<UnlockRequest>,
 ) -> Result<StatusCode, Refused> {
-    as_device(
+    as_user(
         Arc::clone(&app.instance),
         &headers,
-        move |instance, phase| {
+        move |instance, phase, _| {
             let Phase::Locked(locked) = phase else {
                 return Ok(StatusCode::NO_CONTENT);
             };
-            let mut guard = instance
-                .guard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(wait) = guard.wait() {
-                return Err(Refused(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    format!(
-                        "too many unlock attempts; try again in {}s",
-                        wait.as_secs() + 1
-                    ),
-                ));
-            }
-            match locked.unlock(&request.passphrase) {
-                Ok(drive) => {
-                    guard.succeeded();
-                    *phase = Phase::Unlocked(unlocked(drive));
-                    Ok(StatusCode::NO_CONTENT)
-                }
-                Err(e) => {
-                    if matches!(e, Error::WrongPassphrase) {
-                        guard.failed();
-                    }
-                    Err(e.into())
-                }
-            }
+            let drive = guarded(
+                &instance.guard,
+                "unlock attempts",
+                |e| matches!(e, Error::WrongPassphrase),
+                || locked.unlock(&request.passphrase),
+            )?;
+            *phase = Phase::Unlocked(unlocked(drive));
+            Ok(StatusCode::NO_CONTENT)
         },
     )
     .await
 }
 
-/// Adds the first Device of a new Instance, locked or not, for whoever
-/// presents the Setup Code it logged. No Device Token: this is how the
-/// first Device gets one.
-async fn sign_in_with_setup_code(
+/// Makes a new Instance's Owner, locked or not, for whoever presents the
+/// Setup Code it logged, and signs them in. No Sign-in secret: this is how
+/// the first one is made.
+async fn make_owner(
     State(app): State<Arc<App>>,
     Json(request): Json<SetupRequest>,
-) -> Result<(StatusCode, Json<AddedDevice>), Refused> {
+) -> Result<(StatusCode, Json<NewSignIn>), Refused> {
     let instance = Arc::clone(&app.instance);
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let mut phase = instance.phase();
         let mut setup = instance
             .setup
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let Setup { code, guard } = &mut *setup;
         let Some(expected) = code else {
             return Err(Refused(
                 StatusCode::GONE,
-                "this Instance has Devices already; add this one from one of them, which gives it a Device Token".into(),
+                "this Instance has its Owner already; sign in with your name and Password".into(),
             ));
         };
         if let Some(wait) = guard.wait() {
@@ -605,25 +643,52 @@ async fn sign_in_with_setup_code(
                 "that is not this Instance's Setup Code; it is in the Instance's log".into(),
             ));
         }
-        let token = match &mut *phase {
-            Phase::Locked(locked) => locked.add_device(&request.name)?,
-            Phase::Unlocked(drive) => drive.add_device(&request.name)?,
-        };
+        let SignInRequest {
+            user,
+            password,
+            machine,
+        } = &request.sign_in;
+        let secret = either!(&mut *phase, drive => drive.make_owner(user, password, machine)?);
         *code = None;
         Ok((
             StatusCode::CREATED,
-            Json(AddedDevice {
-                token: token.expose().to_owned(),
+            Json(NewSignIn {
+                secret: secret.expose().to_owned(),
             }),
         ))
     })
     .await
-    .unwrap_or_else(|e| {
-        Err(Refused(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the Instance failed: {e}"),
+}
+
+/// Signs a User in on a machine, locked or not, with their name and
+/// Password. Wrong Passwords are slowed as wrong Passphrases are.
+async fn sign_in(
+    State(app): State<Arc<App>>,
+    Json(request): Json<SignInRequest>,
+) -> Result<(StatusCode, Json<NewSignIn>), Refused> {
+    let instance = Arc::clone(&app.instance);
+    blocking(move || {
+        let mut phase = instance.phase();
+        let secret = guarded(
+            &instance.sign_in_guard,
+            "wrong Passwords",
+            |e| matches!(e, Error::WrongPassword),
+            || {
+                either!(&mut *phase, drive => drive.sign_in(
+                    &request.user,
+                    &request.password,
+                    &request.machine,
+                ))
+            },
+        )?;
+        Ok((
+            StatusCode::CREATED,
+            Json(NewSignIn {
+                secret: secret.expose().to_owned(),
+            }),
         ))
     })
+    .await
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {
@@ -639,12 +704,13 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
     .await
 }
 
-/// Serves the Virtual Drive over WebDAV to a Device, once it is unlocked.
+/// Serves the Virtual Drive over WebDAV to a signed-in machine, once it is
+/// unlocked.
 async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
-    let unlocked = as_device(
+    let unlocked = as_user(
         Arc::clone(&app.instance),
         request.headers(),
-        |_, phase| match phase {
+        |_, phase, _| match phase {
             Phase::Unlocked(_) => Ok(()),
             Phase::Locked(_) => Err(Refused::locked()),
         },
@@ -664,13 +730,14 @@ async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
     response.map(axum::body::Body::new).into_response()
 }
 
-/// Runs `work` on the unlocked drive, as the Device presenting `headers`.
+/// Runs `work` on the unlocked drive, for the signed-in User presenting
+/// `headers`.
 async fn on_drive<T: Send + 'static>(
     app: &App,
     headers: &HeaderMap,
     work: impl FnOnce(&mut Drive) -> Result<T, Refused> + Send + 'static,
 ) -> Result<T, Refused> {
-    as_device(Arc::clone(&app.instance), headers, |_, phase| {
+    as_user(Arc::clone(&app.instance), headers, |_, phase, _| {
         let Phase::Unlocked(drive) = phase else {
             return Err(Refused::locked());
         };
@@ -708,48 +775,71 @@ async fn administer(
     }
 }
 
-async fn devices(
+async fn sign_ins(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-) -> Result<Json<Devices>, Refused> {
-    let token = presented_token(&headers);
-    on_drive(&app, &headers, move |drive| {
-        let this_device = match &token {
-            Some(token) => drive.device(token)?,
-            None => None,
-        };
-        Ok(Json(Devices {
-            names: drive.devices()?,
-            this_device,
+) -> Result<Json<SignIns>, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, |_, phase, me| {
+        let sign_ins = either!(&*phase, drive => drive.sign_ins(&me.user)?);
+        Ok(Json(SignIns {
+            sign_ins: sign_ins
+                .into_iter()
+                .map(|s| SignIn {
+                    id: s.id,
+                    machine: s.machine,
+                    created_at: s.created_at,
+                    last_used: s.last_used,
+                })
+                .collect(),
+            user: me.user,
+            this_sign_in: me.sign_in,
         }))
     })
     .await
 }
 
-async fn add_device(
+/// Signs out one of the asking User's own Sign-ins.
+async fn sign_out(
     State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
-    Json(request): Json<AddDevice>,
-) -> Result<(StatusCode, Json<AddedDevice>), Refused> {
-    on_drive(&app, &headers, move |drive| {
-        let token = drive.add_device(&request.name)?;
-        Ok((
-            StatusCode::CREATED,
-            Json(AddedDevice {
-                token: token.expose().to_owned(),
-            }),
-        ))
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        either!(phase, drive => drive.sign_out(&me.user, &id)?);
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
 
-async fn revoke_device(
+async fn sign_out_everywhere(
     State(app): State<Arc<App>>,
-    UrlPath(name): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Refused> {
-    on_drive(&app, &headers, move |drive| {
-        drive.revoke_device(&name)?;
+    as_user(Arc::clone(&app.instance), &headers, |_, phase, me| {
+        either!(phase, drive => drive.sign_out_everywhere(&me.user)?);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Changes the asking User's Password, given their current one, and signs
+/// out their other Sign-ins.
+async fn change_password(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<ChangePassword>,
+) -> Result<StatusCode, Refused> {
+    let secret = presented_secret(&headers);
+    as_user(Arc::clone(&app.instance), &headers, move |instance, phase, _| {
+        let Some(secret) = secret else {
+            unreachable!("as_user has checked it")
+        };
+        guarded(
+            &instance.sign_in_guard,
+            "wrong Passwords",
+            |e| matches!(e, Error::WrongPassword),
+            || either!(phase, drive => drive.change_password(&secret, &request.current, &request.new)),
+        )?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

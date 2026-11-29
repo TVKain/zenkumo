@@ -10,7 +10,7 @@ impl Drive {
     /// Passphrase, as strongly as before, then stores a fresh Catalog
     /// Snapshot carrying it. Holding the drive unlocked is not enough: a
     /// wrong `current` gives [`Error::WrongPassphrase`] and changes nothing,
-    /// so a stolen Device Token can't lock the owner out.
+    /// so a stolen Sign-in secret can't lock the owner out.
     ///
     /// [`Error::WrongPassphrase`]: crate::Error::WrongPassphrase
     pub fn change_passphrase(&mut self, current: &str, new: &str) -> Result<()> {

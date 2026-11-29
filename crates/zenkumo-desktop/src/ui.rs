@@ -14,20 +14,16 @@ use gpui_kit::{
     ParentElement, Render, Role, SharedString, Styled, Task, TestSupportExt, Window, div,
     prelude::*, px,
 };
-use zenkumo_instance::{Client, ClientError, Devices};
+use zenkumo_instance::{Client, ClientError, SignIns};
 
 use crate::mount::{self, Os, Runner};
 use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::Remembered;
-use crate::sign_in::{
-    Field, FieldError, InstanceAddress, Reached, is_setup_code, sign_in, sign_in_with_setup_code,
-    this_computers_name,
-};
+use crate::sign_in::{Field, FieldError, Given, InstanceAddress, Reached, resume, sign_in};
 use crate::words::{ago, size};
 use notice::{Kind, notice, titled};
 
 mod accounts_page;
-mod devices_page;
 mod drive_mount;
 pub use drive_mount::kept_drive;
 mod files_page;
@@ -36,6 +32,7 @@ mod moves;
 mod notice;
 mod settings_page;
 pub use settings_page::LaunchAtLogin;
+mod sign_ins_page;
 mod transfers_panel;
 mod upkeep_panel;
 mod uploads;
@@ -46,7 +43,7 @@ pub enum Page {
     Files,
     Overview,
     StorageAccounts,
-    Devices,
+    SignIns,
     Settings,
 }
 
@@ -59,8 +56,8 @@ gpui_kit::actions!(
         GoToOverview,
         /// Show the Storage Accounts page.
         GoToStorageAccounts,
-        /// Show the Devices page.
-        GoToDevices,
+        /// Show the Sign-ins page.
+        GoToSignIns,
         /// Show the Settings page.
         GoToSettings
     ]
@@ -74,7 +71,7 @@ fn bind_page_keys(cx: &mut App) {
         KeyBinding::new(one, GoToFiles, None),
         KeyBinding::new(two, GoToOverview, None),
         KeyBinding::new(three, GoToStorageAccounts, None),
-        KeyBinding::new(four, GoToDevices, None),
+        KeyBinding::new(four, GoToSignIns, None),
         KeyBinding::new(five, GoToSettings, None),
     ]);
     files_page::bind_keys(cx);
@@ -92,7 +89,7 @@ impl Page {
         Page::Files,
         Page::Overview,
         Page::StorageAccounts,
-        Page::Devices,
+        Page::SignIns,
         Page::Settings,
     ];
 
@@ -101,7 +98,7 @@ impl Page {
             Page::Files => "Files",
             Page::Overview => "Overview",
             Page::StorageAccounts => "Storage Accounts",
-            Page::Devices => "Devices",
+            Page::SignIns => "Sign-ins",
             Page::Settings => "Settings",
         }
     }
@@ -111,7 +108,7 @@ impl Page {
             Page::Files => IconName::Folder,
             Page::Overview => IconName::LayoutDashboard,
             Page::StorageAccounts => IconName::HardDrive,
-            Page::Devices => IconName::Laptop,
+            Page::SignIns => IconName::Laptop,
             Page::Settings => IconName::Settings,
         }
     }
@@ -127,9 +124,10 @@ enum Screen {
 
 struct SignInForm {
     address: Entity<InputState>,
-    token: Entity<InputState>,
-    /// The Device's name, asked only when `token` holds a Setup Code.
-    name: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    /// Given only on a new Instance, to make its Owner.
+    setup_code: Entity<InputState>,
     allow_plain_http: bool,
     error: Option<FieldError>,
     busy: bool,
@@ -159,10 +157,10 @@ struct Main {
     watching_upkeep: bool,
     /// Why the last removal failed.
     account_problem: Option<String>,
-    /// The Devices, once the Devices page has loaded them.
-    devices: Option<Devices>,
-    /// Why the Devices could not be loaded, or the last revoke failed.
-    device_problem: Option<String>,
+    /// This User's Sign-ins, once the Sign-ins page has loaded them.
+    sign_ins: Option<SignIns>,
+    /// Why the last sign-out failed.
+    sign_in_problem: Option<String>,
     /// The Settings page, once it has been shown.
     settings: Option<Entity<settings_page::SettingsPage>>,
     /// Whether the Virtual Drive is mounted here.
@@ -189,15 +187,11 @@ pub struct ZenkumoApp {
     poll_every: Duration,
     /// Looks at the Instance every `poll_every` while the main screen shows.
     polling: Option<Task<()>>,
-    /// How long a copied Device Token stays on the clipboard.
-    clipboard_clears_after: Duration,
-    /// Clears the clipboard of a copied Device Token.
-    clearing_clipboard: Option<Task<()>>,
     /// The OS whose WebDAV client mounts the Virtual Drive.
     os: Os,
     /// Runs the commands that mount it.
     runner: Runner,
-    /// How long the Device Token stays on the clipboard for Finder.
+    /// How long the Sign-in secret stays on the clipboard for Finder.
     token_on_clipboard_for: Duration,
     /// The window's own focus, so the page keys work before any control
     /// has been focused.
@@ -212,22 +206,17 @@ pub struct ZenkumoApp {
     transfers: transfers_panel::TransferPanel,
 }
 
-/// What the user signs in with.
+/// What the app signs in with.
 enum Credential {
-    DeviceToken(String),
-    /// A new Instance's Setup Code, and the name this Device takes.
-    SetupCode {
-        code: String,
-        name: String,
-    },
+    /// The secret of a Sign-in kept from before.
+    Kept(String),
+    /// What was typed on the sign-in form.
+    Typed(Given),
 }
 
-/// How long a copied Device Token stays on the clipboard.
-const CLIPBOARD_CLEARS_AFTER: Duration = Duration::from_secs(120);
-
 impl ZenkumoApp {
-    /// Signs in to the remembered Instance with the remembered Device Token,
-    /// or asks for both.
+    /// Signs in to the remembered Instance with the remembered Sign-in, or
+    /// asks for a name and Password.
     pub fn new(remembered: Remembered, window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_page_keys(cx);
         let instance = remembered.settings.instance();
@@ -239,8 +228,6 @@ impl ZenkumoApp {
             screen: Screen::Connecting,
             poll_every: POLL_EVERY,
             polling: None,
-            clipboard_clears_after: CLIPBOARD_CLEARS_AFTER,
-            clearing_clipboard: None,
             os: Os::this(),
             runner: mount::for_real(),
             token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
@@ -257,7 +244,7 @@ impl ZenkumoApp {
         });
         match (instance, token) {
             (Some(instance), Some(token)) => {
-                Self::reach(instance, Credential::DeviceToken(token), window, cx);
+                Self::reach(instance, Credential::Kept(token), window, cx);
             }
             _ => app.show_sign_in(None, window, cx),
         }
@@ -271,16 +258,8 @@ impl ZenkumoApp {
         self
     }
 
-    /// Clears a copied Device Token from the clipboard after `after`
-    /// instead of two minutes.
-    #[must_use]
-    pub fn clipboard_clears_after(mut self, after: Duration) -> Self {
-        self.clipboard_clears_after = after;
-        self
-    }
-
     /// Mounts the Virtual Drive as on `os`, running its commands with
-    /// `runner`, and takes the Device Token off the clipboard after
+    /// `runner`, and takes the Sign-in secret off the clipboard after
     /// `token_clears_after` there.
     #[must_use]
     pub fn mounting_with(mut self, os: Os, runner: Runner, token_clears_after: Duration) -> Self {
@@ -302,24 +281,14 @@ impl ZenkumoApp {
                 .placeholder("https://zenkumo.example.com")
                 .default_value(url)
         });
-        let token = cx.new(|cx| {
+        let user = cx.new(|cx| InputState::new(window, cx));
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let setup_code = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Setup Code or Device Token")
+                .placeholder("Only for a new Instance")
                 .masked(true)
         });
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("laptop")
-                .default_value(this_computers_name())
-        });
-        // Whether the name is asked depends on what is typed here.
-        cx.subscribe_in(&token, window, |_, _, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
-        for input in [&address, &token, &name] {
+        for input in [&address, &user, &password, &setup_code] {
             cx.subscribe_in(input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_sign_in(window, cx);
@@ -328,16 +297,19 @@ impl ZenkumoApp {
             .detach();
         }
         let focus = match error.as_ref().map(|e| e.field) {
-            Some(Field::DeviceToken) => &token,
-            Some(Field::DeviceName) => &name,
+            Some(Field::User) => &user,
+            Some(Field::Password) => &password,
+            Some(Field::SetupCode) => &setup_code,
+            _ if self.instance.is_some() => &user,
             _ => &address,
         };
         focus.update(cx, |input, cx| input.focus(window, cx));
         self.polling = None;
         self.screen = Screen::SignIn(SignInForm {
             address,
-            token,
-            name,
+            user,
+            password,
+            setup_code,
             allow_plain_http: self.instance.as_ref().is_some_and(|i| i.allow_plain_http),
             error,
             busy: false,
@@ -356,22 +328,18 @@ impl ZenkumoApp {
             url: form.address.read(cx).value().trim().to_owned(),
             allow_plain_http: form.allow_plain_http,
         };
-        let given = form.token.read(cx).value().trim().to_owned();
-        let credential = if is_setup_code(&given) {
-            Credential::SetupCode {
-                code: given,
-                name: form.name.read(cx).value().trim().to_owned(),
-            }
-        } else {
-            Credential::DeviceToken(given)
-        };
+        let credential = Credential::Typed(Given {
+            user: form.user.read(cx).value().trim().to_owned(),
+            password: form.password.read(cx).value().to_string(),
+            setup_code: form.setup_code.read(cx).value().trim().to_owned(),
+        });
         form.busy = true;
         form.error = None;
         cx.notify();
         Self::reach(instance, credential, window, cx);
     }
 
-    /// Signs in in the background; a wrong address or Device Token goes
+    /// Signs in in the background; a wrong address, name or Password goes
     /// back to the sign-in form, said next to its field.
     fn reach(
         instance: InstanceAddress,
@@ -384,14 +352,13 @@ impl ZenkumoApp {
             let result = cx
                 .background_spawn(async move {
                     match credential {
-                        Credential::DeviceToken(token) => sign_in(&tried, &token)
-                            .map(|(client, reached)| (client, reached, token)),
-                        Credential::SetupCode { code, name } => sign_in_with_setup_code(
-                            &tried, &code, &name,
-                        )
-                        .map(|(client, reached, token)| {
-                            (client, reached, token.expose().to_owned())
-                        }),
+                        Credential::Kept(secret) => resume(&tried, &secret)
+                            .map(|(client, reached)| (client, reached, secret)),
+                        Credential::Typed(given) => {
+                            sign_in(&tried, &given).map(|(client, reached, secret)| {
+                                (client, reached, secret.expose().to_owned())
+                            })
+                        }
                     }
                 })
                 .await;
@@ -487,8 +454,8 @@ impl ZenkumoApp {
             removing: Vec::new(),
             watching_upkeep: false,
             account_problem: None,
-            devices: None,
-            device_problem: None,
+            sign_ins: None,
+            sign_in_problem: None,
             settings: None,
             drive: drive_mount::kept_drive(cx).map_or(
                 drive_mount::DriveState::Unmounted,
@@ -509,8 +476,8 @@ impl ZenkumoApp {
                 cx.background_executor().timer(every).await;
                 let looked = this.update_in(cx, |this, window, cx| {
                     this.load_overview(window, cx);
-                    if matches!(&this.screen, Screen::Main(m) if m.page == Page::Devices) {
-                        this.load_devices(window, cx);
+                    if matches!(&this.screen, Screen::Main(m) if m.page == Page::SignIns) {
+                        this.load_sign_ins(window, cx);
                     }
                     if this.on_files() {
                         this.load_files(window, cx);
@@ -544,10 +511,10 @@ impl ZenkumoApp {
                 .await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(Loaded::Locked) => this.show_unlock(None, window, cx),
-                Err(ClientError::UnknownDeviceToken(_)) => this.show_sign_in(
+                Err(ClientError::NotSignedIn(_)) => this.show_sign_in(
                     Some(FieldError {
-                        field: Field::DeviceToken,
-                        message: "This Instance no longer knows this Device Token; it may have been revoked".into(),
+                        field: Field::Password,
+                        message: "This computer was signed out of this Instance; sign in again with your name and Password".into(),
                     }),
                     window,
                     cx,
@@ -579,8 +546,15 @@ impl ZenkumoApp {
         .detach();
     }
 
-    /// Forgets the Instance and the Device Token.
+    /// Signs this computer out: its Sign-in ends on the Instance, if it can
+    /// be reached, and the app forgets the Instance and the Sign-in.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(client) = self.client.clone() {
+            // Not waited for: an Instance out of reach mustn't hold up
+            // signing out here, and one that was reached has nothing to say.
+            cx.background_spawn(async move { crate::sign_ins::sign_out_here(&client) })
+                .detach();
+        }
         self.unmount_on_sign_out();
         drive_mount::keep_drive(None, cx);
         self.transfers.list.cancel_all();
@@ -602,14 +576,13 @@ impl ZenkumoApp {
         }
         match page {
             Page::Files => self.load_files(window, cx),
-            Page::Devices => self.load_devices(window, cx),
+            Page::SignIns => self.load_sign_ins(window, cx),
             Page::Settings => self.open_settings(window, cx),
             Page::Overview | Page::StorageAccounts => {}
         }
     }
 
     fn render_sign_in(&self, form: &SignInForm, cx: &mut Context<Self>) -> AnyElement {
-        let setting_up = is_setup_code(&form.token.read(cx).value());
         let error_on = |field| {
             form.error
                 .as_ref()
@@ -621,7 +594,7 @@ impl ZenkumoApp {
             .gap_4()
             .child(heading("sign-in-heading", "Sign in to your Instance"))
             .child(muted(
-                "This computer becomes one of the drive's Devices. For a new Instance, give the Setup Code from its log. Otherwise, make a Device Token for this computer on the Devices page of another of your Devices.",
+                "Sign in with your name and Password. On a new Instance, give the Setup Code from its log too: you become its Owner, with the name and Password you give here.",
                 cx,
             ))
             .child(field(
@@ -632,26 +605,32 @@ impl ZenkumoApp {
                 cx,
             ))
             .child(field(
-                "Setup Code or Device Token",
-                Input::new(&form.token)
-                    .id("device-token")
-                    .aria_label("Setup Code or Device Token")
+                "Name",
+                Input::new(&form.user).id("user").aria_label("Name"),
+                error_on(Field::User),
+                "user-error",
+                cx,
+            ))
+            .child(field(
+                "Password",
+                Input::new(&form.password)
+                    .id("password")
+                    .aria_label("Password")
                     .mask_toggle(),
-                error_on(Field::DeviceToken),
-                "device-token-error",
+                error_on(Field::Password),
+                "password-error",
+                cx,
+            ))
+            .child(field(
+                "Setup Code",
+                Input::new(&form.setup_code)
+                    .id("setup-code")
+                    .aria_label("Setup Code, only for a new Instance")
+                    .mask_toggle(),
+                error_on(Field::SetupCode),
+                "setup-code-error",
                 cx,
             ));
-        if setting_up {
-            card = card.child(field(
-                "Name for this computer",
-                Input::new(&form.name)
-                    .id("device-name")
-                    .aria_label("Name for this computer"),
-                error_on(Field::DeviceName),
-                "device-name-error",
-                cx,
-            ));
-        }
         card = card.child(
             Checkbox::new("allow-plain-http")
                 .label("Allow plain HTTP (private network such as Tailscale)")
@@ -665,13 +644,13 @@ impl ZenkumoApp {
         );
         if form.allow_plain_http {
             card = card.child(warning(
-                "Over plain HTTP the Device Token and Passphrase cross the network unprotected. Tick this only on a private network such as Tailscale.",
+                "Over plain HTTP your Password and Passphrase cross the network unprotected. Tick this only on a private network such as Tailscale.",
                 cx,
             ));
         }
         if let Some(why) = &self.remembered.no_keychain {
             card = card.child(muted(
-                format!("This computer has no keychain to keep the Device Token in ({why}), so you will be asked for it at each launch."),
+                format!("This computer has no keychain to keep its Sign-in in ({why}), so you will sign in again at each launch."),
                 cx,
             ));
         }
@@ -785,7 +764,7 @@ impl ZenkumoApp {
             Page::Files => files_page::render(main, &self.files_focus, &address, cx),
             Page::Overview => render_overview(main, &address, cx),
             Page::StorageAccounts => accounts_page::render(main, &address, cx),
-            Page::Devices => devices_page::render(main, &address, cx),
+            Page::SignIns => sign_ins_page::render(main, &address, cx),
             Page::Settings => settings_page::render(main, &address, cx),
         };
         h_flex()
@@ -838,8 +817,8 @@ impl Render for ZenkumoApp {
             .on_action(cx.listener(|this, _: &GoToStorageAccounts, window, cx| {
                 this.go_to(Page::StorageAccounts, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &GoToDevices, window, cx| {
-                this.go_to(Page::Devices, window, cx);
+            .on_action(cx.listener(|this, _: &GoToSignIns, window, cx| {
+                this.go_to(Page::SignIns, window, cx);
             }))
             .on_action(cx.listener(|this, _: &GoToSettings, window, cx| {
                 this.go_to(Page::Settings, window, cx);

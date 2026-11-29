@@ -144,7 +144,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the container image
         run: docker build -t zenkumo:ci .
-      # The Device side of the test.
+      # The signed-in machine's side of the test.
       - run: cargo build --locked --bin zenkumo
       - name: Image test
         run: .github/scripts/image-test.sh zenkumo:ci target/debug/zenkumo

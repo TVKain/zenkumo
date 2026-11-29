@@ -14,11 +14,12 @@ use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly, with a migration from the
 /// version before it added to `MIGRATIONS`.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
-/// The oldest schema version this build upgrades: 1.2.0's, the first stable
-/// version. Older Catalogs are refused.
-const OLDEST_SCHEMA_VERSION: i64 = 8;
+/// The oldest schema version this build upgrades. Older Catalogs are
+/// refused. Users replaced Devices in 9 (#209), with no migration: 1.3's
+/// Instances are deprecated, and none had real users yet.
+const OLDEST_SCHEMA_VERSION: i64 = 9;
 
 /// `MIGRATIONS[i]` upgrades a Catalog from `OLDEST_SCHEMA_VERSION + i` to the
 /// version after it. `tests/formats.rs` restores a Drive written by each
@@ -111,11 +112,28 @@ CREATE TABLE pending_takeovers (
     account_id    INTEGER PRIMARY KEY REFERENCES storage_accounts(id) ON DELETE CASCADE,
     from_instance TEXT NOT NULL
 );
--- Devices allowed to reach this Instance (ADR 0007). Only a hash of each
--- Device Token is kept, so the Catalog and its snapshots never reveal one.
-CREATE TABLE devices (
-    name       TEXT PRIMARY KEY,
-    token_hash BLOB NOT NULL UNIQUE
+-- The people who sign in to this Instance (ADR 0013). `key` is the name as
+-- compared: NFC and lower case, so names differing only in case clash.
+CREATE TABLE users (
+    name          TEXT NOT NULL,
+    key           TEXT PRIMARY KEY,
+    role          TEXT NOT NULL CHECK (role IN ('owner', 'admin')),
+    -- Argon2id of the Password, under `password_salt` and these costs.
+    password_hash BLOB NOT NULL,
+    password_salt BLOB NOT NULL,
+    kdf_m_cost    INTEGER NOT NULL,
+    kdf_t_cost    INTEGER NOT NULL,
+    kdf_p_cost    INTEGER NOT NULL
+);
+-- One machine a User is signed in on. Only a hash of its secret is kept, so
+-- the Catalog and its snapshots never reveal one.
+CREATE TABLE sign_ins (
+    id          TEXT PRIMARY KEY,
+    user_key    TEXT NOT NULL REFERENCES users(key) ON DELETE CASCADE,
+    machine     TEXT NOT NULL,
+    secret_hash BLOB NOT NULL UNIQUE,
+    created_at  INTEGER NOT NULL,
+    last_used   INTEGER NOT NULL
 );
 ";
 
@@ -128,6 +146,33 @@ pub struct PendingTakeover {
 
 pub struct Catalog {
     conn: Connection,
+}
+
+/// A User as the Catalog keeps them.
+pub struct UserRecord {
+    /// As they chose it, in NFC.
+    pub name: String,
+    /// `name` as compared: NFC and lower case.
+    pub key: String,
+    /// `owner` or `admin`.
+    pub role: String,
+    pub password: PasswordRecord,
+}
+
+/// What checks a Password without keeping it.
+pub struct PasswordRecord {
+    pub hash: Vec<u8>,
+    pub salt: Vec<u8>,
+    pub kdf: KdfParams,
+}
+
+/// One machine a User is signed in on.
+pub struct SignInRecord {
+    pub id: String,
+    pub machine: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub last_used: i64,
 }
 
 pub struct StorageAccountRecord {
@@ -253,49 +298,168 @@ impl Catalog {
         Ok(Catalog { conn })
     }
 
-    /// Records a Device by the hash of its Device Token.
-    pub fn add_device(&self, name: &str, token_hash: &[u8]) -> Result<()> {
+    /// Whether anyone can sign in yet.
+    pub fn has_users(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM users LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Records a new User, refusing a `key` already taken.
+    pub fn add_user(&self, user: &UserRecord) -> Result<()> {
         let added = self.conn.execute(
-            "INSERT INTO devices (name, token_hash) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
-            params![name, token_hash],
+            "INSERT INTO users (name, key, role, password_hash, password_salt, kdf_m_cost, kdf_t_cost, kdf_p_cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (key) DO NOTHING",
+            params![
+                user.name,
+                user.key,
+                user.role,
+                user.password.hash,
+                user.password.salt,
+                user.password.kdf.memory_kib,
+                user.password.kdf.iterations,
+                user.password.kdf.parallelism,
+            ],
         )?;
         if added == 0 {
-            return Err(Error::DeviceExists(name.to_owned()));
+            return Err(Error::UserExists(user.name.clone()));
         }
         Ok(())
     }
 
-    /// Every Device's name, in order.
-    pub fn devices(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name FROM devices ORDER BY name")?;
-        let names = stmt.query_map([], |r| r.get(0))?;
-        Ok(names.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Forgets a Device, so its Device Token stops working.
-    pub fn remove_device(&self, name: &str) -> Result<()> {
-        if self
-            .conn
-            .execute("DELETE FROM devices WHERE name = ?1", [name])?
-            == 0
-        {
-            return Err(Error::UnknownDevice(name.to_owned()));
-        }
-        Ok(())
-    }
-
-    /// The name of the Device whose Device Token has this hash.
-    pub fn device_by_token_hash(&self, token_hash: &[u8]) -> Result<Option<String>> {
+    /// The User whose compared name is `key`.
+    pub fn user(&self, key: &str) -> Result<Option<UserRecord>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT name FROM devices WHERE token_hash = ?1",
-                [token_hash],
-                |r| r.get(0),
+                "SELECT name, key, role, password_hash, password_salt, kdf_m_cost, kdf_t_cost, kdf_p_cost
+                 FROM users WHERE key = ?1",
+                [key],
+                |r| {
+                    Ok(UserRecord {
+                        name: r.get(0)?,
+                        key: r.get(1)?,
+                        role: r.get(2)?,
+                        password: PasswordRecord {
+                            hash: r.get(3)?,
+                            salt: r.get(4)?,
+                            kdf: KdfParams {
+                                memory_kib: r.get(5)?,
+                                iterations: r.get(6)?,
+                                parallelism: r.get(7)?,
+                            },
+                        },
+                    })
+                },
             )
             .optional()?)
+    }
+
+    /// Replaces a User's Password.
+    pub fn set_password(&self, key: &str, password: &PasswordRecord) -> Result<()> {
+        self.conn.execute(
+            "UPDATE users SET password_hash = ?2, password_salt = ?3, kdf_m_cost = ?4, kdf_t_cost = ?5, kdf_p_cost = ?6
+             WHERE key = ?1",
+            params![
+                key,
+                password.hash,
+                password.salt,
+                password.kdf.memory_kib,
+                password.kdf.iterations,
+                password.kdf.parallelism,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Records a Sign-in by the hash of its secret.
+    pub fn add_sign_in(
+        &self,
+        sign_in: &SignInRecord,
+        user_key: &str,
+        secret_hash: &[u8],
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sign_ins (id, user_key, machine, secret_hash, created_at, last_used)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                sign_in.id,
+                user_key,
+                sign_in.machine,
+                secret_hash,
+                sign_in.created_at,
+                sign_in.last_used
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The User and Sign-in whose secret has this hash.
+    pub fn sign_in_by_secret_hash(
+        &self,
+        secret_hash: &[u8],
+    ) -> Result<Option<(String, SignInRecord)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT user_key, id, machine, created_at, last_used FROM sign_ins WHERE secret_hash = ?1",
+                [secret_hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        SignInRecord {
+                            id: r.get(1)?,
+                            machine: r.get(2)?,
+                            created_at: r.get(3)?,
+                            last_used: r.get(4)?,
+                        },
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    /// Notes that a Sign-in was just used.
+    pub fn touch_sign_in(&self, id: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sign_ins SET last_used = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// A User's Sign-ins, the most recently used first.
+    pub fn sign_ins(&self, user_key: &str) -> Result<Vec<SignInRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, machine, created_at, last_used FROM sign_ins
+             WHERE user_key = ?1 ORDER BY last_used DESC, id",
+        )?;
+        let rows = stmt.query_map([user_key], |r| {
+            Ok(SignInRecord {
+                id: r.get(0)?,
+                machine: r.get(1)?,
+                created_at: r.get(2)?,
+                last_used: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets a User's Sign-ins, all of them but `keep`; returns how many.
+    pub fn remove_sign_ins(
+        &self,
+        user_key: &str,
+        only: Option<&str>,
+        keep: Option<&str>,
+    ) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM sign_ins WHERE user_key = ?1
+               AND (?2 IS NULL OR id = ?2)
+               AND (?3 IS NULL OR id != ?3)",
+            params![user_key, only, keep],
+        )?)
     }
 
     /// Stores the locked Master Key, replacing any stored before.

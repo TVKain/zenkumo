@@ -22,11 +22,13 @@ pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
-pub use drive::devices::{DeviceToken, LockedDrive, SetupCode};
 pub use drive::in_steps::{Progress, RemovalInProgress, RepairInProgress, ScrubInProgress};
 pub use drive::pinned::PinnedFile;
 pub use drive::put::PutInProgress;
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
+pub use drive::users::{
+    LockedDrive, MIN_PASSWORD_CHARS, Role, SetupCode, SignIn, SignInSecret, SignedIn,
+};
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, LastScrub, Removal,
     RemovalReport, RepairReport, ReplicationFactor, ScrubReport, Stat,

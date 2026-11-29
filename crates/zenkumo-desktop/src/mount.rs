@@ -1,7 +1,7 @@
 //! Opening the Virtual Drive in the OS's file manager, with the OS's own
 //! WebDAV client: `net use` on Windows, `gio mount` on Linux, Finder's
 //! Connect to Server on macOS. The Instance serves WebDAV at `/dav/` and
-//! takes the Device Token as the Basic auth password; the user name is not
+//! takes the Sign-in secret as the Basic auth password; the user name is not
 //! checked.
 
 use std::io::Write;
@@ -32,7 +32,7 @@ impl Os {
         }
     }
 
-    /// Whether the user types the Device Token into the OS's own prompt,
+    /// Whether the user types the Sign-in secret into the OS's own prompt,
     /// so the app puts it on the clipboard first.
     #[must_use]
     pub fn asks_for_the_token(self) -> bool {
@@ -217,7 +217,7 @@ pub enum MountError {
     Failed(String),
     /// Windows' WebDAV client sends a password only over HTTPS unless told
     /// otherwise ([`ALLOW_BASIC_AUTH`]), so it never gives a plain-HTTP
-    /// Instance the Device Token, and `net use` says error 67.
+    /// Instance the Sign-in secret, and `net use` says error 67.
     PlainHttpOnWindows,
 }
 
@@ -226,7 +226,7 @@ impl std::fmt::Display for MountError {
         match self {
             Self::Failed(said) => f.write_str(said),
             Self::PlainHttpOnWindows => {
-                f.write_str("Windows sends the Device Token only over HTTPS")
+                f.write_str("Windows sends the Sign-in secret only over HTTPS")
             }
         }
     }

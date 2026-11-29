@@ -236,7 +236,7 @@ fn changes_made_before_an_unclean_stop_reach_a_snapshot_once_running_again() {
     }
     let discord = FakeDiscord::start();
     let tmp = TempDir::new().unwrap();
-    let token = common::drive_with_a_device(&tmp);
+    let token = common::drive_with_an_owner(&tmp);
     ok(
         &tmp,
         &discord,
@@ -249,7 +249,7 @@ fn changes_made_before_an_unclean_stop_reach_a_snapshot_once_running_again() {
             &["--listen", "127.0.0.1:0"],
             &[("ZENKUMO_DISCORD_API", Path::new(&api))],
         );
-        common::on_a_device(&tmp, &instance.url, &token, "pw")
+        common::signed_in(&tmp, &instance.url, &token, "pw")
             .arg("unlock")
             .assert()
             .success();

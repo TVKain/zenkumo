@@ -162,7 +162,7 @@ fn looking_at_a_locked_or_absent_instance_says_so() {
 
     let nowhere = zenkumo_instance::Client::new(
         "http://127.0.0.1:1",
-        zenkumo_core::DeviceToken::new("t"),
+        zenkumo_core::SignInSecret::new("t"),
         false,
     )
     .unwrap();

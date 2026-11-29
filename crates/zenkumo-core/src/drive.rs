@@ -1,12 +1,12 @@
 //! The Virtual Drive: Put, Get, List, Move and Delete over Storage Accounts.
 
 pub mod accounts;
-pub mod devices;
 pub mod in_steps;
 pub mod passphrase;
 pub mod pinned;
 pub mod put;
 pub mod snapshots;
+pub mod users;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};

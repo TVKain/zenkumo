@@ -1,9 +1,9 @@
-//! Administering a served drive from a Device: every administration command
+//! Administering a served drive from a signed-in machine: every administration command
 //! gives the same result on the Instance as on a drive at hand (#52).
 
 mod common;
 
-use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use common::{Instance, drive_with_an_owner, on_the_box, signed_in};
 use tempfile::TempDir;
 
 /// What a command printed, and whether it worked.
@@ -25,9 +25,9 @@ impl Outcome {
     }
 }
 
-/// A drive with one Device, two Storage Accounts and a file on it.
+/// A drive with its Owner signed in on one machine, two Storage Accounts and a file on it.
 fn drive_with_a_file(tmp: &TempDir) -> String {
-    let token = drive_with_a_device(tmp);
+    let token = drive_with_an_owner(tmp);
     for (name, path) in [("disk", "blobs-a"), ("spare", "blobs-b")] {
         on_the_box(tmp)
             .args(["account", "add", name, "local-dir", "--path", path])
@@ -82,7 +82,7 @@ fn every_administration_command_gives_the_same_result_on_the_instance_as_locally
     let served = TempDir::new().unwrap();
     let token = drive_with_a_file(&served);
     let instance = Instance::start(&served);
-    on_a_device(&served, &instance.url, &token, "pw")
+    signed_in(&served, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
@@ -94,7 +94,7 @@ fn every_administration_command_gives_the_same_result_on_the_instance_as_locally
                 .args(*args),
         );
         let remote = Outcome::of(
-            on_a_device(&served, &instance.url, &token, "pw")
+            signed_in(&served, &instance.url, &token, "pw")
                 .env("ZENKUMO_NEW_PASSPHRASE", "new pw")
                 .args(*args),
         );
@@ -111,19 +111,19 @@ fn every_administration_command_gives_the_same_result_on_the_instance_as_locally
 }
 
 #[test]
-fn a_login_entered_on_a_device_is_used_on_the_instance_and_kept_only_there() {
+fn a_login_entered_signed_in_is_used_on_the_instance_and_kept_only_there() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
-    on_a_device(&tmp, &instance.url, &token, "pw")
+    signed_in(&tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
 
-    // The Device runs somewhere else; the folder is the Instance's.
+    // The signed-in machine runs somewhere else; the folder is the Instance's.
     let device = tmp.path().join("device");
     std::fs::create_dir(&device).unwrap();
-    on_a_device(&tmp, &instance.url, &token, "pw")
+    signed_in(&tmp, &instance.url, &token, "pw")
         .current_dir(&device)
         .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
         .assert()
@@ -139,12 +139,12 @@ fn the_instance_refuses_a_passphrase_change_without_the_current_one() {
     let served = TempDir::new().unwrap();
     let token = drive_with_a_file(&served);
     let instance = Instance::start(&served);
-    on_a_device(&served, &instance.url, &token, "pw")
+    signed_in(&served, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
 
-    on_a_device(&served, &instance.url, &token, "guessed")
+    signed_in(&served, &instance.url, &token, "guessed")
         .env("ZENKUMO_NEW_PASSPHRASE", "taken over")
         .args(["passphrase", "change"])
         .assert()

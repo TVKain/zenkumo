@@ -1,5 +1,5 @@
 //! What the app remembers between launches: which Instance, in a settings
-//! file, and this Device's Device Token, in the OS keychain only (ADR 0012).
+//! file, and this computer's Sign-in secret, in the OS keychain only (ADR 0012).
 
 use std::fs;
 use std::io;
@@ -7,13 +7,13 @@ use std::path::PathBuf;
 
 use crate::sign_in::InstanceAddress;
 
-/// The keychain entry the Device Token is kept under.
+/// The keychain entry the Sign-in secret is kept under.
 const SERVICE: &str = "Zenkumo";
-const ACCOUNT: &str = "Device Token";
+const ACCOUNT: &str = "Sign-in";
 
-/// Where this Device's Device Token is kept.
+/// Where this computer's Sign-in secret is kept.
 pub trait TokenStore {
-    /// The Device Token, if one is kept.
+    /// The Sign-in secret, if one is kept.
     fn get(&self) -> Option<String>;
     /// Keeps `token`; an error says why it could not be.
     fn set(&self, token: &str) -> Result<(), String>;
@@ -71,8 +71,8 @@ fn set_default_store() -> Result<(), String> {
     Ok(())
 }
 
-/// No keychain: the Device Token lasts only while the app runs, and is
-/// asked for at the next launch.
+/// No keychain: the Sign-in secret lasts only while the app runs, and
+/// the app signs in again at the next launch.
 #[derive(Default)]
 pub struct ForThisRun(std::cell::RefCell<Option<String>>);
 
@@ -130,12 +130,12 @@ impl Settings {
     }
 }
 
-/// The remembered sign-in: the Instance, and the Device Token if this
+/// The remembered sign-in: the Instance, and the Sign-in secret if this
 /// computer can keep one.
 pub struct Remembered {
     pub settings: Settings,
     pub tokens: Box<dyn TokenStore>,
-    /// Why the Device Token cannot be kept, when there is no keychain.
+    /// Why the Sign-in secret cannot be kept, when there is no keychain.
     pub no_keychain: Option<String>,
 }
 
@@ -160,7 +160,7 @@ impl Remembered {
         }
     }
 
-    /// Forgets the Instance and the Device Token: signing out.
+    /// Forgets the Instance and the Sign-in secret: signing out.
     pub fn forget(&self) {
         self.settings.forget();
         self.tokens.forget();

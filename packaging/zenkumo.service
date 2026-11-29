@@ -3,11 +3,11 @@
 #
 #   sudo useradd --system --home-dir /var/lib/zenkumo zenkumo
 #   sudo -u zenkumo ZENKUMO_HOME=/var/lib/zenkumo zenkumo init
-#   sudo -u zenkumo ZENKUMO_HOME=/var/lib/zenkumo zenkumo device add laptop
 #   sudo systemctl enable --now zenkumo
 #
-# It starts locked after every restart; unlock it from a Device with
-# `zenkumo unlock`. It listens on localhost: reach it through a TLS reverse
+# Its first start logs a one-time Setup Code (journalctl -u zenkumo): make
+# its Owner with it from the desktop app. It starts locked after every
+# restart; unlock it from the desktop app or with `zenkumo unlock`. It listens on localhost: reach it through a TLS reverse
 # proxy or a private network such as Tailscale.
 
 [Unit]

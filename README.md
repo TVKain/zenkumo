@@ -2,7 +2,7 @@
 
 A single-user, self-hosted cloud aggregator. It pools many storage accounts, across different cloud platforms, into one Virtual Drive, keeping Replicas of each file on several of them so that losing any one account loses no data. The Instance encrypts every file before any of it reaches a storage account.
 
-A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive over WebDAV. Your other computers are **Devices**: each reaches the Instance with its own revocable Device Token, from the `zenkumo` command line or the desktop app. The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
+A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive over WebDAV. You reach it from any computer, with the `zenkumo` command line or the desktop app, by signing in with your name and **Password**. Each computer's **Sign-in** can be signed out on its own. The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Install
 
@@ -25,10 +25,7 @@ sha256sum --ignore-missing -c SHA256SUMS
 
 ### The desktop app
 
-The desktop app is a Device. It needs the Instance's address, and one of:
-
-- **A Setup Code,** for a new Instance's first Device. The Instance prints it at startup, in its log (`docker compose logs zenkumo`), and it works once.
-- **A Device Token,** for every Device after that. Make one on the Devices page of a Device that's already signed in, or with `zenkumo device add <name>` on the Instance.
+The desktop app signs in with the Instance's address, your name and your Password. On a new Instance, the first sign-in also takes the **Setup Code** the Instance prints at startup, in its log (`docker compose logs zenkumo`): it makes you the Owner, with the name and Password you chose, and works once.
 
 The builds are **not signed** yet (#136), so each OS warns about them the first time:
 
@@ -41,7 +38,7 @@ The builds are **not signed** yet (#136), so each OS warns about them the first 
   ./zenkumo-desktop-*.AppImage
   ```
 
-  It needs Vulkan, `libxkbcommon-x11` and FUSE. On Debian or Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 fuse3`. Without FUSE, run it with `--appimage-extract-and-run`. The Device Token is kept in the Secret Service keyring, such as GNOME Keyring or KWallet.
+  It needs Vulkan, `libxkbcommon-x11` and FUSE. On Debian or Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 fuse3`. Without FUSE, run it with `--appimage-extract-and-run`. The Sign-in is kept in the Secret Service keyring, such as GNOME Keyring or KWallet.
 
 Closing the window leaves the app in the tray, where it says how the Instance is and tells you when a Storage Account becomes Unavailable, the Instance can't be reached for over a minute, or a Scrub finds problems. Quit it from the tray's menu. Settings → Start at login starts it in the tray when you log in. On GNOME the tray needs the AppIndicator extension; without a tray, closing the window quits the app as before.
 

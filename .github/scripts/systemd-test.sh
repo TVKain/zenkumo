@@ -3,7 +3,7 @@
 #
 #   - systemd-analyze verify finds nothing wrong with it;
 #   - it starts the Instance locked, as the zenkumo user;
-#   - a Device unlocks it, and puts and gets a file over WebDAV, so the
+#   - its Owner is made with the Setup Code it logs, and unlocks it, and puts and gets a file over WebDAV, so the
 #     hardening leaves the Instance everything it needs;
 #   - systemctl stop stores the pending Catalog Snapshot, which restores
 #     the drive.
@@ -12,6 +12,7 @@
 # Installs the binary, the unit and a zenkumo user; for a throwaway machine
 # such as a CI runner.
 set -euo pipefail
+. "$(dirname "$(realpath "$0")")/owner.sh"
 
 [ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 1; }
 here=$(dirname "$(realpath "$0")")
@@ -19,7 +20,7 @@ unit=$here/../../packaging/zenkumo.service
 home=/var/lib/zenkumo
 url=http://127.0.0.1:7878
 work=$(mktemp -d)
-mkdir "$work/device"
+mkdir "$work/laptop"
 
 cleanup() {
   systemctl stop zenkumo 2>/dev/null || true
@@ -30,9 +31,9 @@ trap cleanup EXIT
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; journalctl -u zenkumo --no-pager -n 50 >&2; exit 1; }
 as_zenkumo() { runuser -u zenkumo -- env ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE=pw zenkumo "$@"; }
-on_a_device() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_DEVICE_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
-    HOME="$work/device" zenkumo "$@"
+signed_in() {
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+    HOME="$work/laptop" zenkumo "$@"
 }
 dav() { curl -sS -u "laptop:$token" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }
 
@@ -47,12 +48,10 @@ systemd-analyze verify /etc/systemd/system/zenkumo.service 2> "$work/verify" ||
 if grep zenkumo "$work/verify"; then fail "systemd-analyze verify warns about the unit"; fi
 systemctl daemon-reload
 
-step "init, a Storage Account in the home and a Device"
+step "init and a Storage Account in the home"
 as_zenkumo init --replication-factor 1 >/dev/null
 # ProtectSystem=strict: the Instance may write only in its home.
 as_zenkumo account add disk local-dir --path $home/blobs >/dev/null
-token=$(as_zenkumo device add laptop | sed -n 's/^Device Token: //p')
-[ -n "$token" ] || fail "no Device Token"
 
 step "it starts locked, as the zenkumo user"
 since=$(date '+%Y-%m-%d %H:%M:%S')
@@ -64,9 +63,10 @@ done
 journalctl -u zenkumo --since "$since" --no-pager | grep -q "Listening on" || fail "the Instance did not start"
 [ "$(ps -o user= -p "$(systemctl show -p MainPID --value zenkumo)")" = zenkumo ] || fail "not running as zenkumo"
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
+token=$(make_owner "$url" journalctl -u zenkumo --since "$since" --no-pager) || fail "making the Owner"
 
-step "a Device unlocks it, and puts and gets a file over WebDAV"
-on_a_device unlock >/dev/null
+step "the Owner unlocks it, and puts and gets a file over WebDAV"
+signed_in unlock >/dev/null
 [ "$(dav -T - "$url/dav/notes.txt" <<< "buy milk")" = 201 ] || fail "PUT"
 [ "$(out=$work/got dav "$url/dav/notes.txt")" = 200 ] || fail "GET"
 [ "$(cat "$work/got")" = "buy milk" ] || fail "GET gave: $(cat "$work/got")"

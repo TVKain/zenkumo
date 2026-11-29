@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Runs the Instance image the way it is deployed, with the zenkumo binary
-# on the Device side, and checks what a user relies on (#45):
+# on a signed-in machine, and checks what a user relies on (#45):
 #
-#   - init, a Storage Account and a Device, in the volume, as uid 10001;
-#   - it starts locked, and refuses an unknown Device;
-#   - a Device unlocks it, and puts and gets a file over WebDAV;
+#   - init and a Storage Account in the volume, as uid 10001;
+#   - it starts locked, makes its Owner with the Setup Code it logs, and
+#     refuses a machine that never signed in;
+#   - the Owner unlocks it, and puts and gets a file over WebDAV;
 #   - an upload of several Chunks is kept in the volume while it arrives,
 #     since the container's own disk is read-only;
 #   - restarted, it is locked again, and still has the file once unlocked;
 #   - behind a TLS reverse proxy (Caddy), remote admin and WebDAV work,
-#     and a Device refuses the proxy until it trusts its certificate;
+#     and the CLI refuses the proxy until it trusts its certificate;
 #   - stopped, it leaves a Catalog Snapshot that restores the drive.
 #
 # Usage: image-test.sh IMAGE ZENKUMO_BINARY
 set -euo pipefail
+. "$(dirname "$(realpath "$0")")/owner.sh"
 
 image=$1
 zenkumo=$(realpath "$2")
@@ -36,8 +38,8 @@ trap cleanup EXIT
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; [ -n "$(docker ps -aq -f name="^$name$")" ] && docker logs "$name" >&2; exit 1; }
 on_the_box() { docker run --rm -e ZENKUMO_PASSPHRASE=pw -v "$volume:/data" "$image" "$@"; }
-on_a_device() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_DEVICE_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+signed_in() {
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
     HOME="$(mktemp -d)" "$zenkumo" "$@"
 }
 dav() { curl -sS -u "laptop:$token" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }
@@ -54,24 +56,23 @@ start() {
 
 docker network create "$name" >/dev/null
 
-step "init, a Storage Account and a Device, in the volume"
+step "init and a Storage Account, in the volume"
 on_the_box init --replication-factor 1 >/dev/null
 on_the_box account add disk local-dir --path /data/blobs >/dev/null
-token=$(on_the_box device add laptop | sed -n 's/^Device Token: //p')
-[ -n "$token" ] || fail "no Device Token"
 
-step "it starts locked, as uid 10001, and refuses an unknown Device"
+step "it starts locked, as uid 10001, makes its Owner, and refuses a stranger"
 start
+token=$(make_owner "$url" docker logs "$name") || fail "making the Owner"
 [ "$(docker exec "$name" id -u)" = 10001 ] || fail "not running as uid 10001"
-[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/api/status")" = 401 ] || fail "an unknown Device was served"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/api/status")" = 401 ] || fail "a stranger was served"
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
 
-step "a Device unlocks it, and puts and gets a file over WebDAV"
-on_a_device unlock >/dev/null
+step "the Owner unlocks it, and puts and gets a file over WebDAV"
+signed_in unlock >/dev/null
 [ "$(dav -T - "$url/dav/notes.txt" <<< "remember the milk")" = 201 ] || fail "PUT"
 got=$(curl -sS -u "laptop:$token" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "GET gave: $got"
-on_a_device status | grep -q "Under-replicated files: 0" || fail "status"
+signed_in status | grep -q "Under-replicated files: 0" || fail "status"
 
 step "an upload of several Chunks is kept in the volume while it arrives"
 big=$(mktemp)
@@ -85,7 +86,7 @@ step "restarted, it is locked again, and still has the file once unlocked"
 docker restart "$name" >/dev/null
 for _ in $(seq 50); do [ "$(dav "$url/dav/")" != 000 ] && break; sleep 0.2; done
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked after a restart"
-on_a_device unlock >/dev/null
+signed_in unlock >/dev/null
 got=$(curl -sS -u "laptop:$token" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "after a restart GET gave: $got"
 
@@ -101,11 +102,11 @@ for _ in $(seq 100); do
 done
 curl -s -o /dev/null --cacert "$root" "https://localhost:$tls_port/" || fail "Caddy did not start"
 tls=https://localhost:$tls_port
-# Until the Device trusts Caddy's CA, it will not send its Device Token there.
-if said=$(url=$tls on_a_device status 2>&1); then fail "a Device trusted an unknown certificate"; fi
-grep -q "a certificate this Device trusts" <<< "$said" || fail "an untrusted certificate gave: $said"
+# Until the machine trusts Caddy's CA, it will not send its Sign-in secret there.
+if said=$(url=$tls signed_in status 2>&1); then fail "the CLI trusted an unknown certificate"; fi
+grep -q "a certificate this machine trusts" <<< "$said" || fail "an untrusted certificate gave: $said"
 # Trusted the way the system's CA bundle is, it works through the proxy.
-through_tls() { url=$tls SSL_CERT_FILE=$root on_a_device "$@"; }
+through_tls() { url=$tls SSL_CERT_FILE=$root signed_in "$@"; }
 through_tls status | grep -q "Under-replicated files: 0" || fail "status through TLS"
 through_tls account ls | grep -q "^disk" || fail "account ls through TLS"
 tls_dav() { curl -sS --cacert "$root" -u "laptop:$token" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }

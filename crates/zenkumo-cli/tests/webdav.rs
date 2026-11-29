@@ -1,4 +1,4 @@
-//! Devices reaching the Virtual Drive over WebDAV, through `zenkumo serve` (#49).
+//! Signed-in machines reaching the Virtual Drive over WebDAV, through `zenkumo serve` (#49).
 
 mod common;
 
@@ -8,12 +8,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use common::{Instance, drive_with_an_owner, on_the_box, signed_in};
 use tempfile::TempDir;
 use ureq::Agent;
 use ureq::http::{Request, Response};
 
-/// A WebDAV client on a Device, signing in with `token`.
+/// A WebDAV client on a signed-in machine, signing in with `token`.
 struct Dav {
     agent: Agent,
     root: String,
@@ -27,7 +27,7 @@ impl Dav {
             .allow_non_standard_methods(true)
             .build()
             .into();
-        // WebDAV clients sign in with Basic auth; the Device Token is the password.
+        // WebDAV clients sign in with Basic auth; the Sign-in secret is the password.
         let authorization = token.map(|t| {
             let pair = format!("laptop:{t}");
             format!(
@@ -199,10 +199,10 @@ impl Reply {
     }
 }
 
-/// A drive with one Device and, if `storage`, somewhere to keep Chunks;
-/// served and unlocked. Returns the Instance and the Device Token.
+/// A drive with its Owner signed in on one machine and, if `storage`, somewhere to keep Chunks;
+/// served and unlocked. Returns the Instance and the Sign-in secret.
 fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
-    let token = drive_with_a_device(tmp);
+    let token = drive_with_an_owner(tmp);
     if storage {
         on_the_box(tmp)
             .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
@@ -210,7 +210,7 @@ fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
             .success();
     }
     let instance = Instance::start(tmp);
-    on_a_device(tmp, &instance.url, &token, "pw")
+    signed_in(tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
@@ -218,7 +218,7 @@ fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
 }
 
 #[test]
-fn a_device_puts_gets_lists_moves_and_deletes_over_webdav() {
+fn a_signed_in_machine_puts_gets_lists_moves_and_deletes_over_webdav() {
     let tmp = TempDir::new().unwrap();
     let (instance, token) = unlocked_instance(&tmp, true);
     let dav = Dav::new(&instance, Some(&token));
@@ -415,9 +415,9 @@ fn a_put_that_cannot_be_fully_replicated_fails_and_leaves_no_file() {
 }
 
 #[test]
-fn webdav_needs_a_device_token_of_this_instance_and_an_unlocked_drive() {
+fn webdav_needs_a_sign_in_of_this_instance_and_an_unlocked_drive() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
 
     for dav in [
@@ -426,7 +426,7 @@ fn webdav_needs_a_device_token_of_this_instance_and_an_unlocked_drive() {
     ] {
         let reply = dav.get("/");
         assert_eq!(reply.status, 401);
-        // So a WebDAV client knows to ask for the Device Token.
+        // So a WebDAV client knows to ask for the Sign-in secret.
         assert!(
             reply
                 .header("WWW-Authenticate")
@@ -479,7 +479,7 @@ fn pattern(seed: usize, len: usize) -> Vec<u8> {
 const BIG: usize = 20 * 1024 * 1024;
 
 #[test]
-fn two_devices_putting_different_files_at_once_both_succeed() {
+fn two_machines_putting_different_files_at_once_both_succeed() {
     let tmp = TempDir::new().unwrap();
     let (instance, token) = unlocked_instance(&tmp, true);
     std::thread::scope(|s| {
@@ -500,7 +500,7 @@ fn two_devices_putting_different_files_at_once_both_succeed() {
 }
 
 #[test]
-fn two_devices_putting_one_path_at_once_leave_one_whole_file_and_no_extra_chunks() {
+fn two_machines_putting_one_path_at_once_leave_one_whole_file_and_no_extra_chunks() {
     let tmp = TempDir::new().unwrap();
     let (instance, token) = unlocked_instance(&tmp, true);
     std::thread::scope(|s| {
@@ -524,7 +524,7 @@ fn two_devices_putting_one_path_at_once_leave_one_whole_file_and_no_extra_chunks
 #[test]
 fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replicated() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     for (name, path) in [("disk", "blobs"), ("spare", "spare")] {
         on_the_box(&tmp)
             .args(["account", "add", name, "local-dir", "--path", path])
@@ -532,7 +532,7 @@ fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replica
             .success();
     }
     let instance = Instance::start(&tmp);
-    let device = || on_a_device(&tmp, &instance.url, &token, "pw");
+    let device = || signed_in(&tmp, &instance.url, &token, "pw");
     device().arg("unlock").assert().success();
     let files: Vec<(String, Vec<u8>)> = (0..6)
         .map(|i| (format!("/f{i}.bin"), pattern(i, 9 * 1024 * 1024)))

@@ -1,4 +1,4 @@
-//! What a Device sees when the Instance can't be reached, or the URL is
+//! What a machine sees when the Instance can't be reached, or the URL is
 //! wrong (#79): a clear message, at once, rather than a hang. Timeouts are
 //! tested on the client itself, with short ones.
 
@@ -9,18 +9,18 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
-use common::{on_a_device, zenkumo};
+use common::{signed_in, zenkumo};
 use predicates::prelude::*;
 use predicates::str::contains;
 use tempfile::TempDir;
 
-/// The CLI on a Device with no Device Token at hand: a run that gets as
+/// The CLI on a machine with no Sign-in secret at hand: a run that gets as
 /// far as needing one fails, since there is no terminal to ask on.
 fn without_a_token(tmp: &TempDir, url: &str) -> assert_cmd::Command {
     let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
         .env("ZENKUMO_INSTANCE", url)
-        .env_remove("ZENKUMO_DEVICE_TOKEN")
+        .env_remove("ZENKUMO_TOKEN")
         .env_remove("ZENKUMO_ALLOW_PLAIN_HTTP")
         .current_dir(tmp.path());
     cmd
@@ -35,7 +35,7 @@ fn an_instance_that_is_not_running_is_reported_at_once() {
         .local_addr()
         .unwrap()
         .port();
-    on_a_device(&tmp, &format!("http://127.0.0.1:{port}"), "token", "pw")
+    signed_in(&tmp, &format!("http://127.0.0.1:{port}"), "token", "pw")
         .arg("status")
         .timeout(Duration::from_secs(20))
         .assert()
@@ -65,7 +65,7 @@ fn a_server_that_is_not_an_instance_is_reported_as_the_wrong_url() {
             .unwrap();
         }
     });
-    on_a_device(&tmp, &url, "token", "pw")
+    signed_in(&tmp, &url, "token", "pw")
         .arg("status")
         .timeout(Duration::from_secs(20))
         .assert()
@@ -78,7 +78,7 @@ fn a_server_that_is_not_an_instance_is_reported_as_the_wrong_url() {
 }
 
 #[test]
-fn a_url_with_no_scheme_is_refused_before_the_device_token_is_asked_for() {
+fn a_url_with_no_scheme_is_refused_before_the_sign_in_secret_is_asked_for() {
     let tmp = TempDir::new().unwrap();
     without_a_token(&tmp, "zenkumo.example.com:7878")
         .arg("status")
@@ -87,7 +87,7 @@ fn a_url_with_no_scheme_is_refused_before_the_device_token_is_asked_for() {
         .stderr(contains(
             "`zenkumo.example.com:7878` is not the URL of an Instance",
         ))
-        .stderr(contains("Device Token").not());
+        .stderr(contains("Sign-in secret").not());
 }
 
 #[test]
@@ -101,11 +101,11 @@ fn plain_http_to_another_machine_is_refused_unless_allowed() {
         .assert()
         .failure()
         .stderr(contains(format!(
-            "{url} is plain HTTP to another machine, so the Device Token and Passphrase would cross the network unprotected"
+            "{url} is plain HTTP to another machine, so the Sign-in secret, Password and Passphrase would cross the network unprotected"
         )))
         .stderr(contains("--allow-plain-http"))
-        .stderr(contains("Device Token:").not());
-    // Allowed, it gets as far as needing the Device Token, and with no
+        .stderr(contains("Sign-in secret:").not());
+    // Allowed, it gets as far as needing the Sign-in secret, and with no
     // terminal to ask on says so at once, rather than wait (#101).
     for allowed in [
         without_a_token(&tmp, url).args(["--allow-plain-http", "status"]),
@@ -119,7 +119,7 @@ fn plain_http_to_another_machine_is_refused_unless_allowed() {
             .failure()
             .stderr(contains("plain HTTP").not())
             .stderr(contains(
-                "the Device Token is needed and there is no terminal to ask for it on; set ZENKUMO_DEVICE_TOKEN",
+                "the Sign-in secret is needed and there is no terminal to ask for it on; set ZENKUMO_TOKEN",
             ));
     }
 }
