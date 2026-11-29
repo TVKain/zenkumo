@@ -36,6 +36,22 @@ fn init_put_ls_get_mv_rm_end_to_end() {
 }
 
 #[test]
+fn a_folder_account_given_no_path_is_kept_in_the_instances_home() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+
+    ok(&["init", "--replication-factor", "1"]);
+    ok(&["account", "add", "disk", "local-dir"]);
+    ok(&["put", "hello.txt", "/hello.txt"]);
+
+    let storage = tmp.path().join("home").join("storage");
+    let folders: Vec<_> = std::fs::read_dir(&storage).unwrap().collect();
+    assert_eq!(folders.len(), 1, "one folder, for the one account");
+    ok(&["get", "/hello.txt", "-"]).stdout("hello");
+}
+
+#[test]
 fn wrong_passphrase_fails_with_a_clear_message() {
     let tmp = TempDir::new().unwrap();
     zenkumo(&tmp, "right")
@@ -125,7 +141,8 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
         "--reserve",
         "0",
     ]);
-    ok(&["account", "ls"]).stdout(contains("main").and(contains("unlimited")));
+    // No cap: the folder's Room is its disk's, less the automatic Reserve.
+    ok(&["account", "ls"]).stdout(contains("main").and(contains("unlimited").not()));
     ok(&["rm", "/hello.txt"]);
     ok(&["account", "rm", "main"]);
     assert_eq!(

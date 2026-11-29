@@ -73,10 +73,72 @@ fn added_storage_accounts_are_listed_with_their_settings() {
     assert_eq!(b.room, Some(100_000_000));
     assert_eq!(b.used_bytes, 0);
     assert_eq!(b.replicas, 0);
-    assert_eq!(
-        accounts[0].room, None,
-        "no Capacity Cap on local-dir means unlimited"
+    let room = accounts[0]
+        .room
+        .expect("a folder's Room is bounded by its disk");
+    assert!(room > 0, "the disk has room for the folder");
+}
+
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn a_folder_account_given_no_folder_is_kept_in_the_drives_own_folder() {
+    let f = Fixture::new();
+    let home = f.path("home");
+    let mut drive = new_drive(&home);
+
+    drive
+        .add_storage_account(NewStorageAccount::own_folder("disk"), Takeover::Refuse)
+        .unwrap();
+    drive.put("/a.txt", &b"kept here"[..]).unwrap();
+
+    let disk = &drive.storage_accounts().unwrap()[0];
+    let folder = disk
+        .folder
+        .clone()
+        .expect("a folder account says where it is");
+    assert_eq!(folder.parent(), Some(home.join("storage").as_path()));
+    assert!(
+        files_under(&folder).iter().any(|p| !p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("zenkumo-")),
+        "the Replica is in that folder"
     );
+    assert_eq!(get(&reopen_dropping(drive, &home), "/a.txt"), b"kept here");
+}
+
+fn reopen_dropping(drive: Drive, home: &Path) -> Drive {
+    drop(drive);
+    reopen(home)
+}
+
+#[test]
+fn a_folder_account_with_no_reserve_keeps_some_of_its_disk_free() {
+    let f = Fixture::new();
+    let mut drive = new_drive(&f.path("home"));
+    drive
+        .add_storage_account(NewStorageAccount::own_folder("disk"), Takeover::Refuse)
+        .unwrap();
+
+    let disk = &drive.storage_accounts().unwrap()[0];
+    assert!(
+        disk.reserve >= 2 * GIB,
+        "at least 2 GiB, said {}",
+        disk.reserve
+    );
+}
+
+#[test]
+fn a_reserve_set_by_hand_wins_over_the_automatic_one() {
+    let f = Fixture::new();
+    let mut drive = new_drive(&f.path("home"));
+    drive
+        .add_storage_account(local("disk", &f.path("d")).reserve(5_000), Takeover::Refuse)
+        .unwrap();
+
+    assert_eq!(drive.storage_accounts().unwrap()[0].reserve, 5_000);
 }
 
 fn reopen(home: &Path) -> Drive {
@@ -312,7 +374,7 @@ fn editing_changes_settings_and_survives_reopening() {
     let a = &reopen(&home).storage_accounts().unwrap()[0];
     assert_eq!(a.name, "renamed");
     assert_eq!(a.capacity_cap, None);
-    assert_eq!(a.room, None);
+    assert!(a.room.is_some(), "no cap: bounded by the disk alone");
     assert_eq!(a.reserve, 42);
 }
 

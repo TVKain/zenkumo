@@ -13,17 +13,30 @@ use crate::{Error, Result};
 /// A Storage Account to add to the Virtual Drive.
 pub struct NewStorageAccount {
     name: String,
-    login: Login,
+    /// `None`: a folder the Drive picks in its own home.
+    login: Option<Login>,
     capacity_cap: Option<u64>,
     reserve: u64,
 }
 
 impl NewStorageAccount {
-    /// No Capacity Cap and no Reserve, until set.
+    /// No Capacity Cap, and the automatic Reserve, until set.
     pub fn new(name: impl Into<String>, login: Login) -> Self {
         Self {
             name: name.into(),
-            login,
+            login: Some(login),
+            capacity_cap: None,
+            reserve: 0,
+        }
+    }
+
+    /// A folder the Drive picks, under `storage/` in its home and named
+    /// after the account's uid: always the Instance's to write, and never
+    /// moved by a rename.
+    pub fn own_folder(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            login: None,
             capacity_cap: None,
             reserve: 0,
         }
@@ -35,11 +48,22 @@ impl NewStorageAccount {
         self
     }
 
+    /// 0 is the automatic Reserve: on a disk, the larger of a tenth of it and
+    /// 2 GiB.
     #[must_use]
     pub fn reserve(mut self, bytes: u64) -> Self {
         self.reserve = bytes;
         self
     }
+}
+
+/// The Reserve of an account whose own is 0: on a disk of `disk_size`
+/// bytes, the larger of a tenth of it and 2 GiB, so Replicas never fill
+/// the disk; nothing where the Provider has no disk to fill.
+#[must_use]
+pub(crate) fn automatic_reserve(disk_size: Option<u64>) -> u64 {
+    const FLOOR: u64 = 2 << 30;
+    disk_size.map_or(0, |size| (size / 10).max(FLOOR))
 }
 
 /// Whether adding a Storage Account owned by another Zenkumo Instance may
@@ -108,9 +132,12 @@ pub struct StorageAccountInfo {
     pub used_bytes: u64,
     pub replicas: u64,
     pub capacity_cap: Option<u64>,
+    /// The Reserve in force: the account's own, or the automatic one.
     pub reserve: u64,
     /// `None` means unlimited.
     pub room: Option<u64>,
+    /// Where a local-dir account keeps its Replicas.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -186,9 +213,13 @@ impl StorageAccount {
 
     /// Room right now: the Provider's free space is read live, never cached.
     pub(super) fn live_room(&self, used: u64) -> LiveRoom {
-        match self.provider().and_then(Provider::free_space) {
-            Ok(free_space) => LiveRoom {
-                room: self.room(used, free_space),
+        let space = self.provider().and_then(|p| {
+            let reserve = self.reserve()?;
+            Ok((p.free_space()?, reserve))
+        });
+        match space {
+            Ok((free_space, reserve)) => LiveRoom {
+                room: room(self.settings.capacity_cap, used, free_space, reserve),
                 unreadable: None,
             },
             // An account that cannot report its free space takes nothing.
@@ -199,15 +230,20 @@ impl StorageAccount {
         }
     }
 
-    /// How many more bytes may be placed here, given what Zenkumo already
-    /// stores and the Provider's free space; `None` means unlimited.
-    pub(super) fn room(&self, used: u64, free_space: Option<u64>) -> Option<u64> {
-        room(
-            self.settings.capacity_cap,
-            used,
-            free_space,
-            self.settings.reserve,
-        )
+    /// The Reserve in force: the account's own, or else the automatic one
+    /// for its Provider's disk.
+    fn reserve(&self) -> Result<u64, ProviderError> {
+        if self.settings.reserve > 0 {
+            return Ok(self.settings.reserve);
+        }
+        Ok(automatic_reserve(self.provider()?.disk_size()?))
+    }
+
+    fn folder(&self) -> Option<std::path::PathBuf> {
+        match &self.settings.login {
+            Login::LocalDir { path } => Some(path.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -285,7 +321,14 @@ impl Drive {
         if self.storage_account_named(&account.name).is_some() {
             return Err(Error::StorageAccountExists(account.name));
         }
-        let login = account.login.absolutise()?;
+        let uid = random_id();
+        let login = match account.login {
+            Some(login) => login,
+            None => Login::LocalDir {
+                path: self.home.join("storage").join(&uid),
+            },
+        }
+        .absolutise()?;
         let provider = connect(&login, Connect::CreateIfMissing)?;
         match owner_marker::read(&*provider)? {
             Owner::Nobody => {}
@@ -305,7 +348,6 @@ impl Drive {
             _ if takeover == Takeover::Allow => {}
             _ => return Err(Error::OwnedByAnotherInstance(account.name)),
         }
-        let uid = random_id();
         owner_marker::write(&*provider, &self.instance_id, &uid)?;
         // Narrows the window in which two Instances add the same fresh
         // account at once: whoever wrote last owns it, and the other notices.
@@ -380,8 +422,9 @@ impl Drive {
                     used_bytes: usage.bytes,
                     replicas: usage.replicas,
                     capacity_cap: a.settings.capacity_cap,
-                    reserve: a.settings.reserve,
+                    reserve: a.reserve().unwrap_or(a.settings.reserve),
                     room,
+                    folder: a.folder(),
                 })
             })
             .collect()
@@ -463,9 +506,18 @@ pub(super) struct LiveRoom {
 
 #[cfg(test)]
 mod tests {
-    use super::room;
+    use super::{automatic_reserve, room};
 
     const NONE: Option<u64> = None;
+
+    #[test]
+    fn the_automatic_reserve_is_a_tenth_of_the_disk_but_at_least_2_gib() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(automatic_reserve(Some(1000 * GIB)), 100 * GIB);
+        assert_eq!(automatic_reserve(Some(8 * GIB)), 2 * GIB);
+        assert_eq!(automatic_reserve(Some(20 * GIB)), 2 * GIB);
+        assert_eq!(automatic_reserve(None), 0, "no disk, as on Discord");
+    }
 
     #[test]
     fn room_for_every_combination_of_cap_free_space_and_reserve() {

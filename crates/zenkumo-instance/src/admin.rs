@@ -30,8 +30,11 @@ pub enum Admin {
     },
     AddAccount {
         name: String,
-        login: Login,
+        /// `None`: a folder the Instance picks, in its own home (#185).
+        #[serde(default)]
+        login: Option<Login>,
         cap: Option<u64>,
+        /// 0: the automatic Reserve.
         reserve: u64,
         take_over: bool,
     },
@@ -103,9 +106,13 @@ pub struct Account {
     pub replicas: u64,
     /// `None` means it has none.
     pub capacity_cap: Option<u64>,
+    /// The Reserve in force, set by hand or automatic.
     pub reserve: u64,
     /// `None` means unlimited.
     pub room: Option<u64>,
+    /// Where a folder account keeps its Replicas, on the Instance's machine.
+    #[serde(default)]
+    pub folder: Option<std::path::PathBuf>,
 }
 
 /// Why an administration command failed, with what the user can do about
@@ -209,6 +216,31 @@ pub fn step(drive: &mut Drive, job: Job) -> Result<Step, Failed> {
     })
 }
 
+fn add_account(
+    drive: &mut Drive,
+    name: String,
+    login: Option<Login>,
+    cap: Option<u64>,
+    reserve: u64,
+    take_over: bool,
+) -> Result<Done, Failed> {
+    let mut account = match login {
+        Some(login) => NewStorageAccount::new(name, login),
+        None => NewStorageAccount::own_folder(name),
+    }
+    .reserve(reserve);
+    if let Some(cap) = cap {
+        account = account.capacity_cap(cap);
+    }
+    let rule = if take_over {
+        Takeover::Allow
+    } else {
+        Takeover::Refuse
+    };
+    drive.add_storage_account(account, rule)?;
+    Ok(Done::Changed)
+}
+
 /// Begins `admin` on `drive`: a quick command is done in this one turn.
 pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
     Ok(Step::Done(match admin {
@@ -235,19 +267,7 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
             cap,
             reserve,
             take_over,
-        } => {
-            let mut account = NewStorageAccount::new(name, login).reserve(reserve);
-            if let Some(cap) = cap {
-                account = account.capacity_cap(cap);
-            }
-            let takeover = if take_over {
-                Takeover::Allow
-            } else {
-                Takeover::Refuse
-            };
-            drive.add_storage_account(account, takeover)?;
-            Done::Changed
-        }
+        } => add_account(drive, name, login, cap, reserve, take_over)?,
         Admin::Accounts => Done::Accounts {
             accounts: drive
                 .storage_accounts()?
@@ -261,6 +281,7 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
                     capacity_cap: a.capacity_cap,
                     reserve: a.reserve,
                     room: a.room,
+                    folder: a.folder,
                 })
                 .collect(),
         },

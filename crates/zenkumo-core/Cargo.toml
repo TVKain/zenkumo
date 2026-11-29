@@ -10,6 +10,8 @@ workspace = true
 [dependencies]
 argon2 = "0.6.0"
 blake2 = "0.11.0"
+# A folder's free space and disk size, for its Room and automatic Reserve.
+fs4 = { version = "1.1.0", default-features = false, features = ["sync"] }
 chacha20poly1305 = "0.11.0"
 getrandom = "0.4.3"
 hex = "0.4.3"

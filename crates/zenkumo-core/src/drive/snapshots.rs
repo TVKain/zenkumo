@@ -217,7 +217,7 @@ impl Drive {
             catalog.set_snapshot_owed(false)?;
             drop(catalog);
             fs::rename(&partial, &catalog_file)?;
-            let mut drive = Drive::over(Catalog::open(&catalog_file)?, newest.key)?;
+            let mut drive = Drive::over(home, Catalog::open(&catalog_file)?, newest.key)?;
             drive.snapshot_after_change();
             Ok(drive)
         });
