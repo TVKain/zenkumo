@@ -171,7 +171,9 @@ fn read_all(client: &Client, path: &str) -> Vec<u8> {
 
 #[test]
 fn a_file_is_written_whole_and_a_second_write_replaces_it() {
-    let big: Vec<u8> = (0..9 * 1024 * 1024).map(|i| (i % 249) as u8).collect();
+    let big: Vec<u8> = (0..9 * 1024 * 1024_u32)
+        .map(|i| u8::try_from(i % 249).unwrap())
+        .collect();
     let (_dir, client) = instance_with(&["/Ảnh"], &[]);
 
     client
