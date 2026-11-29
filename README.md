@@ -15,7 +15,7 @@ Every [GitHub Release](https://github.com/TVKain/zenkumo/releases) has these fil
 | `zenkumo-desktop-<version>-aarch64-apple-darwin.dmg` | The desktop app for macOS (Apple Silicon). |
 | `zenkumo-desktop-<version>-x86_64-pc-windows-msvc.zip` | The desktop app for Windows. |
 
-The Instance also ships as a container image, `ghcr.io/tvkain/zenkumo`. To run it under systemd, see [`packaging/zenkumo.service`](packaging/zenkumo.service).
+The Instance also ships as a container image, `ghcr.io/tvkain/zenkumo`; to run it with Docker Compose, see [`packaging/compose.yaml`](packaging/compose.yaml). To run it under systemd, see [`packaging/zenkumo.service`](packaging/zenkumo.service).
 
 Check a download against `SHA256SUMS`:
 
