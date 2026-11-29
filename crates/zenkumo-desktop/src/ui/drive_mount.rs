@@ -27,6 +27,24 @@ pub(super) enum DriveProblem {
     PlainHttpOnWindows,
 }
 
+/// The mounted Virtual Drive, kept app-wide: it stays mounted when the
+/// window closes to the tray, a window opened later shows it, and the
+/// tray's "Open the drive" opens it.
+#[derive(Default)]
+pub struct KeptDrive(Option<Mounted>);
+
+impl gpui_kit::Global for KeptDrive {}
+
+/// The Virtual Drive this app mounted, if it is mounted.
+#[must_use]
+pub fn kept_drive(cx: &gpui_kit::App) -> Option<Mounted> {
+    cx.try_global::<KeptDrive>().and_then(|k| k.0.clone())
+}
+
+pub(super) fn keep_drive(mounted: Option<Mounted>, cx: &mut gpui_kit::App) {
+    cx.set_global(KeptDrive(mounted));
+}
+
 /// Whether the Virtual Drive is mounted on this computer.
 #[derive(Default)]
 pub(super) enum DriveState {
@@ -188,7 +206,10 @@ impl ZenkumoApp {
             this.update(cx, |this, cx| {
                 if let Screen::Main(main) = &mut this.screen {
                     match result {
-                        Ok(m) => main.drive = DriveState::Mounted(m),
+                        Ok(m) => {
+                            keep_drive(Some(m.clone()), cx);
+                            main.drive = DriveState::Mounted(m);
+                        }
                         Err(e) => {
                             main.drive = DriveState::Unmounted;
                             main.drive_problem = Some(match e {
@@ -252,7 +273,10 @@ impl ZenkumoApp {
             this.update(cx, |this, cx| {
                 if let Screen::Main(main) = &mut this.screen {
                     match result {
-                        Ok(_) => main.drive = DriveState::Unmounted,
+                        Ok(_) => {
+                            keep_drive(None, cx);
+                            main.drive = DriveState::Unmounted;
+                        }
                         Err(e) => {
                             main.drive = DriveState::Mounted(m);
                             main.drive_problem = Some(DriveProblem::Said(format!(

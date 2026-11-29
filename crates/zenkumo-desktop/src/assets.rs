@@ -45,3 +45,33 @@ pub fn window_icon() -> Arc<image::RgbaImage> {
         .expect("the icon, made by packaging/icons/make-icons.sh, is a PNG");
     Arc::new(icon.into_rgba8())
 }
+
+/// How big the tray icon is drawn; the tray scales it to fit.
+const TRAY_SIZE: u32 = 64;
+
+/// The app's icon for the tray, with a red dot in its corner when
+/// something `needs_attention`.
+#[must_use]
+pub fn tray_icon(needs_attention: bool) -> image::RgbaImage {
+    let mut icon = image::imageops::resize(
+        window_icon().as_ref(),
+        TRAY_SIZE,
+        TRAY_SIZE,
+        image::imageops::FilterType::Triangle,
+    );
+    if needs_attention {
+        let (centre, radius) = (52.0_f32, 11.0_f32);
+        for (x, y, pixel) in icon.enumerate_pixels_mut() {
+            #[allow(clippy::cast_precision_loss)]
+            let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+            let from_centre = dx.hypot(dy);
+            if from_centre <= radius {
+                *pixel = image::Rgba([220, 38, 38, 255]);
+            } else if from_centre <= radius + 2.0 {
+                // A white ring, so the dot shows on any tray.
+                *pixel = image::Rgba([255, 255, 255, 255]);
+            }
+        }
+    }
+    icon
+}

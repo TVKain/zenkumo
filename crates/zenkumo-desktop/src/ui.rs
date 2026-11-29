@@ -26,11 +26,13 @@ use notice::{Kind, notice, titled};
 mod accounts_page;
 mod devices_page;
 mod drive_mount;
+pub use drive_mount::kept_drive;
 mod files_page;
 mod manage;
 mod moves;
 mod notice;
 mod settings_page;
+pub use settings_page::LaunchAtLogin;
 mod transfers_panel;
 mod upkeep_panel;
 mod uploads;
@@ -439,7 +441,10 @@ impl ZenkumoApp {
             devices: None,
             device_problem: None,
             settings: None,
-            drive: drive_mount::DriveState::Unmounted,
+            drive: drive_mount::kept_drive(cx).map_or(
+                drive_mount::DriveState::Unmounted,
+                drive_mount::DriveState::Mounted,
+            ),
             drive_problem: None,
             upkeep: None,
             upkeep_done: None,
@@ -528,6 +533,7 @@ impl ZenkumoApp {
     /// Forgets the Instance and the Device Token.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.unmount_on_sign_out();
+        drive_mount::keep_drive(None, cx);
         self.transfers.list.cancel_all();
         self.remembered.forget();
         self.instance = None;

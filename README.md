@@ -40,6 +40,8 @@ The builds are **not signed** yet (#136), so each OS warns about them the first 
 
   It needs Vulkan, `libxkbcommon-x11` and FUSE. On Debian or Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 fuse3`. Without FUSE, run it with `--appimage-extract-and-run`. The Device Token is kept in the Secret Service keyring, such as GNOME Keyring or KWallet.
 
+Closing the window leaves the app in the tray, where it says how the Instance is and tells you when a Storage Account becomes Unavailable, the Instance can't be reached for over a minute, or a Scrub finds problems. Quit it from the tray's menu. Settings → Start at login starts it in the tray when you log in. On GNOME the tray needs the AppIndicator extension; without a tray, closing the window quits the app as before.
+
 ## Documentation
 
 - [docs/adr/](docs/adr/): the decisions behind the design, and why.

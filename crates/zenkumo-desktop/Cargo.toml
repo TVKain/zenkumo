@@ -25,6 +25,8 @@ gpui-kit = "=0.11.0"
 # The X11 window icon: GPUI takes it as an RgbaImage (the version GPUI uses).
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 keyring-core = "1.1.0"
+# Tells the user what happened while the window was closed.
+notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.149"
 zenkumo-core = { path = "../zenkumo-core" }
@@ -36,8 +38,15 @@ apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 
+# The tray icon, on the platforms whose tray is not a D-Bus service.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.27.0"
+
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+# The tray icon: a StatusNotifierItem, as KDE, GNOME's AppIndicator
+# extension and most other desktops show.
+ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
 
 # The .exe's icon, resource 1, which GPUI loads for its windows.
 [target.'cfg(target_os = "windows")'.build-dependencies]
