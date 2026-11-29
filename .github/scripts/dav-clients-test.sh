@@ -49,7 +49,7 @@ env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSP
 step "rclone copies a tree in, lists it, syncs a change and copies it out"
 obscured=$(rclone obscure "$app")
 export RCLONE_CONFIG_ZK_TYPE=webdav RCLONE_CONFIG_ZK_URL=$url/dav/ RCLONE_CONFIG_ZK_VENDOR=other \
-  RCLONE_CONFIG_ZK_USER=laptop RCLONE_CONFIG_ZK_PASS=$obscured RCLONE_CONFIG=/dev/null
+  RCLONE_CONFIG_ZK_USER=$OWNER RCLONE_CONFIG_ZK_PASS=$obscured RCLONE_CONFIG=/dev/null
 rc() { rclone -q "$@"; }
 tree=$work/tree
 mkdir -p "$tree/docs/deep/er" "$tree/empty" "$tree/photos"
