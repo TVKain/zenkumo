@@ -9,6 +9,7 @@ on:
     paths:
       - crates/zenkumo-core/src/**
       - crates/zenkumo-instance/**
+      - crates/zenkumo-desktop/src/mount.rs
       - .github/scripts/os-dav-instance.sh
       - .github/scripts/macos-webdav-test.sh
       - .github/scripts/windows-webdav-test.ps1
@@ -19,6 +20,7 @@ on:
     paths:
       - crates/zenkumo-core/src/**
       - crates/zenkumo-instance/**
+      - crates/zenkumo-desktop/src/mount.rs
       - .github/scripts/os-dav-instance.sh
       - .github/scripts/macos-webdav-test.sh
       - .github/scripts/windows-webdav-test.ps1

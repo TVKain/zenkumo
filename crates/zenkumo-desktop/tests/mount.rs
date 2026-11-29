@@ -1,7 +1,9 @@
 //! The commands that mount the Virtual Drive with each OS's own WebDAV
-//! client, open it, and unmount it.
+//! client, open it, and unmount it (#181).
 
-use zenkumo_desktop::mount::{Command, Os, mount_command, mounted};
+use std::sync::Arc;
+
+use zenkumo_desktop::mount::{Command, MountError, Os, Runner, mount, mount_command, mounted};
 
 const TOKEN: &str = "abc123";
 
@@ -101,5 +103,49 @@ fn macos_opens_and_unmounts_the_volume_finder_made() {
     assert_eq!(
         m.unmount,
         cmd("diskutil", &["unmount", "/Volumes/dav"], None)
+    );
+}
+
+const ERROR_67: &str =
+    "net failed: System error 67 has occurred.\r\n\r\nThe network name cannot be found.";
+
+fn failing(said: &'static str) -> Runner {
+    Arc::new(move |_: &Command| Err(said.to_owned()))
+}
+
+#[test]
+fn windows_refusing_a_plain_http_drive_is_told_apart() {
+    assert_eq!(
+        mount(
+            Os::Windows,
+            "http://127.0.0.1:7878",
+            TOKEN,
+            &failing(ERROR_67)
+        ),
+        Err(MountError::PlainHttpOnWindows)
+    );
+}
+
+#[test]
+fn other_mount_failures_say_what_the_os_said() {
+    for (os, url) in [
+        (Os::Windows, "https://drive.example"),
+        (Os::Linux, "http://127.0.0.1:7878"),
+    ] {
+        assert_eq!(
+            mount(os, url, TOKEN, &failing(ERROR_67)),
+            Err(MountError::Failed(ERROR_67.to_owned()))
+        );
+    }
+    assert_eq!(
+        mount(
+            Os::Windows,
+            "http://127.0.0.1:7878",
+            TOKEN,
+            &failing("net failed: System error 85 has occurred.")
+        ),
+        Err(MountError::Failed(
+            "net failed: System error 85 has occurred.".to_owned()
+        ))
     );
 }

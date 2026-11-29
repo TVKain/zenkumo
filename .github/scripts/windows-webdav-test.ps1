@@ -27,33 +27,49 @@ function ServerHash($rel) {
   (Get-FileHash $out).Hash
 }
 
-Step "the WebClient service, allowed Basic auth over plain HTTP to this machine"
-# By default it sends Basic auth only over HTTPS; the test Instance is
-# behind no TLS.
+Step "the WebClient service, as Windows has it: Basic auth only over HTTPS"
 $params = 'HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'
 if (-not (Get-Service WebClient -ErrorAction SilentlyContinue)) {
   Fail "no WebClient service: the WebDAV Redirector is not installed"
 }
 # (Not New-Item -Force: on an existing key that empties it, ServiceDll and all.)
 if (-not (Test-Path $params)) { New-Item -Path $params | Out-Null }
+function StartWebClient {
+  Set-Service WebClient -StartupType Manual
+  try {
+    # The WebDAV mini-redirector the service runs on.
+    sc.exe start MRxDAV | Out-Null
+    Restart-Service WebClient -Force
+  } catch {
+    Write-Host $_
+    sc.exe qc WebClient
+    sc.exe query WebClient
+    sc.exe qc MRxDAV
+    sc.exe query MRxDAV
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 15 |
+      Format-List TimeCreated, Message
+    Fail "the WebClient service did not start"
+  }
+}
+Set-ItemProperty -Path $params -Name BasicAuthLevel -Value 1 -Type DWord
+StartWebClient
+
+Step "so the desktop app's net use to plain HTTP fails with what it tells apart (#181)"
+# As src/mount.rs runs it; cmd keeps net's stderr from stopping the script.
+$said = cmd /c "net use * http://${Server}:$Port/dav/ $Token /user:zenkumo /persistent:no 2>&1" | Out-String
+$code = $LASTEXITCODE
+Write-Host $said
+if ($code -eq 0) { Fail "net use over plain HTTP worked with BasicAuthLevel 1" }
+# The codes refused_plain_http in src/mount.rs looks for.
+if (-not ($said -match '\b(67|53|1244)\b')) { Fail "net use failed, but not with error 67, 53 or 1244" }
+
+Step "the WebClient service, allowed Basic auth over plain HTTP to this machine"
+# As the desktop app tells the user to (mount::ALLOW_BASIC_AUTH); the test
+# Instance is behind no TLS.
 Set-ItemProperty -Path $params -Name BasicAuthLevel -Value 2 -Type DWord
 # Files bigger than the 50 MB default.
 Set-ItemProperty -Path $params -Name FileSizeLimitInBytes -Value 0xffffffff -Type DWord
-Set-Service WebClient -StartupType Manual
-try {
-  # The WebDAV mini-redirector the service runs on.
-  sc.exe start MRxDAV | Out-Null
-  Restart-Service WebClient -Force
-} catch {
-  Write-Host $_
-  sc.exe qc WebClient
-  sc.exe query WebClient
-  sc.exe qc MRxDAV
-  sc.exe query MRxDAV
-  Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 15 |
-    Format-List TimeCreated, Message
-  Fail "the WebClient service did not start"
-}
+StartWebClient
 
 Step "mapped as Explorer maps a drive"
 net use W: "\\$Server@$Port\dav" /user:laptop $Token /persistent:no

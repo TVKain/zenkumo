@@ -6,19 +6,26 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, h_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Role, SharedString, Styled,
     TestSupportExt, Window, div, prelude::*,
 };
 
-use super::notice::{Kind, notice};
+use super::notice::{Kind, notice, titled};
 use super::{Main, Screen, ZenkumoApp, muted};
-use crate::mount::{self, Mounted, Os};
+use crate::mount::{self, ALLOW_BASIC_AUTH, MountError, Mounted, Os};
 
 /// How long the Device Token stays on the clipboard for Finder to be
 /// given it.
 pub(super) const TOKEN_ON_CLIPBOARD: Duration = Duration::from_secs(60);
+
+/// Why the last mount or unmount failed.
+pub(super) enum DriveProblem {
+    Said(String),
+    /// Windows won't give a plain-HTTP Instance the Device Token.
+    PlainHttpOnWindows,
+}
 
 /// Whether the Virtual Drive is mounted on this computer.
 #[derive(Default)]
@@ -102,14 +109,56 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
 }
 
 /// Why the last mount or unmount failed, above the page.
-pub(super) fn problem(main: &Main, cx: &gpui_kit::App) -> Option<AnyElement> {
-    let problem = main.drive_problem.as_ref()?;
-    Some(
-        div()
-            .mb_4()
-            .child(notice("drive-problem", Kind::Problem, problem.clone(), cx))
+pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyElement> {
+    let shown = match main.drive_problem.as_ref()? {
+        DriveProblem::Said(why) => notice("drive-problem", Kind::Problem, why.clone(), cx),
+        DriveProblem::PlainHttpOnWindows => v_flex()
+            .gap_2()
+            .child(titled(
+                "drive-problem",
+                Kind::Problem,
+                Some("Windows won't open a plain-HTTP drive".into()),
+                "It sends the Device Token only over HTTPS. Put HTTPS in front of the \
+                 Instance, or, on a network you trust, run this in PowerShell as \
+                 administrator, then try again:",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div()
+                            .id("basic-auth-fix")
+                            .test_support()
+                            .aria_label(ALLOW_BASIC_AUTH)
+                            .flex_1()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .child(ALLOW_BASIC_AUTH),
+                    )
+                    .child(
+                        Button::new("copy-basic-auth-fix")
+                            .outline()
+                            .icon(IconName::Copy)
+                            .label("Copy command")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    ALLOW_BASIC_AUTH.to_owned(),
+                                ));
+                            })),
+                    ),
+            )
             .into_any_element(),
-    )
+    };
+    Some(div().mb_4().child(shown).into_any_element())
 }
 
 impl ZenkumoApp {
@@ -142,8 +191,12 @@ impl ZenkumoApp {
                         Ok(m) => main.drive = DriveState::Mounted(m),
                         Err(e) => {
                             main.drive = DriveState::Unmounted;
-                            main.drive_problem =
-                                Some(format!("Couldn't open the Virtual Drive: {e}"));
+                            main.drive_problem = Some(match e {
+                                MountError::PlainHttpOnWindows => DriveProblem::PlainHttpOnWindows,
+                                MountError::Failed(e) => DriveProblem::Said(format!(
+                                    "Couldn't open the Virtual Drive: {e}"
+                                )),
+                            });
                         }
                     }
                 }
@@ -202,8 +255,9 @@ impl ZenkumoApp {
                         Ok(_) => main.drive = DriveState::Unmounted,
                         Err(e) => {
                             main.drive = DriveState::Mounted(m);
-                            main.drive_problem =
-                                Some(format!("Couldn't unmount the Virtual Drive: {e}"));
+                            main.drive_problem = Some(DriveProblem::Said(format!(
+                                "Couldn't unmount the Virtual Drive: {e}"
+                            )));
                         }
                     }
                 }

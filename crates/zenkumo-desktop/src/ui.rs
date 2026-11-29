@@ -158,7 +158,7 @@ struct Main {
     /// Whether the Virtual Drive is mounted here.
     drive: drive_mount::DriveState,
     /// Why the last mount or unmount failed.
-    drive_problem: Option<String>,
+    drive_problem: Option<drive_mount::DriveProblem>,
     /// Scrub or Repair, while one runs.
     upkeep: Option<upkeep_panel::Running>,
     /// What the last Scrub or Repair found or did.

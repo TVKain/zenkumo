@@ -210,18 +210,54 @@ pub fn mounted(os: Os, url: &str, printed: &str) -> Mounted {
     }
 }
 
+/// Why the Virtual Drive could not be mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountError {
+    /// What the OS's WebDAV client said.
+    Failed(String),
+    /// Windows' WebDAV client sends a password only over HTTPS unless told
+    /// otherwise ([`ALLOW_BASIC_AUTH`]), so it never gives a plain-HTTP
+    /// Instance the Device Token, and `net use` says error 67.
+    PlainHttpOnWindows,
+}
+
+impl std::fmt::Display for MountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(said) => f.write_str(said),
+            Self::PlainHttpOnWindows => {
+                f.write_str("Windows sends the Device Token only over HTTPS")
+            }
+        }
+    }
+}
+
+/// What lets Windows' WebDAV client send a password over plain HTTP, in
+/// PowerShell as administrator.
+pub const ALLOW_BASIC_AUTH: &str = "Set-ItemProperty HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters BasicAuthLevel 2; Restart-Service WebClient";
+
+/// Whether `net` said what it says when the `WebClient` service won't send
+/// the password: "System error 67", in any language, or 1244 or 53.
+fn refused_plain_http(said: &str) -> bool {
+    said.split(|c: char| !c.is_ascii_digit())
+        .any(|n| matches!(n, "67" | "53" | "1244"))
+}
+
 /// Mounts the Virtual Drive of the Instance at `url` and opens it.
 ///
 /// # Errors
 ///
 /// What the OS said when mounting failed. A drive that mounted but would
 /// not open is still mounted, and returned.
-pub fn mount(os: Os, url: &str, token: &str, run: &Runner) -> Result<Mounted, String> {
+pub fn mount(os: Os, url: &str, token: &str, run: &Runner) -> Result<Mounted, MountError> {
     let printed = match run(&mount_command(os, url, token)) {
         Ok(printed) => printed,
         // gio says so when it already is; that is as good.
         Err(e) if os == Os::Linux && e.contains("already mounted") => String::new(),
-        Err(e) => return Err(e),
+        Err(e) if os == Os::Windows && url.starts_with("http://") && refused_plain_http(&e) => {
+            return Err(MountError::PlainHttpOnWindows);
+        }
+        Err(e) => return Err(MountError::Failed(e)),
     };
     let m = mounted(os, url, &printed);
     // Opening is a convenience; the drive is mounted either way.
