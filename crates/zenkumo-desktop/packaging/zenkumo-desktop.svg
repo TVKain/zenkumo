@@ -1,4 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="56" fill="#2563eb"/>
-  <path d="M76 176h112a36 36 0 0 0 4-71.8A52 52 0 0 0 92 96a40 40 0 0 0-16 80z" fill="#fff"/>
+  <defs>
+    <clipPath id="cloud">
+      <path d="M72 192h116a44 44 0 0 0 7-87.4A62 62 0 0 0 76 98a47 47 0 0 0-4 94z"/>
+    </clipPath>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#1d4ed8"/>
+  <g clip-path="url(#cloud)">
+    <rect x="0" y="0" width="256" height="118" fill="#ffffff"/>
+    <rect x="0" y="128" width="256" height="24" fill="#dbeafe"/>
+    <rect x="0" y="162" width="256" height="40" fill="#93c5fd"/>
+  </g>
 </svg>
