@@ -3,8 +3,8 @@
 #
 #   - systemd-analyze verify finds nothing wrong with it;
 #   - it starts the Instance locked, as the zenkumo user;
-#   - its Owner is made with the Setup Code it logs, and unlocks it, and puts and gets a file over WebDAV, so the
-#     hardening leaves the Instance everything it needs;
+#   - its Owner is made with the Setup Code it logs, unlocks it, and puts
+#     and gets a file over WebDAV, so the hardening leaves the Instance everything it needs;
 #   - systemctl stop stores the pending Catalog Snapshot, which restores
 #     the drive.
 #
@@ -62,8 +62,8 @@ for _ in $(seq 50); do
 done
 journalctl -u zenkumo --since "$since" --no-pager | grep -q "Listening on" || fail "the Instance did not start"
 [ "$(ps -o user= -p "$(systemctl show -p MainPID --value zenkumo)")" = zenkumo ] || fail "not running as zenkumo"
-[ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
 token=$(make_owner "$url" journalctl -u zenkumo --since "$since" --no-pager) || fail "making the Owner"
+[ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
 
 step "the Owner unlocks it, and puts and gets a file over WebDAV"
 signed_in unlock >/dev/null
