@@ -1,6 +1,6 @@
 # Zenkumo
 
-A single-user, self-hosted cloud aggregator that pools many storage accounts across different cloud platforms into one drive, with redundancy so that losing any one account loses no data.
+A self-hosted cloud aggregator that pools many storage accounts across different cloud platforms into one drive, with redundancy so that losing any one account loses no data.
 
 ## Language
 
@@ -26,17 +26,39 @@ _Avoid_: Lock, claim, lease
 The single unified namespace of files the user sees, independent of which Storage Accounts physically hold the data.
 _Avoid_: Pool, volume, storage account
 
-**Device**:
-A phone, laptop or other machine the user has authorised to reach their Zenkumo Instance.
-_Avoid_: Client, node, session
+### People
 
-**Device Token**:
-The revocable secret one Device uses to reach the Zenkumo Instance; revoking it shuts out that Device alone.
-_Avoid_: API key, password
+**User**:
+A person with their own sign-in to a Zenkumo Instance; every User reaches the same one Virtual Drive, and what they may do is set by their Role.
+_Avoid_: Account, member, device
+
+**Role**:
+What a User may do on their Zenkumo Instance; today the Roles are Owner and Admin.
+_Avoid_: Permission, group, level
+
+**Owner**:
+The one User above every Admin: the first User of a Zenkumo Instance, who can do everything and whom no Admin can remove, demote or change. The Owner can hand ownership to another User, and only someone on the box itself can reset the Owner's Password.
+_Avoid_: Super admin, root, primary admin
+
+**Admin**:
+A User who can do everything on their Zenkumo Instance except change the Owner: look after Storage Accounts, Users, Sign-ins, App Passwords, the Passphrase and upkeep.
+_Avoid_: Administrator, operator, superuser
+
+**Password**:
+The secret a User signs in with; it identifies the User and has nothing to do with the Master Key.
+_Avoid_: Passphrase, credential
+
+**Sign-in**:
+One machine where a User is signed in, with its own revocable secret given when they signed in; signing it out shuts out that machine alone.
+_Avoid_: Session, device, login, token
+
+**App Password**:
+A revocable secret a User makes for a file manager that reaches the Virtual Drive over WebDAV; it reaches the files only, never administration, and the User's Password is never given to the file manager.
+_Avoid_: API key, token, device token
 
 **Setup Code**:
-The one-time code a new Zenkumo Instance, one with no Devices yet, shows in its log; its first Device signs in with it and is given its Device Token.
-_Avoid_: pairing code, invite, PIN
+The one-time code a new Zenkumo Instance, one with no Users yet, shows in its log; whoever signs in with it chooses a name and Password and becomes the Owner.
+_Avoid_: Pairing code, invite, PIN
 
 ### Data
 
