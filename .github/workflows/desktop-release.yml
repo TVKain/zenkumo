@@ -99,6 +99,7 @@ jobs:
           sparse-checkout: |
             .github/scripts
             crates/zenkumo-desktop/Cargo.toml
+            crates/zenkumo-desktop/packaging/icons
       # What a desktop has, and no development packages: if the app needs
       # more, the launch fails.
       - name: A desktop's libraries, and a virtual display
