@@ -17,7 +17,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 dirs = "7.0.0"
 rpassword = "7.5.5"
 zenkumo-core = { path = "../zenkumo-core" }
-zenkumo-instance = { version = "1.2.0", path = "../zenkumo-instance" }
+zenkumo-instance = { version = "1.3.0", path = "../zenkumo-instance" }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

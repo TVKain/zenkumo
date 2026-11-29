@@ -31,8 +31,8 @@ ureq = { version = "3.5.2", default-features = false, features = [
   "json",
   "platform-verifier",
 ] }
-zenkumo-core = { version = "1.2.0", path = "../zenkumo-core" }
+zenkumo-core = { version = "1.3.0", path = "../zenkumo-core" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-zenkumo-core = { version = "1.2.0", path = "../zenkumo-core", features = ["test-providers"] }
+zenkumo-core = { version = "1.3.0", path = "../zenkumo-core", features = ["test-providers"] }
