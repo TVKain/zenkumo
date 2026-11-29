@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-cli"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-core"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "argon2",
  "blake2",
@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-instance"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
