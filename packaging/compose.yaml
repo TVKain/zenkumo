@@ -4,11 +4,14 @@
 #        printf '%s' 'your passphrase' > passphrase.txt && chmod 600 passphrase.txt
 #   2. docker compose up -d
 #   3. docker compose logs zenkumo    # the one-time Setup Code
-#   4. In the desktop app, sign in to http://127.0.0.1:7878 with that code,
-#      unlock with the Passphrase, and add Storage Accounts: at least two,
+#   4. Make yourself the Owner with that code, choosing a name and a
+#      Password: in the desktop app, signing in to http://127.0.0.1:7878,
+#      or with `zenkumo --instance http://127.0.0.1:7878 setup`.
+#   5. Unlock with the Passphrase, and add Storage Accounts: at least two,
 #      since each file is kept on two.
 #
-# The Instance starts locked after every restart: unlock it from the app.
+# The Instance starts locked after every restart: unlock it from the app,
+# or with `zenkumo --instance http://127.0.0.1:7878 unlock`.
 
 name: zenkumo
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Follows packaging/compose.yaml's own steps, with IMAGE in place of the
-# published one and the zenkumo binary on a signed-in machine:
+# published one and the zenkumo binary on the Owner's machine:
 #
 #   - the first `up` makes the Virtual Drive, and the Instance logs a
-#     Setup Code that makes its Owner;
+#     Setup Code that `zenkumo setup` makes its Owner with;
 #   - the Instance runs read-only, as uid 10001, and starts locked;
 #   - signed in as the Owner, it unlocks, takes two folder Storage Accounts the
 #     Instance keeps in its own volume, and puts and gets a file;
@@ -36,10 +36,12 @@ trap cleanup EXIT
 
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; dc logs >&2 || true; exit 1; }
-signed_in() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+# The CLI on the Owner's machine; --print-token keeps the keychain out of it.
+cli() {
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_PASSPHRASE=pw \
     HOME="$(mktemp -d)" "$zenkumo" "$@"
 }
+signed_in() { ZENKUMO_TOKEN="$token" cli "$@"; }
 dav() { curl -sS -u "$OWNER:$app" -o /dev/null -w '%{http_code}' "$@"; }
 serving() {
   for _ in $(seq 100); do
@@ -57,9 +59,10 @@ serving
 code=$(dc logs --no-log-prefix zenkumo | sed -n 's/.*Setup Code: //p' | tail -1)
 [ -n "$code" ] || fail "no Setup Code in the Instance's log"
 
-step "the Owner is made with it, as the desktop app does"
-token=$(make_owner "$url" echo "Setup Code: $code") || fail "making the Owner with the Setup Code"
-app=$(app_password "$url" "$token" curl) || fail "making an App Password"
+step "zenkumo setup makes the Owner with it, and an App Password for curl"
+token=$(ZENKUMO_SETUP_CODE=$code ZENKUMO_NEW_PASSWORD=$OWNER_PASSWORD \
+  cli setup --user "$OWNER" --machine laptop --print-token) || fail "zenkumo setup with the Setup Code"
+app=$(signed_in app-password add curl 2>/dev/null) || fail "zenkumo app-password add"
 
 step "it runs read-only, as uid 10001, and starts locked"
 [ "$(dc exec -T zenkumo id -u)" = 10001 ] || fail "not running as uid 10001"

@@ -50,7 +50,7 @@ impl Instance {
 
     /// Starts `zenkumo serve` with these arguments and environment variables.
     pub fn start_with_env(tmp: &TempDir, args: &[&str], env: &[(&str, &Path)]) -> Instance {
-        let mut child = Process::new(zenkumo_bin())
+        let child = Process::new(zenkumo_bin())
             .envs(env.iter().copied())
             .env("ZENKUMO_HOME", tmp.path().join("home"))
             .env_remove("ZENKUMO_PASSPHRASE")
@@ -61,6 +61,40 @@ impl Instance {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        Instance::listening(child)
+    }
+
+    /// Starts serving a drive with no Users yet; returns the Setup Code
+    /// the Instance logs (#212).
+    pub fn start_new(tmp: &TempDir) -> (Instance, String) {
+        let mut child = Process::new(zenkumo_bin())
+            .env("ZENKUMO_HOME", tmp.path().join("home"))
+            .env_remove("ZENKUMO_PASSPHRASE")
+            .current_dir(tmp.path())
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = BufReader::new(child.stderr.take().unwrap());
+        let (code_tx, code_rx) = std::sync::mpsc::channel();
+        // Read for as long as the Instance runs: it would fail writing to
+        // a closed pipe.
+        std::thread::spawn(move || {
+            for line in log.lines().map_while(Result::ok) {
+                if let Some((_, code)) = line.split_once("Setup Code: ") {
+                    let _ = code_tx.send(code.trim().to_owned());
+                }
+            }
+        });
+        let instance = Instance::listening(child);
+        let code = code_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the Instance logs a Setup Code");
+        (instance, code)
+    }
+
+    fn listening(mut child: Child) -> Instance {
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -126,6 +160,18 @@ pub fn signed_in(tmp: &TempDir, url: &str, secret: &str, passphrase: &str) -> Co
         .env("ZENKUMO_INSTANCE", url)
         .env("ZENKUMO_TOKEN", secret)
         .env("ZENKUMO_PASSPHRASE", passphrase)
+        .current_dir(tmp.path());
+    cmd
+}
+
+/// The CLI on a machine that has not signed in: `ZENKUMO_INSTANCE` is
+/// set, but no `ZENKUMO_TOKEN`.
+pub fn not_signed_in(tmp: &TempDir, url: &str) -> Command {
+    let mut cmd = zenkumo();
+    cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
+        .env("ZENKUMO_INSTANCE", url)
+        .env_remove("ZENKUMO_TOKEN")
+        .env("ZENKUMO_PASSPHRASE", "pw")
         .current_dir(tmp.path());
     cmd
 }

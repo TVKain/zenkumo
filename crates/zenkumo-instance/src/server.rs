@@ -59,7 +59,7 @@ impl Default for Options {
             check_every: Duration::from_mins(5),
             setup_code: Box::new(|code| {
                 eprintln!(
-                    "zenkumo: this Instance has no Owner yet. Make yours from the desktop app with this one-time Setup Code: {code}"
+                    "zenkumo: this Instance has no Owner yet. Make yours from the desktop app, or with `zenkumo setup`, with this one-time Setup Code: {code}"
                 );
             }),
         }
