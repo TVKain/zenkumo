@@ -8,6 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, WindowExt, h_flex, v_flex};
@@ -17,14 +18,15 @@ use gpui_kit::{
     prelude::*, px,
 };
 use zenkumo_core::StorageAccountState;
-use zenkumo_instance::Client;
 use zenkumo_instance::admin::Account;
+use zenkumo_instance::{Client, Upkeep, UpkeepJob};
 
 use super::notice::{Kind, notice};
 use super::{Main, ZenkumoApp, field, muted, unreachable};
 use crate::accounts::{
     self, AccountForm, Field, FormError, Provider, force_remove, mark_lost, names_match,
 };
+use crate::upkeep::how_far;
 use crate::words::size;
 
 /// A Storage Account being Drained and removed, and since when.
@@ -160,7 +162,11 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
     );
     for account in &overview.accounts {
         let removing = main.removing.iter().find(|r| r.name == account.name);
-        table = table.child(row(account, removing, cx));
+        let draining = overview
+            .upkeep
+            .as_ref()
+            .filter(|u| matches!(&u.job, UpkeepJob::Drain { account: a } if *a == account.name));
+        table = table.child(row(account, removing, draining, cx));
     }
     if main.unreachable.is_some() {
         table = table.opacity(0.6);
@@ -168,7 +174,54 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
     page.child(table).into_any_element()
 }
 
-fn row(account: &Account, removing: Option<&Removing>, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+/// A Draining account's cell: how long it has taken and, once the Instance
+/// says, how far it has got. Also what to say of it.
+fn draining_cell(
+    name: &str,
+    removing: &Removing,
+    draining: Option<&Upkeep>,
+    cx: &App,
+) -> (AnyElement, String) {
+    let mut said = format!("Draining for {}", elapsed(removing.since));
+    let far = draining.map(how_far);
+    if let Some((far, _)) = &far {
+        said = format!("{said}, {far}");
+    }
+    let mut el = v_flex()
+        .id(SharedString::from(format!("busy-{name}")))
+        .w(px(ACTIONS_W))
+        .flex_shrink_0()
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .child(Spinner::new())
+                .child(format!("Draining {}", elapsed(removing.since))),
+        );
+    if let Some((far, percent)) = far {
+        el = el
+            .child(
+                Progress::new(SharedString::from(format!("drain-progress-{name}")))
+                    .value(percent)
+                    .accessibility_label(SharedString::from(format!("{name} Drained"))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(far),
+            );
+    }
+    (el.into_any_element(), said)
+}
+
+fn row(
+    account: &Account,
+    removing: Option<&Removing>,
+    draining: Option<&Upkeep>,
+    cx: &mut Context<ZenkumoApp>,
+) -> AnyElement {
     let name = account.name.clone();
     let used = match account.capacity_cap {
         Some(cap) => format!("{} / {}", size(account.used_bytes), size(cap)),
@@ -187,17 +240,9 @@ fn row(account: &Account, removing: Option<&Removing>, cx: &mut Context<ZenkumoA
     };
     let mut label = row_label(account);
     let actions = if let Some(removing) = removing {
-        let busy = format!("Draining {}", elapsed(removing.since));
-        label = format!("{label}, Draining for {}", elapsed(removing.since));
-        h_flex()
-            .id(SharedString::from(format!("busy-{name}")))
-            .w(px(ACTIONS_W))
-            .flex_shrink_0()
-            .gap_2()
-            .text_sm()
-            .child(Spinner::new())
-            .child(busy)
-            .into_any_element()
+        let (actions, said) = draining_cell(&name, removing, draining, cx);
+        label = format!("{label}, {said}");
+        actions
     } else {
         let app = cx.entity().downgrade();
         let edit = account.clone();
@@ -373,6 +418,7 @@ impl ZenkumoApp {
         cx.notify();
         // Moves the elapsed time on while it Drains.
         let ticking = name.clone();
+        self.watch_upkeep(cx);
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;

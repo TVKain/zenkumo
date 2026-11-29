@@ -147,6 +147,9 @@ struct Main {
     retrying: bool,
     /// Storage Accounts being Drained and removed.
     removing: Vec<accounts_page::Removing>,
+    /// Whether the Instance is being asked, every few seconds, how far its
+    /// running upkeep has got.
+    watching_upkeep: bool,
     /// Why the last removal failed.
     account_problem: Option<String>,
     /// The Devices, once the Devices page has loaded them.
@@ -431,6 +434,7 @@ impl ZenkumoApp {
             unreachable: None,
             retrying: false,
             removing: Vec::new(),
+            watching_upkeep: false,
             account_problem: None,
             devices: None,
             device_problem: None,
@@ -499,14 +503,19 @@ impl ZenkumoApp {
                         return;
                     };
                     main.retrying = false;
+                    let mut running = false;
                     match result {
                         Ok(Loaded::Ready(overview)) => {
+                            running = overview.upkeep.is_some();
                             main.overview = Some(overview);
                             main.as_of = Some(SystemTime::now());
                             main.unreachable = None;
                         }
                         Err(e) => main.unreachable = Some(e.to_string()),
                         Ok(Loaded::Locked) => {}
+                    }
+                    if running {
+                        this.watch_upkeep(cx);
                     }
                     cx.notify();
                 }

@@ -1709,3 +1709,18 @@ async fn move_to_picks_the_folder_and_refuses_a_folder_into_itself(cx: &mut Test
         ["Summer", "beach.jpg"]
     );
 }
+
+#[gpui_kit::test]
+async fn a_running_scrub_shows_how_far_it_has_got_then_ends(cx: &mut TestAppContext) {
+    let instance = common::slow_instance(Duration::from_millis(1500));
+    let window = open(cx, remembered(&instance, true));
+
+    // The Instance's own Scrub, due at start.
+    on_overview(cx, window).await;
+    wait_for_id(cx, window, "upkeep-progress").await;
+    let busy = label(cx, window, "upkeep-busy");
+    assert!(busy.contains("of 3 Chunks checked"), "{busy}");
+
+    wait_for_id(cx, window, "run-scrub").await;
+    assert!(!exists(cx, window, "upkeep-progress"));
+}
