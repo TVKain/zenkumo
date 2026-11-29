@@ -4,6 +4,7 @@
 use std::io;
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,7 @@ pub fn serve(
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
         jobs: tokio::sync::Mutex::new(()),
+        waiting: AtomicUsize::new(0),
     });
     ready()?;
     // Locks are enforced, and expire (ADR 0009).
@@ -215,6 +217,7 @@ async fn in_steps(instance: &Arc<Instance>, admin: Admin) -> Option<Result<Done,
     loop {
         match next {
             Ok(admin::Step::More(job)) => {
+                instance.give_way().await;
                 next = with_unlocked(instance, move |drive| admin::step(drive, job)).await?;
             }
             Ok(admin::Step::Done(done)) => {
@@ -295,6 +298,9 @@ pub(crate) struct Instance {
     /// Held while a command that runs in steps does, so such commands run
     /// one at a time, though other requests run between their steps.
     jobs: tokio::sync::Mutex<()>,
+    /// Requests waiting for the drive, which a long command lets go first
+    /// (#175).
+    waiting: AtomicUsize,
 }
 
 pub(crate) enum Phase {
@@ -304,10 +310,24 @@ pub(crate) enum Phase {
 
 impl Instance {
     pub(crate) fn phase(&self) -> MutexGuard<'_, Phase> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         // A request that panicked leaves the drive as it was; keep serving.
-        self.phase
+        let phase = self
+            .phase
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        phase
+    }
+
+    /// Waits, before a long command's next step, until no request is
+    /// waiting for the drive. The lock is not fair: without this, a step
+    /// could take the drive straight back ahead of a request that waited
+    /// through the whole step before it (#175).
+    async fn give_way(&self) {
+        while self.waiting.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 }
 
@@ -560,6 +580,7 @@ async fn administer(
         match next {
             admin::Step::Done(done) => return Ok(Json(done)),
             admin::Step::More(job) => {
+                app.instance.give_way().await;
                 next = on_drive(&app, &headers, move |drive| Ok(admin::step(drive, job)?)).await?;
             }
         }
