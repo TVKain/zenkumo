@@ -76,6 +76,22 @@ fn get(drive: &Drive, path: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_drive_restored_from_a_folder_that_has_moved_reads_from_where_it_is_now() {
+    let mut f = Fixture::new(1);
+    f.add_local("disk");
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    // As when the disk is mounted somewhere else on a new machine.
+    fs::rename(f.dir("disk"), f.dir("moved")).unwrap();
+
+    let drive = restore(&f, "restored", "moved", PASSPHRASE).unwrap();
+
+    assert_eq!(get(&drive, "/file"), b"data");
+    drop(drive);
+    let reopened = Drive::open(&f.dir("restored"), PASSPHRASE).unwrap();
+    assert_eq!(get(&reopened, "/file"), b"data");
+}
+
+#[test]
 fn the_drive_is_restored_from_any_one_storage_account() {
     let mut f = Fixture::new(1);
     f.add_local("a");

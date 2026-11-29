@@ -474,6 +474,33 @@ impl Drive {
         Ok(())
     }
 
+    /// Points the Storage Account with `uid` at `login`, where a restore
+    /// just found it: its Owner Marker says it is that account, wherever
+    /// the Catalog last saw it, as when a disk is mounted elsewhere on a
+    /// new machine.
+    pub(super) fn found_at(
+        &mut self,
+        uid: &str,
+        login: Login,
+        provider: Box<dyn Provider>,
+    ) -> Result<()> {
+        let Some(account) = self.accounts.iter_mut().find(|a| a.uid == uid) else {
+            return Ok(());
+        };
+        if account.settings.login == login {
+            return Ok(());
+        }
+        account.settings.login = login;
+        self.catalog.update_storage_account(&record(
+            account.id,
+            &account.uid,
+            &account.settings,
+            &self.key,
+        ))?;
+        account.provider = Ok(provider);
+        Ok(())
+    }
+
     /// Declares a Storage Account permanently gone. Its Replicas stop
     /// counting at once, so its Chunks may become Under-replicated until
     /// Repair runs. This cannot be undone.
