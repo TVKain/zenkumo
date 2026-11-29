@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Bounds, ExternalPaths, FileDropEvent, Modifiers, Point,
     ScrollDelta, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size,
 };
-use zenkumo_desktop::mount::{Command, Os, Runner};
+use zenkumo_desktop::mount::{ALLOW_BASIC_AUTH, Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
 use zenkumo_desktop::ui::{PAGE_KEYS, ZenkumoApp};
 
@@ -764,6 +764,35 @@ async fn a_mount_that_fails_says_why_and_offers_it_again(cx: &mut TestAppContext
 
     wait_for_label(cx, window, "drive-problem", |l| l.contains("No such mount")).await;
     wait_for_id(cx, window, "open-drive").await;
+}
+
+#[gpui_kit::test]
+async fn windows_refusing_a_plain_http_drive_says_how_to_allow_it(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let (runner, _) = recording(|c| {
+        if c.program == "net" {
+            Err("net failed: System error 67 has occurred.".to_owned())
+        } else {
+            Ok(String::new())
+        }
+    });
+    let window = open_with(cx, remembered(&instance, true), move |app| {
+        app.mounting_with(Os::Windows, runner, CLIPBOARD)
+    });
+    on_overview(cx, window).await;
+
+    click(cx, window, "open-drive");
+
+    wait_for_id(cx, window, "drive-problem").await;
+    assert_eq!(
+        label(cx, window, "drive-problem"),
+        "Windows won't open a plain-HTTP drive. It sends the Device Token only over HTTPS. \
+         Put HTTPS in front of the Instance, or, on a network you trust, run this in \
+         PowerShell as administrator, then try again:"
+    );
+    assert_eq!(label(cx, window, "basic-auth-fix"), ALLOW_BASIC_AUTH);
+    click(cx, window, "copy-basic-auth-fix");
+    assert_eq!(clipboard(cx).as_deref(), Some(ALLOW_BASIC_AUTH));
 }
 
 #[gpui_kit::test]
