@@ -36,6 +36,8 @@ exceptions = [
   # Mozilla's CA root list, as data; a permissive licence.
   { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
   { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+  # The desktop app's Linux tray; the Unlicense is a public-domain dedication.
+  { crate = "ksni", allow = ["Unlicense"] },
 ]
 
 [licenses.private]

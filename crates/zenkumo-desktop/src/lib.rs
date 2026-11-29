@@ -3,6 +3,8 @@
 
 pub mod accounts;
 pub mod assets;
+pub mod autostart;
+pub mod background;
 pub mod devices;
 pub mod files;
 pub mod mount;
@@ -11,6 +13,7 @@ pub mod remember;
 pub mod settings;
 pub mod sign_in;
 pub mod transfers;
+pub mod tray;
 pub mod ui;
 pub mod upkeep;
 pub mod words;

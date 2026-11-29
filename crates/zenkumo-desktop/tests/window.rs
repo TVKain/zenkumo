@@ -12,9 +12,10 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Bounds, ExternalPaths, FileDropEvent, Modifiers, Point,
     ScrollDelta, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size,
 };
+use zenkumo_desktop::autostart::Autostart;
 use zenkumo_desktop::mount::{ALLOW_BASIC_AUTH, Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
-use zenkumo_desktop::ui::{PAGE_KEYS, ZenkumoApp};
+use zenkumo_desktop::ui::{LaunchAtLogin, PAGE_KEYS, ZenkumoApp};
 
 /// Long enough for a real round trip to the Instance.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -683,6 +684,41 @@ async fn signing_out_from_settings_forgets_the_instance(cx: &mut TestAppContext)
     wait_for_id(cx, window, "address").await;
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     assert_eq!(settings.instance(), None);
+}
+
+#[gpui_kit::test]
+async fn starting_at_login_is_switched_on_and_off_in_settings(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let autostart = Autostart::desktop_entry_in(&instance.dir.path().join("autostart"));
+    let app = instance.dir.path().join("zenkumo-desktop");
+    cx.update(|cx| {
+        cx.set_global(LaunchAtLogin {
+            autostart: autostart.clone(),
+            app,
+        });
+    });
+    let window = settings(cx, &instance).await;
+
+    scroll_down(cx, window);
+    click(cx, window, "launch-at-login");
+    cx.wait_for(window, PATIENCE, |_, _| autostart.is_on())
+        .await;
+
+    click(cx, window, "launch-at-login");
+    cx.wait_for(window, PATIENCE, |_, _| !autostart.is_on())
+        .await;
+}
+
+#[gpui_kit::test]
+async fn without_a_tray_settings_has_no_start_at_login(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = settings(cx, &instance).await;
+    scroll_down(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-sign-out").is_some());
+        assert!(window.try_find("launch-at-login").is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

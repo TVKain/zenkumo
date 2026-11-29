@@ -1,11 +1,13 @@
-//! The Settings page: the Replication Factor, the Passphrase, and signing
-//! out.
+//! The Settings page: the Replication Factor, the Passphrase, starting at
+//! login, and signing out.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
@@ -15,7 +17,18 @@ use zenkumo_instance::Client;
 
 use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
+use crate::autostart::Autostart;
 use crate::settings::{self, PassphraseField, PassphraseForm};
+
+/// How this computer starts the app at login. Set only where the app has a
+/// tray to start into; without it, Settings has no switch for it.
+pub struct LaunchAtLogin {
+    pub autostart: Autostart,
+    /// The app, as the OS should start it.
+    pub app: PathBuf,
+}
+
+impl gpui_kit::Global for LaunchAtLogin {}
 
 pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let mut page = v_flex().gap_6();
@@ -86,6 +99,8 @@ pub(super) struct SettingsPage {
     changing: bool,
     passphrase_error: Option<settings::PassphraseError>,
     passphrase_changed: bool,
+    /// Why starting at login could not be switched.
+    launch_problem: Option<String>,
 }
 
 impl SettingsPage {
@@ -119,6 +134,7 @@ impl SettingsPage {
             changing: false,
             passphrase_error: None,
             passphrase_changed: false,
+            launch_problem: None,
         }
     }
 
@@ -397,6 +413,41 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    fn launch_at_login(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let on = cx.try_global::<LaunchAtLogin>()?.autostart.is_on();
+        let page = cx.entity().downgrade();
+        let mut body = v_flex().gap_3().child(
+            h_flex().child(
+                Switch::new("launch-at-login")
+                    .checked(on)
+                    .label("Start Zenkumo at login")
+                    .on_click(move |on, _, cx| {
+                        let on = *on;
+                        page.update(cx, |page, cx| {
+                            let launch = cx.global::<LaunchAtLogin>();
+                            page.launch_problem = launch.autostart.set(on, &launch.app).err();
+                            cx.notify();
+                        })
+                        .ok();
+                    }),
+            ),
+        );
+        if let Some(why) = &self.launch_problem {
+            body = body.child(notice("launch-problem", Kind::Problem, why.clone(), cx));
+        }
+        Some(
+            section(
+                "Start at login",
+                "Starts Zenkumo in the tray when you log in, so it can tell you when a Storage Account becomes Unavailable or the Instance can't be reached.",
+                body,
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
+}
+
 impl Render for SettingsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.app.clone();
@@ -414,6 +465,7 @@ impl Render for SettingsPage {
                 self.passphrase(cx),
                 cx,
             ))
+            .children(self.launch_at_login(cx))
             .child(section(
                 "Sign out",
                 "Forgets this Instance's address and Device Token on this computer. The Device stays allowed; revoke it on Devices to shut it out.",
