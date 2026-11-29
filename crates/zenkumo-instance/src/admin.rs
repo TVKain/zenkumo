@@ -1,10 +1,10 @@
 //! Administering the Virtual Drive: the commands that change its settings,
 //! Storage Accounts and Passphrase, or check and fix its Replicas.
 //!
-//! A Device sends an [`Admin`] request to the Instance, which runs it with
+//! A signed-in computer sends an [`Admin`] request to the Instance, which runs it with
 //! [`run`]; the CLI runs the very same [`run`] on a drive at hand. So a
 //! command gives the same result either way (#52). What the user has to
-//! enter, such as a Storage Account's login, is asked for on the Device and
+//! enter, such as a Storage Account's login, is asked for on that computer and
 //! travels only to the Instance.
 
 use serde::{Deserialize, Serialize};

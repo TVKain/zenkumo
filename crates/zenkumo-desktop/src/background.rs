@@ -33,7 +33,7 @@ pub struct Snapshot {
 }
 
 /// Looks at the Instance through `client`. `None` when what it said is
-/// nothing to tell: it no longer knows this Device, which the window says.
+/// nothing to tell: this computer was signed out, which the window says.
 #[must_use]
 pub fn look(client: &Client) -> Option<Seen> {
     match load(client) {
@@ -47,7 +47,7 @@ pub fn look(client: &Client) -> Option<Seen> {
             under_replicated_files: overview.under_replicated_files,
             last_scrub: overview.last_scrub,
         })),
-        Err(ClientError::UnknownDeviceToken(_)) => None,
+        Err(ClientError::NotSignedIn(_)) => None,
         Err(_) => Some(Seen::Unreachable),
     }
 }

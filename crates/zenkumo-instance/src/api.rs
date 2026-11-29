@@ -1,17 +1,22 @@
-//! What the Instance and a Device say to each other over HTTP.
+//! What the Instance and a signed-in machine say to each other over HTTP.
 
 use serde::{Deserialize, Serialize};
 use zenkumo_core::{LastScrub, Progress};
 
 pub const UNLOCK: &str = "/api/unlock";
-/// Where a new Instance's first Device signs in with its Setup Code.
+/// Where a new Instance's Owner is made, with its Setup Code.
 pub const SETUP: &str = "/api/setup";
+/// Where a User signs in with their name and Password.
+pub const SIGN_IN: &str = "/api/sign-in";
 pub const STATUS: &str = "/api/status";
 /// Runs one [`crate::admin::Admin`] command.
 pub const ADMIN: &str = "/api/admin";
-pub const DEVICES: &str = "/api/devices";
-/// One Device, by name, under `DEVICES`.
-pub const DEVICE: &str = "/api/devices/{name}";
+/// The signed-in User's Sign-ins. `DELETE` signs them out everywhere.
+pub const SIGN_INS: &str = "/api/sign-ins";
+/// One of the signed-in User's Sign-ins, by id, under `SIGN_INS`.
+pub const SIGN_IN_BY_ID: &str = "/api/sign-ins/{id}";
+/// Changes the signed-in User's Password.
+pub const PASSWORD: &str = "/api/password";
 
 #[derive(Serialize, Deserialize)]
 pub struct UnlockRequest {
@@ -54,31 +59,51 @@ pub struct Refusal {
     pub error: String,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct AddDevice {
-    pub name: String,
-}
-
-/// A new Instance's first Device, signing in with the Setup Code the
-/// Instance logged.
+/// A new Instance's Owner, made with the Setup Code the Instance logged.
 #[derive(Serialize, Deserialize)]
 pub struct SetupRequest {
     pub code: String,
-    /// What to call this Device.
-    pub name: String,
+    #[serde(flatten)]
+    pub sign_in: SignInRequest,
 }
 
-/// A newly added Device's Device Token, shown this once.
+/// A User signing in on one machine.
 #[derive(Serialize, Deserialize)]
-pub struct AddedDevice {
-    pub token: String,
+pub struct SignInRequest {
+    pub user: String,
+    pub password: String,
+    /// What to call the machine signing in.
+    pub machine: String,
 }
 
-/// The Devices allowed to reach the Instance, by name.
+/// A new Sign-in's secret, shown this once.
 #[derive(Serialize, Deserialize)]
-pub struct Devices {
-    pub names: Vec<String>,
-    /// The Device that asked.
-    #[serde(default)]
-    pub this_device: Option<String>,
+pub struct NewSignIn {
+    pub secret: String,
+}
+
+/// The signed-in User's Sign-ins, the most recently used first.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SignIns {
+    /// Who asked.
+    pub user: String,
+    /// The Sign-in that asked.
+    pub this_sign_in: String,
+    pub sign_ins: Vec<SignIn>,
+}
+
+/// One machine a User is signed in on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignIn {
+    pub id: String,
+    pub machine: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub last_used: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChangePassword {
+    pub current: String,
+    pub new: String,
 }

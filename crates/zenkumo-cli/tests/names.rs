@@ -6,7 +6,7 @@ mod common;
 
 use assert_cmd::assert::Assert;
 use base64::Engine;
-use common::{Instance, drive_with_a_device, on_a_device, on_the_box};
+use common::{Instance, drive_with_an_owner, on_the_box, signed_in};
 use tempfile::TempDir;
 use ureq::Agent;
 use ureq::http::{Request, Response};
@@ -282,13 +282,13 @@ fn decode(href: &str) -> String {
 
 /// A drive with somewhere to keep Chunks, served and unlocked.
 fn unlocked_instance(tmp: &TempDir) -> (Instance, String) {
-    let token = drive_with_a_device(tmp);
+    let token = drive_with_an_owner(tmp);
     ok(
         tmp,
         &["account", "add", "disk", "local-dir", "--path", "blobs"],
     );
     let instance = Instance::start(tmp);
-    on_a_device(tmp, &instance.url, &token, "pw")
+    signed_in(tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
@@ -326,7 +326,7 @@ fn unusual_names_put_list_move_get_and_delete_over_webdav() {
 #[test]
 fn a_name_from_the_cli_shows_up_the_same_over_webdav_and_the_other_way_round() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_a_device(&tmp);
+    let token = drive_with_an_owner(&tmp);
     ok(
         &tmp,
         &["account", "add", "disk", "local-dir", "--path", "blobs"],
@@ -334,7 +334,7 @@ fn a_name_from_the_cli_shows_up_the_same_over_webdav_and_the_other_way_round() {
     cli_put_all(&tmp);
 
     let instance = Instance::start(&tmp);
-    on_a_device(&tmp, &instance.url, &token, "pw")
+    signed_in(&tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();

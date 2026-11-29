@@ -11,9 +11,9 @@ GPUI exposes the app to screen readers through AccessKit: UI Automation on Windo
 - The window is named Zenkumo.
 - Every button, field, list item and notice has a name.
 - Each screen has a heading: "Sign in to your Instance", "The drive is locked", then the page's title.
-- A wrong Device Token, a wrong Passphrase and the end of a Scrub are said.
+- A wrong Password, a wrong Passphrase and the end of a Scrub are said.
 - The sidebar says which page is shown.
-- Each Storage Account and Device is a list item named with what its row shows, including which Device is this computer. Each row's buttons name it: "Edit home-disk", "More for home-disk", "Revoke phone…".
+- Each Storage Account and Sign-in is a list item named with what its row shows, including which Sign-in is this computer. Each row's buttons name it: "Edit home-disk", "More for home-disk", "Sign out phone…".
 - The Replication Factor being set is said next to its − and + buttons.
 
 Every screen as read is uploaded as `desktop-a11y-tree`.
@@ -21,7 +21,7 @@ Every screen as read is uploaded as `desktop-a11y-tree`.
 ## Keyboard
 
 - Tab and Shift+Tab move between controls. Enter or Space presses the focused button.
-- Ctrl+1 to Ctrl+4 (⌘1 to ⌘4 on macOS) open Overview, Storage Accounts, Devices and Settings. The sidebar's items can't take focus (#156).
+- Ctrl+1 to Ctrl+4 (⌘1 to ⌘4 on macOS) open Overview, Storage Accounts, Sign-ins and Settings. The sidebar's items can't take focus (#156).
 - Escape closes a dialog.
 
 ## Known gaps
@@ -36,15 +36,14 @@ To be filled in once, by hand: VoiceOver on macOS, Narrator on Windows, and Orca
 | | VoiceOver | Narrator | Orca |
 |---|---|---|---|
 | The window is announced as Zenkumo | | | |
-| Sign in: each field is read with its label; a wrong Device Token is said | | | |
+| Sign in: each field is read with its label; a wrong Password is said | | | |
 | Unlock: a wrong Passphrase, and having to wait, is said | | | |
 | Ctrl+1 to Ctrl+4 (⌘ on macOS) change page, and the new page's heading is read | | | |
 | Overview: health and each figure are read; Needs attention is said | | | |
 | Run Scrub and Run Repair: the result is announced when done | | | |
 | Storage Accounts: each row and its Edit and ⋯ buttons are read with the account's name | | | |
 | Add Storage Account dialog: each field, its help text and its error are read | | | |
-| Devices: each Device, and which one is this computer, is read; Revoke names the Device | | | |
-| Add Device: the Device Token and the "shown only once" warning are read | | | |
+| Sign-ins: each Sign-in, and which one is this computer, is read; Sign out names the computer | | | |
 | Settings: the Replication Factor and its − and + buttons are read | | | |
 | Change Passphrase: each field and its error are read | | | |
 | Open in Finder / Explorer / Files: success or the problem is said | | | |

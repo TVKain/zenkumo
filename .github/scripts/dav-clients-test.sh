@@ -11,6 +11,7 @@
 # Usage: dav-clients-test.sh IMAGE ZENKUMO_BINARY
 # Needs rclone and litmus on PATH.
 set -euo pipefail
+. "$(dirname "$(realpath "$0")")/owner.sh"
 
 image=$1
 zenkumo=$(realpath "$2")
@@ -32,17 +33,16 @@ step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; [ -n "$(docker ps -aq -f name="^$name$")" ] && docker logs "$name" 2>&1 | tail -40 >&2; exit 1; }
 on_the_box() { docker run --rm -e ZENKUMO_PASSPHRASE=pw -v "$volume:/data" "$image" "$@"; }
 
-step "an unlocked Instance with one Device"
+step "an unlocked Instance with its Owner signed in"
 on_the_box init --replication-factor 1 >/dev/null
 on_the_box account add disk local-dir --path /data/blobs >/dev/null
-token=$(on_the_box device add laptop | sed -n 's/^Device Token: //p')
-[ -n "$token" ] || fail "no Device Token"
 docker run -d --read-only --name "$name" -p "127.0.0.1:$port:7878" -v "$volume:/data" "$image" >/dev/null
 for _ in $(seq 50); do
   docker logs "$name" 2>&1 | grep -q "Listening on" && break
   sleep 0.2
 done
-env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_DEVICE_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+token=$(make_owner "$url" docker logs "$name") || fail "making the Owner"
+env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
   HOME="$work" "$zenkumo" unlock >/dev/null || fail "unlock"
 
 step "rclone copies a tree in, lists it, syncs a change and copies it out"

@@ -6,6 +6,7 @@
 # Usage: desktop-a11y-test.sh <desktop app> <zenkumo binary>
 # Needs Xvfb, openbox, at-spi2-core, python3-pyatspi and xdotool.
 set -euo pipefail
+. "$(dirname "$(realpath "$0")")/owner.sh"
 
 app=$(realpath "$1")
 zenkumo=$(realpath "$2")
@@ -17,13 +18,14 @@ export ZENKUMO_DISCORD_TOKEN=unused
 "$zenkumo" init --replication-factor 1 > /dev/null
 mkdir "$work/disk"
 "$zenkumo" account add home-disk local-dir --path "$work/disk" > /dev/null
-token=$("$zenkumo" device add laptop | grep -oE '[A-Za-z0-9_-]{32,}' | tail -1)
-"$zenkumo" device add phone > /dev/null
 echo "hello" > "$work/notes.txt"
 "$zenkumo" put "$work/notes.txt" /notes.txt
 "$zenkumo" put "$work/notes.txt" /Photos/beach.jpg
 "$zenkumo" serve --listen 127.0.0.1:7979 > "$work/serve.log" 2>&1 &
 pids=$!
+# The Owner, signed in on this computer and on a phone.
+make_owner http://127.0.0.1:7979 cat "$work/serve.log" > /dev/null
+sign_in_as_owner http://127.0.0.1:7979 phone > /dev/null
 
 Xvfb :97 -screen 0 1280x800x24 2> /dev/null &
 pids="$pids $!"
@@ -43,5 +45,5 @@ done
 
 "$app" > desktop-a11y.log 2>&1 &
 pids="$pids $!"
-python3 "$here/desktop-a11y.py" http://127.0.0.1:7979 "$token" "$ZENKUMO_PASSPHRASE" \
+python3 "$here/desktop-a11y.py" http://127.0.0.1:7979 "$OWNER" "$OWNER_PASSWORD" "$ZENKUMO_PASSPHRASE" \
   desktop-a11y-tree.txt 2> >(grep -v "dbind-WARNING\|^$" >&2)

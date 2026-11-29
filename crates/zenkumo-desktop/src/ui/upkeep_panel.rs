@@ -31,7 +31,7 @@ pub(super) struct Running {
 pub(super) fn render(main: &Main, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let mut panel = v_flex().gap_2();
     // A Scrub or Repair the Instance says it is running: this one, or its
-    // own weekly Scrub, or one another Device started.
+    // own weekly Scrub, or one started from another computer.
     let on_instance = main
         .overview
         .as_ref()

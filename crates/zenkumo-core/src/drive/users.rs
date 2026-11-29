@@ -1,0 +1,494 @@
+//! Users and their Sign-ins (ADR 0013): who may reach the Instance, from
+//! which machines.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use blake2::{Blake2s256, Digest};
+use unicode_normalization::UnicodeNormalization;
+
+use super::{CATALOG_FILE, Drive};
+use crate::catalog::{Catalog, PasswordRecord, SignInRecord, UserRecord};
+use crate::crypto::{KdfParams, hash_password, random_bytes};
+use crate::error::{Error, Result};
+
+/// The fewest characters a Password may have. Nothing else is asked of it,
+/// as NIST advises.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+
+/// The most characters a User's or a machine's name may have.
+const MAX_NAME_CHARS: usize = 64;
+
+/// Leaves a Sign-in's "last used" alone for this long after it was set, so
+/// a busy machine doesn't write to the Catalog on every request.
+const TOUCH_EVERY_SECS: i64 = 60;
+
+/// What a User may do on their Instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The first User, above every Admin.
+    Owner,
+    Admin,
+}
+
+impl Role {
+    fn stored(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Admin => "admin",
+        }
+    }
+
+    fn from_stored(stored: &str) -> Result<Role> {
+        match stored {
+            "owner" => Ok(Role::Owner),
+            "admin" => Ok(Role::Admin),
+            other => Err(Error::CorruptCatalog(format!("unknown Role {other}"))),
+        }
+    }
+}
+
+/// The secret one Sign-in presents to the Instance. Only its hash is
+/// stored, so it is seen once, when the User signs in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignInSecret(String);
+
+impl SignInSecret {
+    /// A Sign-in's secret as the machine presents it.
+    #[must_use]
+    pub fn new(secret: impl Into<String>) -> Self {
+        SignInSecret(secret.into())
+    }
+
+    fn generate() -> Self {
+        SignInSecret(hex::encode(random_bytes::<32>()))
+    }
+
+    /// The secret itself, to keep on the machine or send to the Instance.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    fn hash(&self) -> [u8; 32] {
+        Blake2s256::digest(self.0.as_bytes()).into()
+    }
+}
+
+impl fmt::Debug for SignInSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignInSecret(..)")
+    }
+}
+
+/// Who presented a Sign-in's secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedIn {
+    /// The User's name, as they chose it.
+    pub user: String,
+    pub role: Role,
+    /// Which of their Sign-ins it was.
+    pub sign_in: String,
+}
+
+/// One machine a User is signed in on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignIn {
+    pub id: String,
+    /// What the machine was called when it signed in.
+    pub machine: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub last_used: i64,
+}
+
+impl From<SignInRecord> for SignIn {
+    fn from(r: SignInRecord) -> SignIn {
+        SignIn {
+            id: r.id,
+            machine: r.machine,
+            created_at: r.created_at,
+            last_used: r.last_used,
+        }
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// A name as kept: NFC (ADR 0010), trimmed, and checked.
+fn checked_name(given: &str, what: &str) -> Result<String> {
+    let name: String = given.trim().nfc().collect();
+    if name.is_empty() {
+        return Err(Error::InvalidName(format!("{what} needs a name")));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(Error::InvalidName(format!(
+            "{what}'s name can have at most {MAX_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Error::InvalidName(format!(
+            "{what}'s name can't have control characters"
+        )));
+    }
+    Ok(name)
+}
+
+/// A User's name as compared, so names differing only in case clash.
+fn key(given: &str) -> String {
+    given.trim().nfc().collect::<String>().to_lowercase()
+}
+
+fn new_password(password: &str, kdf: KdfParams) -> Result<PasswordRecord> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(Error::PasswordTooShort);
+    }
+    let salt = random_bytes::<16>().to_vec();
+    Ok(PasswordRecord {
+        hash: hash_password(password, &salt, kdf)?.to_vec(),
+        salt,
+        kdf,
+    })
+}
+
+/// Whether `password` is the one `record` was made from. Compares every
+/// byte, so how long it takes says nothing about how much was right.
+fn password_matches(password: &str, record: &PasswordRecord) -> Result<bool> {
+    let hash = hash_password(password, &record.salt, record.kdf)?;
+    Ok(hash.len() == record.hash.len()
+        && hash
+            .iter()
+            .zip(&record.hash)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0)
+}
+
+/// The Users of one Catalog. `kdf` is how hard new Passwords are hashed:
+/// as hard as the drive's Passphrase.
+struct Users<'a> {
+    catalog: &'a Catalog,
+    kdf: KdfParams,
+}
+
+impl Users<'_> {
+    fn new(catalog: &Catalog) -> Result<Users<'_>> {
+        Ok(Users {
+            kdf: catalog.locked_master_key()?.kdf,
+            catalog,
+        })
+    }
+
+    fn make_owner(&self, user: &str, password: &str, machine: &str) -> Result<SignInSecret> {
+        let name = checked_name(user, "a User")?;
+        // Checked before anything is stored, so a bad machine name can't
+        // leave an Owner who never signed in.
+        checked_name(machine, "this machine")?;
+        let password = new_password(password, self.kdf)?;
+        if self.catalog.has_users()? {
+            return Err(Error::AlreadySetUp);
+        }
+        let record = UserRecord {
+            key: key(&name),
+            name,
+            role: Role::Owner.stored().to_owned(),
+            password,
+        };
+        self.catalog.add_user(&record)?;
+        self.add_sign_in(&record.key, machine)
+    }
+
+    fn add_sign_in(&self, user_key: &str, machine: &str) -> Result<SignInSecret> {
+        let machine = checked_name(machine, "this machine")?;
+        let secret = SignInSecret::generate();
+        let at = now();
+        self.catalog.add_sign_in(
+            &SignInRecord {
+                id: hex::encode(random_bytes::<6>()),
+                machine,
+                created_at: at,
+                last_used: at,
+            },
+            user_key,
+            &secret.hash(),
+        )?;
+        Ok(secret)
+    }
+
+    /// The User named `user`, if `password` is theirs. An unknown name
+    /// takes as long as a wrong Password, and is refused the same way.
+    fn check(&self, user: &str, password: &str) -> Result<UserRecord> {
+        match self.catalog.user(&key(user))? {
+            Some(found) if password_matches(password, &found.password)? => Ok(found),
+            Some(_) => Err(Error::WrongPassword),
+            None => {
+                let _ = hash_password(password, &[0; 16], self.kdf)?;
+                Err(Error::WrongPassword)
+            }
+        }
+    }
+
+    fn sign_in(&self, user: &str, password: &str, machine: &str) -> Result<SignInSecret> {
+        let found = self.check(user, password)?;
+        self.add_sign_in(&found.key, machine)
+    }
+
+    fn signed_in(&self, secret: &SignInSecret) -> Result<Option<SignedIn>> {
+        let Some((user_key, sign_in)) = self.catalog.sign_in_by_secret_hash(&secret.hash())? else {
+            return Ok(None);
+        };
+        let user = self
+            .catalog
+            .user(&user_key)?
+            .ok_or_else(|| Error::CorruptCatalog(format!("a Sign-in of no User {user_key}")))?;
+        let at = now();
+        if at - sign_in.last_used >= TOUCH_EVERY_SECS {
+            self.catalog.touch_sign_in(&sign_in.id, at)?;
+        }
+        Ok(Some(SignedIn {
+            user: user.name,
+            role: Role::from_stored(&user.role)?,
+            sign_in: sign_in.id,
+        }))
+    }
+
+    fn known(&self, user: &str) -> Result<UserRecord> {
+        self.catalog
+            .user(&key(user))?
+            .ok_or_else(|| Error::UnknownUser(user.trim().to_owned()))
+    }
+
+    fn sign_ins(&self, user: &str) -> Result<Vec<SignIn>> {
+        let user = self.known(user)?;
+        Ok(self
+            .catalog
+            .sign_ins(&user.key)?
+            .into_iter()
+            .map(SignIn::from)
+            .collect())
+    }
+
+    fn sign_out(&self, user: &str, sign_in: &str) -> Result<()> {
+        let user = self.known(user)?;
+        if self
+            .catalog
+            .remove_sign_ins(&user.key, Some(sign_in), None)?
+            == 0
+        {
+            return Err(Error::UnknownSignIn(sign_in.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn sign_out_everywhere(&self, user: &str) -> Result<()> {
+        let user = self.known(user)?;
+        self.catalog.remove_sign_ins(&user.key, None, None)?;
+        Ok(())
+    }
+
+    fn change_password(&self, secret: &SignInSecret, current: &str, new: &str) -> Result<()> {
+        let who = self.signed_in(secret)?.ok_or(Error::WrongPassword)?;
+        let user = self.check(&who.user, current)?;
+        let password = new_password(new, self.kdf)?;
+        self.catalog.set_password(&user.key, &password)?;
+        self.catalog
+            .remove_sign_ins(&user.key, None, Some(&who.sign_in))?;
+        Ok(())
+    }
+
+    fn reset_password(&self, user: &str, new: &str) -> Result<()> {
+        let user = self.known(user)?;
+        let password = new_password(new, self.kdf)?;
+        self.catalog.set_password(&user.key, &password)?;
+        self.catalog.remove_sign_ins(&user.key, None, None)?;
+        Ok(())
+    }
+}
+
+/// The same User methods on a locked and an unlocked drive: signing in
+/// comes before unlocking. `$changed` records a change for the next
+/// Catalog Snapshot.
+macro_rules! user_methods {
+    ($changed:ident) => {
+        /// Whether anyone can sign in yet. A new Instance has no Users
+        /// until its Owner is made with the Setup Code.
+        pub fn has_users(&self) -> Result<bool> {
+            self.catalog.has_users()
+        }
+
+        /// Makes a new Instance's Owner, signed in on `machine`. Refused
+        /// once the Instance has any User.
+        pub fn make_owner(
+            &mut self,
+            user: &str,
+            password: &str,
+            machine: &str,
+        ) -> Result<SignInSecret> {
+            let secret = Users::new(&self.catalog)?.make_owner(user, password, machine)?;
+            self.$changed();
+            Ok(secret)
+        }
+
+        /// Signs `user` in on `machine`, giving it a Sign-in of its own.
+        /// The name is matched ignoring case.
+        pub fn sign_in(
+            &mut self,
+            user: &str,
+            password: &str,
+            machine: &str,
+        ) -> Result<SignInSecret> {
+            let secret = Users::new(&self.catalog)?.sign_in(user, password, machine)?;
+            self.$changed();
+            Ok(secret)
+        }
+
+        /// Who this Sign-in secret belongs to, if anyone.
+        pub fn signed_in(&self, secret: &SignInSecret) -> Result<Option<SignedIn>> {
+            Users::new(&self.catalog)?.signed_in(secret)
+        }
+
+        /// The machines `user` is signed in on, the most recently used first.
+        pub fn sign_ins(&self, user: &str) -> Result<Vec<SignIn>> {
+            Users::new(&self.catalog)?.sign_ins(user)
+        }
+
+        /// Signs out one of `user`'s Sign-ins; the others stay.
+        pub fn sign_out(&mut self, user: &str, sign_in: &str) -> Result<()> {
+            Users::new(&self.catalog)?.sign_out(user, sign_in)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Signs `user` out on every machine.
+        pub fn sign_out_everywhere(&mut self, user: &str) -> Result<()> {
+            Users::new(&self.catalog)?.sign_out_everywhere(user)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Changes the Password of whoever holds `secret`, given their
+        /// `current` one, and signs out their other Sign-ins: a changed
+        /// Password usually means the old one leaked.
+        pub fn change_password(
+            &mut self,
+            secret: &SignInSecret,
+            current: &str,
+            new: &str,
+        ) -> Result<()> {
+            Users::new(&self.catalog)?.change_password(secret, current, new)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Sets `user`'s Password without the old one, and signs them out
+        /// everywhere. Only for the box itself, the root of trust.
+        pub fn reset_password(&mut self, user: &str, new: &str) -> Result<()> {
+            Users::new(&self.catalog)?.reset_password(user, new)?;
+            self.$changed();
+            Ok(())
+        }
+    };
+}
+
+/// A one-time code that makes a new Instance's Owner (#177, ADR 0013). It
+/// lives only in the Instance's memory and its log: whoever can read the
+/// log already controls the machine.
+///
+/// Sixteen characters from Crockford's base32, 80 bits, shown in four
+/// groups of four. Typed back, case, spaces and dashes don't matter, and
+/// O, I and L read as 0, 1 and 1.
+pub struct SetupCode(String);
+
+/// Crockford's base32: no I, L, O or U.
+const SETUP_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+impl SetupCode {
+    #[must_use]
+    pub fn generate() -> Self {
+        let bits = random_bytes::<10>()
+            .iter()
+            .fold(0u128, |acc, &b| acc << 8 | u128::from(b));
+        let mut shown = String::with_capacity(19);
+        for i in 0..16 {
+            if i > 0 && i % 4 == 0 {
+                shown.push('-');
+            }
+            let symbol = (bits >> (5 * (15 - i))) & 0x1f;
+            shown.push(char::from(SETUP_CODE_ALPHABET[symbol as usize]));
+        }
+        SetupCode(shown)
+    }
+
+    /// The code itself, to print in the Instance's log.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `given` is this code, however it was typed. Compares hashes,
+    /// so how long it takes says nothing about how much of it was right.
+    #[must_use]
+    pub fn matches(&self, given: &str) -> bool {
+        let canonical = |code: &str| -> [u8; 32] {
+            let typed: String = code
+                .chars()
+                .filter(|c| !matches!(c, '-' | ' '))
+                .map(|c| match c.to_ascii_uppercase() {
+                    'O' => '0',
+                    'I' | 'L' => '1',
+                    c => c,
+                })
+                .collect();
+            Blake2s256::digest(typed.as_bytes()).into()
+        };
+        canonical(&self.0) == canonical(given)
+    }
+}
+
+impl fmt::Debug for SetupCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SetupCode(..)")
+    }
+}
+
+/// A Virtual Drive opened without its Passphrase: Users can sign in to it,
+/// and nothing else until it is unlocked.
+pub struct LockedDrive {
+    home: PathBuf,
+    catalog: Catalog,
+}
+
+impl LockedDrive {
+    pub fn open(home: &Path) -> Result<LockedDrive> {
+        let catalog_file = home.join(CATALOG_FILE);
+        if !catalog_file.exists() {
+            return Err(Error::NotInitialised(home.display().to_string()));
+        }
+        Ok(LockedDrive {
+            home: home.to_owned(),
+            catalog: Catalog::open(&catalog_file)?,
+        })
+    }
+
+    user_methods!(owe_snapshot);
+
+    /// A change made while locked: the Catalog Snapshot that records it is
+    /// owed until the drive is next unlocked. Failing to note it loses no
+    /// change, only its early snapshot.
+    fn owe_snapshot(&mut self) {
+        let _ = self.catalog.set_snapshot_owed(true);
+    }
+
+    /// Unlocks the drive; a wrong Passphrase is rejected.
+    pub fn unlock(&self, passphrase: &str) -> Result<Drive> {
+        Drive::open(&self.home, passphrase)
+    }
+}
+
+impl Drive {
+    user_methods!(snapshot_after_change);
+}

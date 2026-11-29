@@ -1,11 +1,11 @@
-//! Storage Accounts added from a Device (#185).
+//! Storage Accounts added from a signed-in computer (#185).
 
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use zenkumo_core::{DeviceToken, Drive, InitOptions, KdfCost, ReplicationFactor};
+use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor, SignInSecret};
 use zenkumo_instance::admin::{Admin, Done};
 use zenkumo_instance::{Client, Options, serve};
 
@@ -19,7 +19,11 @@ fn instance(home: &Path) -> Client {
         },
     )
     .unwrap();
-    let token = drive.add_device("laptop").unwrap().expose().to_owned();
+    let token = drive
+        .make_owner("Khanh", "correct horse battery", "laptop")
+        .unwrap()
+        .expose()
+        .to_owned();
     drop(drive);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -36,7 +40,7 @@ fn instance(home: &Path) -> Client {
         })
     });
     started.recv().unwrap();
-    Client::new(&url, DeviceToken::new(token), false).unwrap()
+    Client::new(&url, SignInSecret::new(token), false).unwrap()
 }
 
 #[test]

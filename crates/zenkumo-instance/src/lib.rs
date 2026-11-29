@@ -1,5 +1,5 @@
-//! The Zenkumo Instance as a long-running service that Devices reach over
-//! the network (ADR 0007), and the client a Device uses to reach it.
+//! The Zenkumo Instance as a long-running service that signed-in machines
+//! reach over the network (ADR 0007, 0013), and the client they use.
 //!
 //! The async runtime lives only here (ADR 0008): the core Drive stays
 //! synchronous, behind a lock, and each request uses it in turn on a
@@ -12,6 +12,6 @@ mod locks;
 mod server;
 mod webdav;
 
-pub use api::{Devices, Status, Upkeep, UpkeepJob};
-pub use client::{Client, ClientError, files};
+pub use api::{SignIn, SignIns, Status, Upkeep, UpkeepJob};
+pub use client::{Client, ClientError, SignInDetails, files};
 pub use server::{Options, serve};

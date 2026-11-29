@@ -1,4 +1,4 @@
-//! A Device lists, reads, writes and moves the Virtual Drive through its
+//! A signed-in computer lists, reads, writes and moves the Virtual Drive through its
 //! Client (#163, #164, #165, #166, #180).
 
 use std::net::TcpListener;
@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use zenkumo_core::{
-    DeviceToken, Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, Takeover,
+    Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, SignInSecret,
+    Takeover,
 };
 use zenkumo_instance::files::{Entry, Kind};
 use zenkumo_instance::{Client, ClientError, Options, serve};
@@ -36,7 +37,11 @@ fn keeping(
         },
     )
     .unwrap();
-    let token = drive.add_device("laptop").unwrap().expose().to_owned();
+    let token = drive
+        .make_owner("Khanh", "correct horse battery", "laptop")
+        .unwrap()
+        .expose()
+        .to_owned();
     let account = dir.path().join("account");
     std::fs::create_dir(&account).unwrap();
     let login = Login::LocalDir { path: account };
@@ -65,7 +70,7 @@ fn keeping(
         })
     });
     started.recv().unwrap();
-    let client = Client::new(&url, DeviceToken::new(token), false).unwrap();
+    let client = Client::new(&url, SignInSecret::new(token), false).unwrap();
     (dir, client)
 }
 

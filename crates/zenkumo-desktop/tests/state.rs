@@ -2,38 +2,33 @@
 
 mod common;
 
-use common::{PASSPHRASE, instance};
+use common::{OWNER, PASSPHRASE, PASSWORD, instance};
 use std::time::{Duration, SystemTime};
 
 use zenkumo_core::{LastScrub, ScrubReport};
 use zenkumo_desktop::overview::{Loaded, Overview, Room, attention, load};
-use zenkumo_desktop::sign_in::{
-    Field, InstanceAddress, Reached, is_setup_code, sign_in, sign_in_with_setup_code,
-};
+use zenkumo_desktop::sign_in::{Field, Given, InstanceAddress, Reached, resume, sign_in};
 
 #[test]
 fn signing_in_to_a_locked_instance_reaches_it_locked() {
     let instance = instance(false);
-    let (_, reached) = sign_in(&instance.address, &instance.token).unwrap();
+    let (_, reached) = resume(&instance.address, &instance.token).unwrap();
     assert_eq!(reached, Reached::Locked);
 }
 
 #[test]
 fn signing_in_to_an_unlocked_instance_reaches_it_unlocked() {
     let instance = instance(true);
-    let (_, reached) = sign_in(&instance.address, &instance.token).unwrap();
+    let (_, reached) = resume(&instance.address, &instance.token).unwrap();
     assert_eq!(reached, Reached::Unlocked);
 }
 
 #[test]
-fn an_unknown_device_token_is_said_next_to_the_token() {
+fn a_machine_signed_out_is_asked_for_its_name_and_password_again() {
     let instance = instance(true);
-    let error = sign_in(&instance.address, "not-a-token").unwrap_err();
-    assert_eq!(error.field, Field::DeviceToken);
-    assert!(
-        error.message.contains("does not know this Device Token"),
-        "{error:?}"
-    );
+    let error = resume(&instance.address, "made-up").unwrap_err();
+    assert_eq!(error.field, Field::Password);
+    assert!(error.message.contains("signed out"), "{error:?}");
 }
 
 #[test]
@@ -42,7 +37,7 @@ fn an_address_with_nothing_there_is_said_next_to_the_address() {
         url: "http://127.0.0.1:1".into(),
         allow_plain_http: false,
     };
-    let error = sign_in(&address, "token").unwrap_err();
+    let error = resume(&address, "token").unwrap_err();
     assert_eq!(error.field, Field::Address);
     assert!(error.message.contains("cannot reach"), "{error:?}");
 }
@@ -53,11 +48,11 @@ fn plain_http_to_another_machine_is_refused_unless_allowed() {
         url: "http://192.0.2.1:7878".into(),
         allow_plain_http: false,
     };
-    let error = sign_in(&address, "token").unwrap_err();
+    let error = resume(&address, "token").unwrap_err();
     assert_eq!(error.field, Field::Address);
     assert!(error.message.contains("Allow plain HTTP"), "{error:?}");
     address.allow_plain_http = true;
-    let error = sign_in(&address, "token").unwrap_err();
+    let error = resume(&address, "token").unwrap_err();
     assert!(!error.message.contains("plain HTTP"), "{error:?}");
 }
 
@@ -67,12 +62,24 @@ fn empty_fields_are_said_before_anything_is_reached() {
         url: " ".into(),
         allow_plain_http: false,
     };
-    assert_eq!(sign_in(&address, "t").unwrap_err().field, Field::Address);
+    assert_eq!(resume(&address, "t").unwrap_err().field, Field::Address);
     let address = InstanceAddress {
         url: "http://127.0.0.1:1".into(),
         allow_plain_http: false,
     };
-    assert_eq!(sign_in(&address, "").unwrap_err().field, Field::DeviceToken);
+    let given = |user: &str, password: &str| Given {
+        user: user.into(),
+        password: password.into(),
+        setup_code: String::new(),
+    };
+    assert_eq!(
+        sign_in(&address, &given(" ", "pw")).unwrap_err().field,
+        Field::User
+    );
+    assert_eq!(
+        sign_in(&address, &given("Khanh", "")).unwrap_err().field,
+        Field::Password
+    );
 }
 
 #[test]
@@ -237,33 +244,38 @@ fn too_few_storage_accounts_with_room_is_said_first() {
     );
 }
 
-#[test]
-fn a_setup_code_is_told_from_a_device_token_however_it_is_typed() {
-    assert!(is_setup_code("K7QM-3XWD-9FHT-P2RV"));
-    assert!(is_setup_code(" k7qm 3xwd 9fht p2rv "));
-    assert!(!is_setup_code(&"ab12".repeat(16)), "a Device Token");
-    assert!(!is_setup_code("K7QM-3XWD"));
+fn owner(setup_code: &str) -> Given {
+    Given {
+        user: OWNER.into(),
+        password: PASSWORD.into(),
+        setup_code: setup_code.into(),
+    }
 }
 
 #[test]
-fn the_first_device_signs_in_with_the_setup_code_and_keeps_a_device_token() {
+fn a_new_instances_owner_is_made_with_the_setup_code_and_stays_signed_in() {
     let (instance, code) = common::new_instance();
 
-    let (_, reached, token) = sign_in_with_setup_code(&instance.address, &code, "laptop").unwrap();
+    let (_, reached, secret) = sign_in(&instance.address, &owner(&code)).unwrap();
 
     assert_eq!(reached, Reached::Locked);
-    let (_, again) = sign_in(&instance.address, token.expose()).unwrap();
+    let (_, again) = resume(&instance.address, secret.expose()).unwrap();
     assert_eq!(again, Reached::Locked);
+    // The Owner then signs in like anyone, with no Setup Code.
+    sign_in(&instance.address, &owner("")).unwrap();
 }
 
 #[test]
-fn a_wrong_setup_code_or_no_name_is_said_next_to_its_field() {
+fn a_short_password_or_a_wrong_setup_code_is_said_next_to_its_field() {
     let (instance, code) = common::new_instance();
 
-    let error = sign_in_with_setup_code(&instance.address, &code, " ").unwrap_err();
-    assert_eq!(error.field, Field::DeviceName);
-    let error =
-        sign_in_with_setup_code(&instance.address, "AAAA-AAAA-AAAA-AAAA", "laptop").unwrap_err();
-    assert_eq!(error.field, Field::DeviceToken);
+    let short = Given {
+        password: "too short".into(),
+        ..owner(&code)
+    };
+    let error = sign_in(&instance.address, &short).unwrap_err();
+    assert!(error.message.contains("12"), "{}", error.message);
+    let error = sign_in(&instance.address, &owner("AAAA-AAAA-AAAA-AAAA")).unwrap_err();
+    assert_eq!(error.field, Field::SetupCode);
     assert!(error.message.contains("Setup Code"), "{}", error.message);
 }

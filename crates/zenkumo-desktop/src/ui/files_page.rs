@@ -604,12 +604,12 @@ impl ZenkumoApp {
                     Err(ClientError::NotFound(_)) => {
                         browser.listing = None;
                         browser.problem = Some(format!(
-                            "{folder} is no longer on the drive; it may have been moved or deleted on another Device"
+                            "{folder} is no longer on the drive; it may have been moved or deleted on another computer"
                         ));
                     }
                     // The Overview's next look says what is wrong, and
-                    // signs out a revoked Device Token or asks to Unlock.
-                    Err(ClientError::UnknownDeviceToken(_) | ClientError::Locked(_)) => {}
+                    // shows the sign-in form or asks to Unlock.
+                    Err(ClientError::NotSignedIn(_) | ClientError::Locked(_)) => {}
                     Err(e) => main.unreachable = Some(e.to_string()),
                 }
                 cx.notify();

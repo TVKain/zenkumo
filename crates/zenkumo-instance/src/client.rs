@@ -1,4 +1,5 @@
-//! A Device's side: reaching the Instance with its Device Token.
+//! A signed-in machine's side: reaching the Instance with its Sign-in
+//! secret.
 
 use std::io;
 use std::net::IpAddr;
@@ -8,13 +9,14 @@ use serde::de::DeserializeOwned;
 use ureq::Agent;
 use ureq::http::{Response, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
-use zenkumo_core::DeviceToken;
+use zenkumo_core::SignInSecret;
 
 use crate::admin::{Admin, Done};
 pub mod files;
 
 use crate::api::{
-    self, AddDevice, AddedDevice, Devices, Refusal, SetupRequest, Status, UnlockRequest,
+    self, ChangePassword, NewSignIn, Refusal, SetupRequest, SignInRequest, SignIns, Status,
+    UnlockRequest,
 };
 
 /// How long the Instance has to accept a connection.
@@ -27,9 +29,13 @@ pub enum ClientError {
     /// The Instance answered, and said no.
     #[error("{0}")]
     Refused(String),
-    /// The Instance does not know this Device Token.
+    /// The Instance knows no Sign-in with this secret: the machine was
+    /// signed out, or never signed in.
     #[error("{0}")]
-    UnknownDeviceToken(String),
+    NotSignedIn(String),
+    /// The name or Password given is wrong.
+    #[error("{0}")]
+    WrongPassword(String),
     /// The Passphrase given to unlock with is not the drive's.
     #[error("{0}")]
     WrongPassphrase(String),
@@ -51,7 +57,7 @@ pub enum ClientError {
     #[error("`{url}` is not the URL of an Instance; give one such as https://zenkumo.example.com")]
     BadUrl { url: String },
     #[error(
-        "{url} is plain HTTP to another machine, so the Device Token and Passphrase would cross the network unprotected; use https:// through a reverse proxy, or on a private network such as Tailscale pass --allow-plain-http"
+        "{url} is plain HTTP to another machine, so the Sign-in secret, Password and Passphrase would cross the network unprotected; use https:// through a reverse proxy, or on a private network such as Tailscale pass --allow-plain-http"
     )]
     PlainHttp { url: String },
     #[error("cannot reach the Instance at {url}: {why}")]
@@ -62,10 +68,10 @@ pub enum ClientError {
     Garbled { url: String, detail: String },
 }
 
-/// A connection from this Device to the Instance at one URL.
+/// A connection from this machine to the Instance at one URL.
 pub struct Client {
     url: String,
-    token: DeviceToken,
+    secret: SignInSecret,
     /// For requests answered at once.
     quick: Agent,
     /// For administration, which may run as long as a scrub of the drive.
@@ -74,7 +80,7 @@ pub struct Client {
     answer: Duration,
 }
 
-/// Shows which Instance, never the Device Token.
+/// Shows which Instance, never the Sign-in secret.
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
@@ -88,12 +94,12 @@ impl Client {
     /// unless the Instance is on this machine or `allow_plain_http`.
     pub fn new(
         url: &str,
-        token: DeviceToken,
+        secret: SignInSecret,
         allow_plain_http: bool,
     ) -> Result<Client, ClientError> {
         Client::with_timeouts(
             url,
-            token,
+            secret,
             allow_plain_http,
             CONNECT_TIMEOUT,
             ANSWER_TIMEOUT,
@@ -120,7 +126,7 @@ impl Client {
 
     fn with_timeouts(
         url: &str,
-        token: DeviceToken,
+        secret: SignInSecret,
         allow_plain_http: bool,
         connect: Duration,
         answer: Duration,
@@ -148,35 +154,52 @@ impl Client {
             quick: agent(Some(answer)),
             patient: agent(None),
             url,
-            token,
+            secret,
             connect,
             answer,
         })
     }
 
-    /// Signs this Device in to a new Instance, one with no Devices yet, with
-    /// the one-time Setup Code from the Instance's log, under `name`.
-    /// Returns its Device Token (#177).
-    pub fn sign_in_with_setup_code(
+    /// Makes a new Instance's Owner, one with no Users yet, with the
+    /// one-time Setup Code from the Instance's log, and signs them in on
+    /// this machine. Returns the Sign-in's secret (#177, ADR 0013).
+    pub fn make_owner(
         url: &str,
         allow_plain_http: bool,
         code: &str,
-        name: &str,
-    ) -> Result<DeviceToken, ClientError> {
-        let client = Client::new(url, DeviceToken::new(""), allow_plain_http)?;
+        sign_in: &SignInDetails<'_>,
+    ) -> Result<SignInSecret, ClientError> {
+        let client = Client::new(url, SignInSecret::new(""), allow_plain_http)?;
         let response = client
             .quick
             .post(client.url(api::SETUP))
             .send_json(&SetupRequest {
                 code: code.to_owned(),
-                name: name.to_owned(),
+                sign_in: sign_in.request(),
             });
         let mut response = client.answer(response).map_err(|e| match e {
             ClientError::WrongPassphrase(why) => ClientError::WrongSetupCode(why),
             e => e,
         })?;
-        let added: AddedDevice = client.json(&mut response)?;
-        Ok(DeviceToken::new(added.token))
+        let made: NewSignIn = client.json(&mut response)?;
+        Ok(SignInSecret::new(made.secret))
+    }
+
+    /// Signs a User in on this machine with their name and Password.
+    /// Returns the Sign-in's secret.
+    pub fn sign_in(
+        url: &str,
+        allow_plain_http: bool,
+        sign_in: &SignInDetails<'_>,
+    ) -> Result<SignInSecret, ClientError> {
+        let client = Client::new(url, SignInSecret::new(""), allow_plain_http)?;
+        let response = client
+            .quick
+            .post(client.url(api::SIGN_IN))
+            .send_json(sign_in.request());
+        let mut response = client.answer(response).map_err(wrong_password)?;
+        let made: NewSignIn = client.json(&mut response)?;
+        Ok(SignInSecret::new(made.secret))
     }
 
     /// Unlocks the Instance with the Passphrase.
@@ -217,39 +240,20 @@ impl Client {
         self.json(&mut response)
     }
 
-    /// Allows a new Device, returning its Device Token.
-    pub fn add_device(&self, name: &str) -> Result<DeviceToken, ClientError> {
+    /// The signed-in User's Sign-ins, and which one this machine's is.
+    pub fn sign_ins(&self) -> Result<SignIns, ClientError> {
         let response = self
             .quick
-            .post(self.url(api::DEVICES))
-            .header("Authorization", self.authorization())
-            .send_json(&AddDevice {
-                name: name.to_owned(),
-            });
-        let mut response = self.answer(response)?;
-        let added: AddedDevice = self.json(&mut response)?;
-        Ok(DeviceToken::new(added.token))
-    }
-
-    /// The names of the Devices allowed to reach the Instance.
-    pub fn devices(&self) -> Result<Vec<String>, ClientError> {
-        Ok(self.device_list()?.names)
-    }
-
-    /// The Devices allowed to reach the Instance, and which one this is.
-    pub fn device_list(&self) -> Result<Devices, ClientError> {
-        let response = self
-            .quick
-            .get(self.url(api::DEVICES))
+            .get(self.url(api::SIGN_INS))
             .header("Authorization", self.authorization())
             .call();
         let mut response = self.answer(response)?;
         self.json(&mut response)
     }
 
-    /// Shuts out the Device called `name`.
-    pub fn revoke_device(&self, name: &str) -> Result<(), ClientError> {
-        let path = api::DEVICE.replace("{name}", &percent_encode(name));
+    /// Signs out one of the signed-in User's Sign-ins, by id.
+    pub fn sign_out(&self, sign_in: &str) -> Result<(), ClientError> {
+        let path = api::SIGN_IN_BY_ID.replace("{id}", &percent_encode(sign_in));
         let response = self
             .quick
             .delete(self.url(&path))
@@ -258,12 +262,36 @@ impl Client {
         self.answer(response).map(drop)
     }
 
+    /// Signs the signed-in User out on every machine, this one included.
+    pub fn sign_out_everywhere(&self) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .delete(self.url(api::SIGN_INS))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map(drop)
+    }
+
+    /// Changes the signed-in User's Password, which signs out their other
+    /// Sign-ins.
+    pub fn change_password(&self, current: &str, new: &str) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .post(self.url(api::PASSWORD))
+            .header("Authorization", self.authorization())
+            .send_json(&ChangePassword {
+                current: current.to_owned(),
+                new: new.to_owned(),
+            });
+        self.answer(response).map_err(wrong_password).map(drop)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.url)
     }
 
     fn authorization(&self) -> String {
-        format!("Bearer {}", self.token.expose())
+        format!("Bearer {}", self.secret.expose())
     }
 
     /// The response, if the Instance accepted the request.
@@ -285,7 +313,7 @@ impl Client {
             detail: format!("it answered {status}"),
         })?;
         Err(match status.as_u16() {
-            401 => ClientError::UnknownDeviceToken(refusal.error),
+            401 => ClientError::NotSignedIn(refusal.error),
             403 => ClientError::WrongPassphrase(refusal.error),
             423 => ClientError::Locked(refusal.error),
             _ => ClientError::Refused(refusal.error),
@@ -332,6 +360,33 @@ impl Client {
     }
 }
 
+/// Who signs in, and on which machine.
+pub struct SignInDetails<'a> {
+    pub user: &'a str,
+    pub password: &'a str,
+    /// What to call this machine on the User's list of Sign-ins.
+    pub machine: &'a str,
+}
+
+impl SignInDetails<'_> {
+    fn request(&self) -> SignInRequest {
+        SignInRequest {
+            user: self.user.to_owned(),
+            password: self.password.to_owned(),
+            machine: self.machine.to_owned(),
+        }
+    }
+}
+
+/// A 403 from signing in or changing a Password is a wrong Password, not a
+/// wrong Passphrase.
+fn wrong_password(e: ClientError) -> ClientError {
+    match e {
+        ClientError::WrongPassphrase(why) => ClientError::WrongPassword(why),
+        e => e,
+    }
+}
+
 /// Whether `host`, from a URL, is this machine.
 fn on_this_machine(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -345,7 +400,7 @@ fn on_this_machine(host: &str) -> bool {
 /// Why a TLS connection failed, in words that say what to check.
 fn insecure(error: &ureq::Error) -> String {
     format!(
-        "no secure connection ({error}); is it served over HTTPS, with a certificate this Device trusts?"
+        "no secure connection ({error}); is it served over HTTPS, with a certificate this machine trusts?"
     )
 }
 
@@ -369,7 +424,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use zenkumo_core::DeviceToken;
+    use zenkumo_core::SignInSecret;
 
     use super::{Client, ClientError};
     use crate::admin::{Admin, Done};
@@ -429,7 +484,7 @@ mod tests {
     fn client(url: &str) -> Client {
         Client::with_timeouts(
             url,
-            DeviceToken::new("token".to_owned()),
+            SignInSecret::new("secret"),
             false,
             Duration::from_secs(1),
             Duration::from_secs(1),

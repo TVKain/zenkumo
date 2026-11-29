@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zenkumo_core::{
-    DeviceToken, Drive, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount, Progress,
-    ReplicationFactor, Takeover,
+    Drive, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount, Progress, ReplicationFactor,
+    SignInSecret, Takeover,
 };
 use zenkumo_instance::admin::{Admin, Done};
 use zenkumo_instance::{Client, Options, Upkeep, UpkeepJob, serve};
@@ -17,7 +17,7 @@ use zenkumo_instance::{Client, Options, Upkeep, UpkeepJob, serve};
 const READ: Duration = Duration::from_millis(800);
 
 /// An Instance on one slow Provider holding three one-Chunk files, and a
-/// way to make a Device's client for it. Keep the folder while it runs.
+/// way to make a signed-in client for it. Keep the folder while it runs.
 fn slow_instance() -> (tempfile::TempDir, impl Fn() -> Client) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -31,7 +31,11 @@ fn slow_instance() -> (tempfile::TempDir, impl Fn() -> Client) {
         },
     )
     .unwrap();
-    let token = drive.add_device("laptop").unwrap().expose().to_owned();
+    let token = drive
+        .make_owner("Khanh", "correct horse battery", "laptop")
+        .unwrap()
+        .expose()
+        .to_owned();
     let login = Login::Fake {
         path: account.clone(),
         kind: FakeKind::Alpha,
@@ -61,7 +65,7 @@ fn slow_instance() -> (tempfile::TempDir, impl Fn() -> Client) {
         })
     });
     started.recv().unwrap();
-    let client = move || Client::new(&url, DeviceToken::new(token.clone()), false).unwrap();
+    let client = move || Client::new(&url, SignInSecret::new(token.clone()), false).unwrap();
     (dir, client)
 }
 
@@ -75,7 +79,7 @@ fn the_instance_answers_while_a_scrub_runs_on_a_slow_provider() {
     };
     // Asked again and again until the Scrub ends: the Instance's own Scrub,
     // due at start, runs first, and then the one asked for.
-    // Several Devices ask at once, so a step that took the drive straight
+    // Several computers ask at once, so a step that took the drive straight
     // back, ahead of a request already waiting for it, would show.
     let askers: Vec<_> = (0..4)
         .map(|_| {

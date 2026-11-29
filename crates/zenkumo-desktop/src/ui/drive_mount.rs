@@ -16,14 +16,14 @@ use super::notice::{Kind, notice, titled};
 use super::{Main, Screen, ZenkumoApp, muted};
 use crate::mount::{self, ALLOW_BASIC_AUTH, MountError, Mounted, Os};
 
-/// How long the Device Token stays on the clipboard for Finder to be
+/// How long the Sign-in secret stays on the clipboard for Finder to be
 /// given it.
 pub(super) const TOKEN_ON_CLIPBOARD: Duration = Duration::from_secs(60);
 
 /// Why the last mount or unmount failed.
 pub(super) enum DriveProblem {
     Said(String),
-    /// Windows won't give a plain-HTTP Instance the Device Token.
+    /// Windows won't give a plain-HTTP Instance the Sign-in secret.
     PlainHttpOnWindows,
 }
 
@@ -72,7 +72,7 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
             let mut bar = h_flex().gap_2();
             if mounting && os.asks_for_the_token() {
                 bar = bar.child(muted(
-                    "Device Token copied: paste it as the password when Finder asks",
+                    "Sign-in secret copied: paste it as the password when Finder asks",
                     cx,
                 ));
             }
@@ -136,7 +136,7 @@ pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyEl
                 "drive-problem",
                 Kind::Problem,
                 Some("Windows won't open a plain-HTTP drive".into()),
-                "It sends the Device Token only over HTTPS. Put HTTPS in front of the \
+                "It sends the Sign-in secret only over HTTPS. Put HTTPS in front of the \
                  Instance, or, on a network you trust, run this in PowerShell as \
                  administrator, then try again:",
                 cx,
@@ -228,7 +228,7 @@ impl ZenkumoApp {
         .detach();
     }
 
-    /// Puts the Device Token on the clipboard, and takes it off again after
+    /// Puts the Sign-in secret on the clipboard, and takes it off again after
     /// a minute if it is still there.
     fn token_on_clipboard(&self, token: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));
@@ -293,7 +293,7 @@ impl ZenkumoApp {
     }
 
     /// Unmounts the Virtual Drive, if it is mounted, without waiting: on
-    /// signing out, since the drive was mounted with this Device's token.
+    /// signing out, since the drive was mounted with this computer's Sign-in.
     pub(super) fn unmount_on_sign_out(&self) {
         if let Screen::Main(main) = &self.screen
             && let DriveState::Mounted(m) = &main.drive

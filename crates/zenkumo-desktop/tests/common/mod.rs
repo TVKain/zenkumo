@@ -1,4 +1,5 @@
-//! A real Instance on a temp folder, for the app to reach as a Device.
+//! A real Instance on a temp folder, for the app to reach, its Owner
+//! signed in on "laptop".
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
@@ -19,6 +20,8 @@ use zenkumo_instance::admin::Admin;
 use zenkumo_instance::{Client, Options, serve};
 
 pub const PASSPHRASE: &str = "pw";
+pub const OWNER: &str = "Khanh";
+pub const PASSWORD: &str = "correct horse battery";
 
 pub struct Instance {
     pub address: InstanceAddress,
@@ -26,7 +29,8 @@ pub struct Instance {
     pub dir: TempDir,
 }
 
-/// An Instance with one Device, "laptop", serving until the test ends.
+/// An Instance with its Owner signed in on "laptop", serving until the
+/// test ends.
 pub fn instance(unlocked: bool) -> Instance {
     let dir = tempfile::tempdir().unwrap();
     let (home, token) = init(&dir);
@@ -73,8 +77,8 @@ pub fn slow_instance(read: Duration) -> Instance {
     }
 }
 
-/// A new Instance, locked, with no Devices yet; and the Setup Code it
-/// logged for its first Device. Its `token` is empty.
+/// A new Instance, locked, with no Owner yet; and the Setup Code it
+/// logged to make one with. Its `token` is empty.
 pub fn new_instance() -> (Instance, String) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -167,7 +171,8 @@ pub fn unlocked_then_restarted() -> (Instance, String) {
     (instance, locked)
 }
 
-/// A new drive in `dir`, with one Device; its home and Device Token.
+/// A new drive in `dir`, its Owner signed in on "laptop"; its home and
+/// that Sign-in's secret.
 fn init(dir: &TempDir) -> (PathBuf, String) {
     let home = dir.path().join("home");
     let mut drive = Drive::init(
@@ -179,7 +184,11 @@ fn init(dir: &TempDir) -> (PathBuf, String) {
         },
     )
     .unwrap();
-    let token = drive.add_device("laptop").unwrap().expose().to_owned();
+    let token = drive
+        .make_owner(OWNER, PASSWORD, "laptop")
+        .unwrap()
+        .expose()
+        .to_owned();
     (home, token)
 }
 
@@ -336,7 +345,7 @@ impl Instance {
     pub fn client(&self) -> Client {
         Client::new(
             &self.address.url,
-            zenkumo_core::DeviceToken::new(self.token.clone()),
+            zenkumo_core::SignInSecret::new(self.token.clone()),
             false,
         )
         .unwrap()

@@ -20,7 +20,7 @@ use zenkumo_desktop::ui::{LaunchAtLogin, PAGE_KEYS, ZenkumoApp};
 /// Long enough for a real round trip to the Instance.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Remembers `instance` and its Device Token, or nothing.
+/// Remembers `instance` and its Sign-in secret, or nothing.
 fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     let tokens = ForThisRun::default();
@@ -38,10 +38,11 @@ fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
 /// How often the app looks at the Instance in these tests.
 const POLL: Duration = Duration::from_secs(2);
 
-/// How long a copied Device Token stays on the clipboard in these tests.
+/// How long a Sign-in secret put on the clipboard for Finder stays there in
+/// these tests.
 const CLIPBOARD: Duration = Duration::from_secs(3);
 
-/// Remembers the Instance at `url`, with `instance`'s Device Token.
+/// Remembers the Instance at `url`, with `instance`'s Sign-in secret.
 fn remembered_at(instance: &Instance, url: &str) -> Remembered {
     let mut address = instance.address.clone();
     url.clone_into(&mut address.url);
@@ -91,13 +92,7 @@ fn open_custom(
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
-                tweak(
-                    ZenkumoApp::new(remembered, window, cx)
-                        .polling_every(every)
-                        .clipboard_clears_after(CLIPBOARD),
-                )
-            })
+            cx.new(|cx| tweak(ZenkumoApp::new(remembered, window, cx).polling_every(every)))
         })
         .expect("open the window")
         .0
@@ -204,14 +199,15 @@ async fn a_wrong_passphrase_is_said_next_to_the_field(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn signing_in_remembers_the_instance_and_the_device_token(cx: &mut TestAppContext) {
+async fn signing_in_remembers_the_instance_and_the_sign_in(cx: &mut TestAppContext) {
     let instance = instance(true);
     instance.add_account("a", None);
     let window = open(cx, remembered(&instance, false));
 
     wait_for_id(cx, window, "address").await;
     type_into(cx, window, "address", &instance.address.url);
-    type_into(cx, window, "device-token", &instance.token);
+    type_into(cx, window, "user", common::OWNER);
+    type_into(cx, window, "password", common::PASSWORD);
     click(cx, window, "sign-in");
 
     on_overview(cx, window).await;
@@ -224,15 +220,15 @@ async fn signing_in_remembers_the_instance_and_the_device_token(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-async fn the_first_device_signs_in_with_the_instances_setup_code(cx: &mut TestAppContext) {
+async fn the_owner_is_made_with_the_instances_setup_code(cx: &mut TestAppContext) {
     let (instance, code) = common::new_instance();
     let window = open(cx, remembered(&instance, false));
 
     wait_for_id(cx, window, "address").await;
-    assert!(!exists(cx, window, "device-name"), "only for a Setup Code");
     type_into(cx, window, "address", &instance.address.url);
-    type_into(cx, window, "device-token", &code.to_lowercase());
-    wait_for_id(cx, window, "device-name").await;
+    type_into(cx, window, "user", common::OWNER);
+    type_into(cx, window, "password", common::PASSWORD);
+    type_into(cx, window, "setup-code", &code.to_lowercase());
     click(cx, window, "sign-in");
 
     wait_for_id(cx, window, "passphrase").await;
@@ -242,17 +238,25 @@ async fn the_first_device_signs_in_with_the_instances_setup_code(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-async fn an_unknown_device_token_is_said_next_to_the_token(cx: &mut TestAppContext) {
+async fn a_wrong_password_is_said_next_to_the_password_and_the_name_stays(cx: &mut TestAppContext) {
     let instance = instance(true);
     let window = open(cx, remembered(&instance, false));
 
     wait_for_id(cx, window, "address").await;
     type_into(cx, window, "address", &instance.address.url);
-    type_into(cx, window, "device-token", "not-a-token");
+    type_into(cx, window, "user", common::OWNER);
+    type_into(cx, window, "password", "not the password");
     click(cx, window, "sign-in");
 
-    wait_for_id(cx, window, "device-token-error").await;
-    assert!(label(cx, window, "device-token-error").contains("does not know this Device Token"));
+    wait_for_id(cx, window, "password-error").await;
+    assert!(label(cx, window, "password-error").contains("don't match"));
+
+    // Only the Password is typed again, once a wrong one stops holding
+    // sign-in back.
+    std::thread::sleep(Duration::from_millis(1500));
+    type_into(cx, window, "password", common::PASSWORD);
+    click(cx, window, "sign-in");
+    on_overview(cx, window).await;
 }
 
 #[gpui_kit::test]
@@ -510,113 +514,96 @@ async fn an_edit_renames_the_storage_account(cx: &mut TestAppContext) {
     assert!(!exists(cx, window, "account-a"));
 }
 
-async fn devices(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
+/// The Sign-ins page, with `instance`'s laptop Sign-in listed; its id.
+async fn sign_ins(cx: &mut TestAppContext, instance: &Instance) -> (AnyWindowHandle, String) {
+    let laptop = zenkumo_desktop::sign_ins::list(&instance.client())
+        .unwrap()
+        .this_sign_in;
     let window = open(cx, remembered(instance, true));
     on_overview(cx, window).await;
     cx.update_window(window, |_, window, cx| {
         window.within("sidebar").click("0-3", cx);
     })
     .unwrap();
-    wait_for_id(cx, window, "device-laptop").await;
-    window
+    wait_for_id(cx, window, leak(format!("sign-in-{laptop}"))).await;
+    (window, laptop)
+}
+
+/// An id for the window's lookups, which take `&'static str`.
+fn leak(id: String) -> &'static str {
+    Box::leak(id.into_boxed_str())
 }
 
 fn clipboard(cx: &mut TestAppContext) -> Option<String> {
     cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
 }
 
-#[gpui_kit::test]
-async fn the_devices_page_says_which_one_is_this_computer(cx: &mut TestAppContext) {
-    let instance = instance(true);
-    let window = devices(cx, &instance).await;
-    assert_eq!(label(cx, window, "device-laptop"), "laptop, this computer");
+/// Signs `instance`'s Owner in again on "phone"; that Sign-in's id.
+fn phone(instance: &Instance) -> String {
+    let given = zenkumo_desktop::sign_in::Given {
+        user: common::OWNER.into(),
+        password: common::PASSWORD.into(),
+        setup_code: String::new(),
+    };
+    let (client, _, _) = zenkumo_desktop::sign_in::sign_in(&instance.address, &given).unwrap();
+    zenkumo_desktop::sign_ins::list(&client)
+        .unwrap()
+        .this_sign_in
 }
 
 #[gpui_kit::test]
-async fn an_added_device_shows_its_token_once_to_copy(cx: &mut TestAppContext) {
+async fn the_sign_ins_page_says_which_one_is_this_computer(cx: &mut TestAppContext) {
     let instance = instance(true);
-    let window = devices(cx, &instance).await;
-
-    click(cx, window, "add-device");
-    wait_for_id(cx, window, "device-name").await;
-    type_into(cx, window, "device-name", "phone");
-    click(cx, window, "save-device");
-    wait_for_id(cx, window, "new-device-token").await;
-    let token = label(cx, window, "new-device-token");
+    let (window, laptop) = sign_ins(cx, &instance).await;
+    let row = label(cx, window, leak(format!("sign-in-{laptop}")));
     assert!(
-        zenkumo_desktop::sign_in::sign_in(&instance.address, &token).is_ok(),
-        "the token shown is phone's: {token:?}"
+        row.starts_with("laptop, this computer, last used "),
+        "{row}"
     );
-
-    click(cx, window, "copy-token");
-    assert_eq!(clipboard(cx).as_deref(), Some(token.as_str()));
-    click(cx, window, "done-device");
-    wait_for_gone(cx, window, "new-device-token").await;
-    wait_for_id(cx, window, "device-phone").await;
-    assert_eq!(label(cx, window, "device-phone"), "phone");
-
-    cx.wait_for(window, PATIENCE, |_, cx| {
-        cx.read_from_clipboard().and_then(|c| c.text()) != Some(token.clone())
-    })
-    .await;
 }
 
 #[gpui_kit::test]
-async fn closing_before_copying_the_token_asks_first(cx: &mut TestAppContext) {
+async fn signing_out_another_computer_removes_it(cx: &mut TestAppContext) {
     let instance = instance(true);
-    let window = devices(cx, &instance).await;
-    click(cx, window, "add-device");
-    wait_for_id(cx, window, "device-name").await;
-    type_into(cx, window, "device-name", "phone");
-    click(cx, window, "save-device");
-    wait_for_id(cx, window, "new-device-token").await;
+    let phone = phone(&instance);
+    let (window, laptop) = sign_ins(cx, &instance).await;
+    let row = leak(format!("sign-in-{phone}"));
+    wait_for_id(cx, window, row).await;
 
-    click(cx, window, "done-device");
-    wait_for_id(cx, window, "not-copied").await;
-    assert!(exists(cx, window, "new-device-token"), "still open");
+    click(cx, window, leak(format!("sign-out-{phone}")));
+    wait_for_id(cx, window, "confirm-sign-out").await;
+    click(cx, window, "confirm-sign-out");
 
-    click(cx, window, "close-anyway");
-    wait_for_gone(cx, window, "new-device-token").await;
+    wait_for_gone(cx, window, row).await;
+    assert!(exists(cx, window, leak(format!("sign-in-{laptop}"))));
 }
 
 #[gpui_kit::test]
-async fn a_taken_device_name_is_said_next_to_it(cx: &mut TestAppContext) {
+async fn signing_out_this_computer_signs_the_app_out(cx: &mut TestAppContext) {
     let instance = instance(true);
-    let window = devices(cx, &instance).await;
-    click(cx, window, "add-device");
-    wait_for_id(cx, window, "device-name").await;
-    type_into(cx, window, "device-name", "laptop");
-    click(cx, window, "save-device");
-    wait_for_label(cx, window, "device-name-error", |l| l.contains("laptop")).await;
-}
+    let (window, laptop) = sign_ins(cx, &instance).await;
 
-#[gpui_kit::test]
-async fn revoking_another_device_removes_it(cx: &mut TestAppContext) {
-    let instance = instance(true);
-    zenkumo_desktop::devices::add(&instance.client(), "phone").unwrap();
-    let window = devices(cx, &instance).await;
-    wait_for_id(cx, window, "device-phone").await;
-
-    click(cx, window, "revoke-phone");
-    wait_for_id(cx, window, "confirm-revoke").await;
-    click(cx, window, "confirm-revoke");
-
-    wait_for_gone(cx, window, "device-phone").await;
-    assert!(exists(cx, window, "device-laptop"));
-}
-
-#[gpui_kit::test]
-async fn revoking_this_computer_signs_the_app_out(cx: &mut TestAppContext) {
-    let instance = instance(true);
-    let window = devices(cx, &instance).await;
-
-    click(cx, window, "revoke-laptop");
-    wait_for_label(cx, window, "revoke-warning", |l| l.contains("sign")).await;
-    click(cx, window, "confirm-revoke");
+    click(cx, window, leak(format!("sign-out-{laptop}")));
+    wait_for_label(cx, window, "sign-out-warning", |l| l.contains("sign")).await;
+    click(cx, window, "confirm-sign-out");
 
     wait_for_id(cx, window, "address").await;
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
     assert_eq!(settings.instance(), None);
+}
+
+#[gpui_kit::test]
+async fn signing_out_everywhere_signs_the_app_out(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    phone(&instance);
+    let (window, _) = sign_ins(cx, &instance).await;
+
+    click(cx, window, "sign-out-everywhere");
+    wait_for_id(cx, window, "confirm-sign-out").await;
+    click(cx, window, "confirm-sign-out");
+
+    wait_for_id(cx, window, "address").await;
+    assert!(zenkumo_desktop::sign_ins::list(&instance.client()).is_err());
 }
 
 async fn settings(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHandle {
@@ -856,7 +843,7 @@ async fn windows_refusing_a_plain_http_drive_says_how_to_allow_it(cx: &mut TestA
     wait_for_id(cx, window, "drive-problem").await;
     assert_eq!(
         label(cx, window, "drive-problem"),
-        "Windows won't open a plain-HTTP drive. It sends the Device Token only over HTTPS. \
+        "Windows won't open a plain-HTTP drive. It sends the Sign-in secret only over HTTPS. \
          Put HTTPS in front of the Instance, or, on a network you trust, run this in \
          PowerShell as administrator, then try again:"
     );
@@ -919,13 +906,13 @@ async fn every_page_is_reached_from_the_keyboard(cx: &mut TestAppContext) {
     let window = open(cx, remembered(&instance, true));
     wait_for_id(cx, window, "files").await;
 
-    let [files, overview, accounts, devices, settings] = PAGE_KEYS;
+    let [files, overview, accounts, sign_ins, settings] = PAGE_KEYS;
     press(cx, window, overview);
     wait_for_id(cx, window, "replication-factor").await;
     press(cx, window, accounts);
     wait_for_id(cx, window, "add-account").await;
-    press(cx, window, devices);
-    wait_for_id(cx, window, "add-device").await;
+    press(cx, window, sign_ins);
+    wait_for_id(cx, window, "sign-out-everywhere").await;
     press(cx, window, settings);
     wait_for_id(cx, window, "rf-lower").await;
     press(cx, window, files);

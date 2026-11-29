@@ -1,3 +1,4 @@
+use crate::drive::users::MIN_PASSWORD_CHARS;
 use crate::provider::ProviderError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -43,10 +44,23 @@ pub enum Error {
     ChunkHasNoReplicas { path: String, index: u64 },
     #[error("a Storage Account named {0} already exists")]
     StorageAccountExists(String),
-    #[error("a Device named {0} already exists")]
-    DeviceExists(String),
-    #[error("no Device named {0}")]
-    UnknownDevice(String),
+    #[error("a User named {0} already exists")]
+    UserExists(String),
+    #[error("no User named {0}")]
+    UnknownUser(String),
+    #[error("no Sign-in {0}")]
+    UnknownSignIn(String),
+    /// A wrong name or Password: which of the two isn't said.
+    #[error("wrong name or Password")]
+    WrongPassword,
+    #[error("a Password needs at least {MIN_PASSWORD_CHARS} characters")]
+    PasswordTooShort,
+    /// A User's or a machine's name that can't be used, and why.
+    #[error("{0}")]
+    InvalidName(String),
+    /// The Owner is made only once, on a new Instance.
+    #[error("this Instance has its Owner already; sign in instead")]
+    AlreadySetUp,
     #[error("no Storage Account named {0}")]
     UnknownStorageAccount(String),
     #[error("cannot add {name}: that storage is already Storage Account {existing}")]
@@ -92,7 +106,7 @@ pub enum Error {
     )]
     NoRoom { needed: u32, found: u32 },
     #[error(
-        "the Instance at {0} serves this drive, and is its only writer; make this change from a Device with --instance {0}, or stop the Instance"
+        "the Instance at {0} serves this drive, and is its only writer; make this change with --instance {0}, or stop the Instance"
     )]
     Served(String),
     #[error("cannot serve {0}: an Instance already serves it, or a local command is writing to it")]

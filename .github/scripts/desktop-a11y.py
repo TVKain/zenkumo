@@ -5,7 +5,7 @@ are done with the keyboard. Buttons are pressed through the action a
 screen reader would use. On each screen it checks what Orca would say,
 and lists everything missing before failing.
 
-Usage: desktop-a11y.py <instance url> <device token> <passphrase> <tree file>
+Usage: desktop-a11y.py <instance url> <user> <password> <passphrase> <tree file>
 """
 
 import shutil
@@ -15,7 +15,7 @@ import time
 
 import pyatspi
 
-URL, TOKEN, PASSPHRASE, TREE_FILE = sys.argv[1:5]
+URL, USER, PASSWORD, PASSPHRASE, TREE_FILE = sys.argv[1:6]
 NAMED_ROLES = {
     "button", "push button", "toggle button", "check box", "radio button",
     "entry", "password text", "spin button", "combo box", "tree item",
@@ -169,16 +169,19 @@ if find(named("Instance address"), "the sign-in form") is None:
     screen("Start")
     finish()
 
-# Sign in, first with a token the Instance doesn't know.
+# Sign in, first with a wrong Password.
 s = screen("Sign in")
 heading(s, "Sign in", "Sign in to your Instance")
 type_into("Instance address", URL)
-type_into("Setup Code or Device Token", "not-a-token")
+type_into("Name", USER)
+type_into("Password", "not the password")
 press("Sign in")
-if find(lambda n: "does not know this Device Token" in (n.name or "") + (n.description or ""), "") is None:
-    problems.append("Sign in: an unknown Device Token isn't said")
-screen("Sign in, unknown Device Token")
-type_into("Setup Code or Device Token", TOKEN)
+if find(lambda n: "don't match" in (n.name or "") + (n.description or ""), "") is None:
+    problems.append("Sign in: a wrong Password isn't said")
+screen("Sign in, wrong Password")
+# A wrong Password holds Sign in back for a moment.
+time.sleep(2.5)
+type_into("Password", PASSWORD)
 press("Sign in")
 
 # Unlock, first with a wrong Passphrase.
@@ -252,17 +255,17 @@ expect(s, "Storage Accounts", lambda n: n.getRoleName() == "button" and "home-di
        "no button says it acts on 'home-disk'")
 
 key("ctrl+4")
-find(named("Add Device"), "")
+find(named("Sign out everywhere\u2026"), "")
 time.sleep(1)
-s = screen("Devices")
-heading(s, "Devices", "Devices")
-for device in ("laptop", "phone"):
-    expect(s, "Devices", lambda n, d=device: d in (n.name or "") and n.getRoleName() != "button",
-           f"the Device {device!r} isn't said")
-expect(s, "Devices", lambda n: n.getRoleName() == "button" and (n.name or "").startswith("Revoke phone"),
-       "no Revoke button names the Device it revokes")
-expect(s, "Devices", named("laptop, this computer", "list item"),
-       "which Device is this computer isn't said")
+s = screen("Sign-ins")
+heading(s, "Sign-ins", "Sign-ins")
+for machine in ("laptop", "phone"):
+    expect(s, "Sign-ins", lambda n, m=machine: (n.name or "").startswith(m + ", ")
+           and n.getRoleName() != "button", f"the Sign-in on {machine!r} isn't said")
+expect(s, "Sign-ins", lambda n: n.getRoleName() == "button" and (n.name or "").startswith("Sign out phone"),
+       "no Sign out button names the computer it signs out")
+expect(s, "Sign-ins", lambda n: ", this computer, last used " in (n.name or "")
+       and n.getRoleName() == "list item", "which Sign-in is this computer isn't said")
 
 key("ctrl+5")
 find(named("Change Passphrase"), "")
