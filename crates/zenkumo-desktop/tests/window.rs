@@ -987,11 +987,14 @@ fn tree(dir: &std::path::Path) -> Vec<String> {
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
+            // Always with `/`, so the same tree reads the same on Windows.
             let rel = path
                 .strip_prefix(root)
                 .unwrap()
-                .to_string_lossy()
-                .into_owned();
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             if path.is_dir() {
                 out.push(format!("{rel}/"));
                 walk(root, &path, out);
