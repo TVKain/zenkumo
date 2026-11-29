@@ -279,18 +279,7 @@ fn live_discord_files_read_back_a_day_later() {
             f.drive.put("/big", &content[..]).unwrap();
         }
         "check" => {
-            let mut drive = match restore(&f, login) {
-                // Until 1.2, the first stable version, an older format is
-                // wiped, not migrated: the workflow clears the channel and
-                // uploads again. Migrations after 1.2 (#160) end this.
-                Err(zenkumo_core::Error::UnsupportedCatalog { found, expected }) => {
-                    eprintln!(
-                        "skipped: yesterday's upload is Catalog format {found}, this build reads {expected}"
-                    );
-                    return;
-                }
-                restored => restored.unwrap(),
-            };
+            let mut drive = restore(&f, login).unwrap();
             let mut out = Vec::new();
             drive.get("/big", &mut out).unwrap();
             assert_eq!(out, content);

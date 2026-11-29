@@ -12,8 +12,20 @@ use crate::path::{ancestors, folder_prefix};
 use crate::provider::Locator;
 use crate::{Error, Result};
 
-/// Bumped whenever `SCHEMA` changes incompatibly.
+/// Bumped whenever `SCHEMA` changes incompatibly, with a migration from the
+/// version before it added to `MIGRATIONS`.
 const SCHEMA_VERSION: i64 = 8;
+
+/// The oldest schema version this build upgrades: 1.2.0's, the first stable
+/// version. Older Catalogs are refused.
+const OLDEST_SCHEMA_VERSION: i64 = 8;
+
+/// `MIGRATIONS[i]` upgrades a Catalog from `OLDEST_SCHEMA_VERSION + i` to the
+/// version after it. `tests/formats.rs` restores a Drive written by each
+/// released format, so a format change without its migration fails there.
+// Both versions are small and the range check below keeps found ≥ OLDEST.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+const MIGRATIONS: [&str; (SCHEMA_VERSION - OLDEST_SCHEMA_VERSION) as usize] = [];
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -218,11 +230,25 @@ impl Catalog {
             )
             .optional()?
             .ok_or_else(|| Error::CorruptCatalog("missing schema_version".into()))?;
-        if found != SCHEMA_VERSION {
+        if !(OLDEST_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&found) {
             return Err(Error::UnsupportedCatalog {
                 found,
                 expected: SCHEMA_VERSION,
             });
+        }
+        let mut conn = conn;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let upgrades = &MIGRATIONS[(found - OLDEST_SCHEMA_VERSION) as usize..];
+        if !upgrades.is_empty() {
+            let tx = conn.transaction()?;
+            for migration in upgrades {
+                tx.execute_batch(migration)?;
+            }
+            tx.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                [SCHEMA_VERSION],
+            )?;
+            tx.commit()?;
         }
         Ok(Catalog { conn })
     }
