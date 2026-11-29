@@ -16,14 +16,15 @@ fn with_owner() -> (Fixture, SignInSecret) {
 
 #[test]
 fn an_app_password_is_listed_by_its_name_and_reaches_its_user_alone() {
-    let (mut f, _) = with_owner();
+    let (mut f, laptop) = with_owner();
+    let me = f.drive.signed_in(&laptop).unwrap().unwrap();
 
     let made = f
         .drive
         .make_app_password("khanh", " Finder on the laptop ")
         .unwrap();
 
-    let listed = f.drive.app_passwords("Khanh").unwrap();
+    let listed = f.drive.app_passwords(&me, "Khanh").unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, made.id);
     assert_eq!(listed[0].name, "Finder on the laptop");
@@ -44,14 +45,17 @@ fn an_app_password_is_listed_by_its_name_and_reaches_its_user_alone() {
 
 #[test]
 fn a_revoked_app_password_is_refused_and_the_rest_keep_working() {
-    let (mut f, _) = with_owner();
+    let (mut f, laptop) = with_owner();
+    let me = f.drive.signed_in(&laptop).unwrap().unwrap();
     let finder = f.drive.make_app_password("Khanh", "Finder").unwrap();
     let phone = f
         .drive
         .make_app_password("Khanh", "Files on the phone")
         .unwrap();
 
-    f.drive.revoke_app_password("Khanh", &finder.id).unwrap();
+    f.drive
+        .revoke_app_password(&me, "Khanh", &finder.id)
+        .unwrap();
 
     assert!(
         f.drive
@@ -66,7 +70,7 @@ fn a_revoked_app_password_is_refused_and_the_rest_keep_working() {
             .is_some()
     );
     assert!(matches!(
-        f.drive.revoke_app_password("Khanh", &finder.id),
+        f.drive.revoke_app_password(&me, "Khanh", &finder.id),
         Err(Error::UnknownAppPassword(_))
     ));
 }

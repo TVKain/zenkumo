@@ -60,6 +60,9 @@ pub enum Error {
     /// A User's or a machine's name that can't be used, and why.
     #[error("{0}")]
     InvalidName(String),
+    /// The asking User's Role doesn't allow it, and why.
+    #[error("{0}")]
+    NotAllowed(String),
     /// The Owner is made only once, on a new Instance.
     #[error("this Instance has its Owner already; sign in instead")]
     AlreadySetUp,

@@ -375,6 +375,34 @@ impl Catalog {
             .optional()?)
     }
 
+    /// Every User's name and Role, by compared name.
+    pub fn users(&self) -> Result<Vec<(String, String)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT name, role FROM users ORDER BY key")?;
+        let users = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(users)
+    }
+
+    /// Removes a User, and with them their Sign-ins and App Passwords.
+    pub fn remove_user(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM users WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Makes `to` the Owner and `from` an Admin, both at once.
+    pub fn hand_over(&self, from: &str, to: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE users SET role = CASE key WHEN ?2 THEN 'owner' ELSE 'admin' END
+             WHERE key IN (?1, ?2)",
+            params![from, to],
+        )?;
+        Ok(())
+    }
+
     /// Replaces a User's Password.
     pub fn set_password(&self, key: &str, password: &PasswordRecord) -> Result<()> {
         self.conn.execute(
