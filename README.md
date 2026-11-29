@@ -45,5 +45,12 @@ Closing the window leaves the app in the tray, where it says how the Instance is
 ## Documentation
 
 - [docs/adr/](docs/adr/): the decisions behind the design, and why.
-- [docs/webdav-clients.md](docs/webdav-clients.md): how Finder, Explorer and other WebDAV clients get on with the Instance.
-- [docs/benchmarks.md](docs/benchmarks.md): how fast it is.
+
+### Using Zenkumo
+
+- [docs/user/webdav-clients.md](docs/user/webdav-clients.md): how Finder, Explorer and other WebDAV clients get on with the Instance.
+- [docs/user/desktop-accessibility.md](docs/user/desktop-accessibility.md): using the desktop app with a keyboard and a screen reader.
+
+### Running an Instance
+
+- [docs/operation/benchmarks.md](docs/operation/benchmarks.md): how fast it is.
