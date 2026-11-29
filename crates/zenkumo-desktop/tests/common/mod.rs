@@ -275,7 +275,7 @@ impl Instance {
         self.client()
             .admin(&Admin::AddAccount {
                 name: name.into(),
-                login: zenkumo_core::Login::LocalDir { path },
+                login: Some(zenkumo_core::Login::LocalDir { path }),
                 cap,
                 reserve: 0,
                 take_over: false,

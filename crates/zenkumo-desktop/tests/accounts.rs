@@ -9,13 +9,10 @@ use zenkumo_desktop::accounts::{
 };
 use zenkumo_instance::admin::Account;
 
-fn local(instance: &Instance, name: &str) -> AccountForm {
-    let folder = instance.dir.path().join(name);
-    std::fs::create_dir_all(&folder).unwrap();
+fn local(name: &str) -> AccountForm {
     AccountForm {
         provider: Provider::LocalDir,
         name: name.into(),
-        folder: folder.display().to_string(),
         ..AccountForm::default()
     }
 }
@@ -29,12 +26,11 @@ fn account(instance: &Instance, name: &str) -> Account {
 }
 
 #[test]
-fn an_added_storage_account_is_listed_with_its_cap_and_reserve() {
+fn a_folder_account_is_kept_on_the_instances_disk_with_some_of_it_left_free() {
     let instance = instance(true);
     let form = AccountForm {
         cap: "15.5 MB".into(),
-        reserve: "2kB".into(),
-        ..local(&instance, "a")
+        ..local("a")
     };
 
     add(&instance.client(), &form).unwrap();
@@ -43,7 +39,23 @@ fn an_added_storage_account_is_listed_with_its_cap_and_reserve() {
     assert_eq!(a.provider, "local-dir");
     assert_eq!(a.state, StorageAccountState::Available);
     assert_eq!(a.capacity_cap, Some(15_500_000));
-    assert_eq!(a.reserve, 2000);
+    let folder = a.folder.expect("the Instance says where");
+    assert!(folder.starts_with(instance.dir.path()), "{folder:?}");
+    assert!(a.reserve >= 2 << 30, "at least 2 GiB: {}", a.reserve);
+}
+
+#[test]
+fn an_edit_keeps_the_reserve() {
+    let instance = instance(true);
+    let client = instance.client();
+    add(&client, &local("a")).unwrap();
+    let before = account(&instance, "a").reserve;
+
+    let mut form = AccountForm::editing(&account(&instance, "a"));
+    form.cap = "1 GB".into();
+    edit(&client, "a", &form).unwrap();
+
+    assert_eq!(account(&instance, "a").reserve, before);
 }
 
 #[test]
@@ -54,30 +66,16 @@ fn what_is_missing_or_wrong_is_said_next_to_its_field() {
         (
             AccountForm {
                 name: " ".into(),
-                ..local(&instance, "a")
+                ..local("a")
             },
             Field::Name,
         ),
         (
             AccountForm {
-                folder: String::new(),
-                ..local(&instance, "a")
-            },
-            Field::Folder,
-        ),
-        (
-            AccountForm {
                 cap: "lots".into(),
-                ..local(&instance, "a")
+                ..local("a")
             },
             Field::Cap,
-        ),
-        (
-            AccountForm {
-                reserve: "5 parsecs".into(),
-                ..local(&instance, "a")
-            },
-            Field::Reserve,
         ),
         (
             AccountForm {
@@ -109,9 +107,9 @@ fn what_is_missing_or_wrong_is_said_next_to_its_field() {
 fn what_the_instance_refuses_is_said_for_the_whole_form() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local(&instance, "a")).unwrap();
+    add(&client, &local("a")).unwrap();
 
-    let error = add(&client, &local(&instance, "a")).unwrap_err();
+    let error = add(&client, &local("a")).unwrap_err();
 
     assert_eq!(error.field, None);
     assert!(error.message.contains("already exists"), "{error:?}");
@@ -121,9 +119,8 @@ fn what_the_instance_refuses_is_said_for_the_whole_form() {
 fn an_edit_renames_and_recaps_and_a_blank_login_keeps_the_old_one() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local(&instance, "a")).unwrap();
+    add(&client, &local("a")).unwrap();
     let mut form = AccountForm::editing(&account(&instance, "a"));
-    assert_eq!(form.folder, "", "a login is never shown back");
     form.name = "b".into();
     form.cap = "2 GB".into();
 
@@ -143,7 +140,7 @@ fn an_unchanged_edit_keeps_an_exact_cap() {
         &client,
         &AccountForm {
             cap: "1234567".into(),
-            ..local(&instance, "a")
+            ..local("a")
         },
     )
     .unwrap();
@@ -162,7 +159,7 @@ fn clearing_the_cap_in_an_edit_removes_it() {
         &client,
         &AccountForm {
             cap: "1 GB".into(),
-            ..local(&instance, "a")
+            ..local("a")
         },
     )
     .unwrap();
@@ -179,8 +176,8 @@ fn clearing_the_cap_in_an_edit_removes_it() {
 fn removing_drains_the_storage_account_first() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local(&instance, "a")).unwrap();
-    add(&client, &local(&instance, "b")).unwrap();
+    add(&client, &local("a")).unwrap();
+    add(&client, &local("b")).unwrap();
 
     remove(&client, "a").unwrap();
 
@@ -192,7 +189,7 @@ fn removing_drains_the_storage_account_first() {
 fn marking_lost_needs_the_name_typed() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local(&instance, "a")).unwrap();
+    add(&client, &local("a")).unwrap();
 
     let error = mark_lost(&client, "a", "b").unwrap_err();
     assert!(error.contains("type a"), "{error}");
@@ -209,7 +206,7 @@ fn marking_lost_needs_the_name_typed() {
 fn a_forced_remove_needs_the_name_typed() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local(&instance, "a")).unwrap();
+    add(&client, &local("a")).unwrap();
 
     assert!(force_remove(&client, "a", "").is_err());
     assert_eq!(list(&client).unwrap().len(), 1);
