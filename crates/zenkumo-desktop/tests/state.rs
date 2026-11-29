@@ -117,14 +117,20 @@ fn room_is_the_sum_over_available_storage_accounts() {
 }
 
 #[test]
-fn an_uncapped_available_storage_account_makes_room_unlimited() {
+fn an_uncapped_folder_account_adds_its_disks_room_less_the_reserve() {
     let instance = instance(true);
     instance.add_account("a", Some(1 << 30));
     instance.add_account("b", None);
     let Loaded::Ready(overview) = load(&instance.client()).unwrap() else {
         panic!("locked")
     };
-    assert_eq!(overview.room, Room::Unlimited);
+    let Room::Bytes(room) = overview.room else {
+        panic!(
+            "a folder is on a disk, so not unlimited: {:?}",
+            overview.room
+        )
+    };
+    assert!(room > 1 << 30, "more than the capped one's: {room}");
 }
 
 fn ready(instance: &common::Instance) -> Overview {

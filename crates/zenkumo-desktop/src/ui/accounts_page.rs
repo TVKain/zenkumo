@@ -12,8 +12,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
+    ParentElement, Render, Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use zenkumo_core::StorageAccountState;
 use zenkumo_instance::Client;
@@ -449,11 +450,9 @@ struct AccountDialog {
     editing: Option<Account>,
     provider: Provider,
     name: Entity<InputState>,
-    folder: Entity<InputState>,
     bot_token: Entity<InputState>,
     channel: Entity<InputState>,
     cap: Entity<InputState>,
-    reserve: Entity<InputState>,
     error: Option<FormError>,
     busy: bool,
 }
@@ -485,11 +484,9 @@ impl AccountDialog {
         };
         let dialog = AccountDialog {
             name: input(&start.name, "e.g. backup-disk", false),
-            folder: input("", "/srv/zenkumo/replicas", false),
             bot_token: input("", "Bot token", true),
             channel: input("", "e.g. 1234567890123456789", false),
             cap: input(&start.cap, "e.g. 50 GB", false),
-            reserve: input(&start.reserve, "e.g. 1 GB", false),
             provider: start.provider,
             app,
             client,
@@ -506,11 +503,9 @@ impl AccountDialog {
         AccountForm {
             provider: self.provider,
             name: text(&self.name),
-            folder: text(&self.folder),
             bot_token: text(&self.bot_token),
             channel: text(&self.channel),
             cap: text(&self.cap),
-            reserve: text(&self.reserve),
         }
     }
 
@@ -570,23 +565,18 @@ impl AccountDialog {
             )
         };
         match self.provider {
-            Provider::LocalDir => v_flex()
-                .gap_1()
-                .child(field(
-                    "Folder on the Instance's machine",
-                    Input::new(&self.folder)
-                        .id("account-folder")
-                        .aria_label("Folder on the Instance's machine"),
-                    self.error_on(Field::Folder),
-                    "account-folder-error",
-                    cx,
-                ))
-                .child(muted(
-                    "A folder on the computer the Instance runs on, not necessarily this one.",
-                    cx,
-                ))
-                .when(keeps, |c| c.child(keep_note(cx)))
-                .into_any_element(),
+            Provider::LocalDir => {
+                if let Some(folder) = self.editing.as_ref().and_then(|a| a.folder.as_ref()) {
+                    return folder_shown(&folder.display().to_string(), cx);
+                }
+                let kept = "Kept on the Instance's own disk: no copy elsewhere.";
+                div()
+                    .id("account-kept-here")
+                    .test_support()
+                    .aria_label(kept)
+                    .child(muted(kept, cx))
+                    .into_any_element()
+            }
             Provider::Discord => v_flex()
                 .gap_3()
                 .child(
@@ -725,8 +715,13 @@ impl AccountDialog {
         }
     }
 
-    /// The Capacity Cap and the Reserve.
+    /// The Capacity Cap, and the Reserve in force when editing.
     fn limits(&self, cx: &App) -> AnyElement {
+        let reserve = self
+            .editing
+            .as_ref()
+            .filter(|a| a.reserve > 0)
+            .map(|a| format!("Keeps {} of the disk free", size(a.reserve)));
         v_flex()
             .gap_4()
             .child(
@@ -746,25 +741,58 @@ impl AccountDialog {
                         cx,
                     )),
             )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(field(
-                        "Reserve (optional)",
-                        Input::new(&self.reserve)
-                            .id("account-reserve")
-                            .aria_label("Reserve"),
-                        self.error_on(Field::Reserve),
-                        "account-reserve-error",
-                        cx,
-                    ))
-                    .child(muted(
-                        "Room the drive leaves free here, for other things.",
-                        cx,
-                    )),
-            )
+            .when_some(reserve, |c, reserve| {
+                c.child(
+                    div()
+                        .id("account-reserve")
+                        .test_support()
+                        .aria_label(SharedString::from(reserve.clone()))
+                        .child(muted(reserve, cx)),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// Where a folder account keeps its Replicas, read-only, with Copy.
+fn folder_shown(folder: &str, cx: &App) -> AnyElement {
+    let copied = folder.to_owned();
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child("Folder on the Instance's machine"),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("account-folder")
+                        .test_support()
+                        .aria_label(SharedString::from(folder.to_owned()))
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(folder.to_owned()),
+                )
+                .child(
+                    Button::new("copy-account-folder")
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip("Copy the folder")
+                        .accessibility_label("Copy the folder")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 /// Confirms a step that can lose Replicas by having the name typed.

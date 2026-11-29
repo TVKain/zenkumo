@@ -381,41 +381,57 @@ fn pick(cx: &mut TestAppContext, window: AnyWindowHandle, nth: usize) {
 #[gpui_kit::test]
 async fn a_storage_account_added_in_the_dialog_is_listed(cx: &mut TestAppContext) {
     let instance = instance(true);
-    let folder = instance.dir.path().join("a");
-    std::fs::create_dir_all(&folder).unwrap();
     let window = storage_accounts(cx, &instance).await;
 
     click(cx, window, "add-account");
     wait_for_id(cx, window, "account-name").await;
+    assert!(
+        label(cx, window, "account-kept-here").contains("Instance's own disk"),
+        "the app says where, and asks for no folder"
+    );
+    assert!(!exists(cx, window, "account-folder"));
+    assert!(
+        !exists(cx, window, "account-reserve"),
+        "no Reserve to choose"
+    );
     type_into(cx, window, "account-name", "a");
-    type_into(cx, window, "account-folder", &folder.display().to_string());
     type_into(cx, window, "account-cap", "1 GB");
     click(cx, window, "save-account");
 
     wait_for_id(cx, window, "account-a").await;
-    assert_eq!(
-        label(cx, window, "account-a"),
-        "a, Folder, Available, 0 B used of 1.0 GB, Room 1.0 GB, Reserve none"
+    let listed = label(cx, window, "account-a");
+    assert!(
+        listed.starts_with("a, Folder, Available, 0 B used of 1.0 GB, Room "),
+        "{listed}"
+    );
+    assert!(
+        !listed.ends_with("Reserve none"),
+        "some of the disk is kept free: {listed}"
     );
     assert!(!exists(cx, window, "account-name"), "the dialog closed");
 }
 
 #[gpui_kit::test]
-async fn a_missing_folder_is_said_next_to_its_field(cx: &mut TestAppContext) {
+async fn editing_a_folder_account_shows_its_folder_to_copy_and_its_reserve(
+    cx: &mut TestAppContext,
+) {
     let instance = instance(true);
+    instance.add_account("a", None);
     let window = storage_accounts(cx, &instance).await;
+    wait_for_id(cx, window, "account-a").await;
 
-    click(cx, window, "add-account");
-    wait_for_id(cx, window, "account-name").await;
-    type_into(cx, window, "account-name", "a");
-    click(cx, window, "save-account");
-
-    wait_for_id(cx, window, "account-folder-error").await;
+    click(cx, window, "edit-a");
+    wait_for_id(cx, window, "account-folder").await;
+    let folder = instance.dir.path().join("a").display().to_string();
+    assert_eq!(label(cx, window, "account-folder"), folder);
+    let reserve = label(cx, window, "account-reserve");
     assert!(
-        label(cx, window, "account-folder-error").contains("on the Instance's machine"),
-        "{}",
-        label(cx, window, "account-folder-error")
+        reserve.starts_with("Keeps ") && reserve.ends_with(" of the disk free"),
+        "{reserve}"
     );
+
+    click(cx, window, "copy-account-folder");
+    assert_eq!(clipboard(cx).as_deref(), Some(folder.as_str()));
 }
 
 #[gpui_kit::test]
