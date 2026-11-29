@@ -6,8 +6,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use zenkumo_core::{
-    DeviceToken, Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor,
-    Takeover,
+    DeviceToken, Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, Takeover,
 };
 use zenkumo_instance::files::{Entry, Kind};
 use zenkumo_instance::{Client, ClientError, Options, serve};
