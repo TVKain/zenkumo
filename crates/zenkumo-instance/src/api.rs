@@ -1,7 +1,7 @@
 //! What the Instance and a signed-in machine say to each other over HTTP.
 
 use serde::{Deserialize, Serialize};
-use zenkumo_core::{LastScrub, Progress};
+use zenkumo_core::{LastScrub, Progress, Role};
 
 pub const UNLOCK: &str = "/api/unlock";
 /// Where a new Instance's Owner is made, with its Setup Code.
@@ -21,6 +21,20 @@ pub const PASSWORD: &str = "/api/password";
 pub const APP_PASSWORDS: &str = "/api/app-passwords";
 /// One of the signed-in User's App Passwords, by id, under `APP_PASSWORDS`.
 pub const APP_PASSWORD_BY_ID: &str = "/api/app-passwords/{id}";
+/// Every User and their Role, for Admins (#211). `POST` adds one.
+pub const USERS: &str = "/api/users";
+/// One User, by name. `DELETE` removes them.
+pub const USER: &str = "/api/users/{user}";
+/// Sets a User's Password without the old one.
+pub const USER_PASSWORD: &str = "/api/users/{user}/password";
+/// A User's Sign-ins. `DELETE` signs them out everywhere.
+pub const USER_SIGN_INS: &str = "/api/users/{user}/sign-ins";
+pub const USER_SIGN_IN_BY_ID: &str = "/api/users/{user}/sign-ins/{id}";
+/// A User's App Passwords.
+pub const USER_APP_PASSWORDS: &str = "/api/users/{user}/app-passwords";
+pub const USER_APP_PASSWORD_BY_ID: &str = "/api/users/{user}/app-passwords/{id}";
+/// Where the Owner hands ownership to another User.
+pub const OWNER: &str = "/api/owner";
 
 #[derive(Serialize, Deserialize)]
 pub struct UnlockRequest {
@@ -134,6 +148,37 @@ pub struct SignIn {
     /// Seconds since the Unix epoch.
     pub created_at: i64,
     pub last_used: i64,
+}
+
+/// Every User of the Instance, by name.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Users {
+    pub users: Vec<User>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub name: String,
+    pub role: Role,
+}
+
+/// A User to add, with their first Password.
+#[derive(Serialize, Deserialize)]
+pub struct NewUser {
+    pub name: String,
+    pub password: String,
+}
+
+/// A User's new Password, set without the old one.
+#[derive(Serialize, Deserialize)]
+pub struct ResetPassword {
+    pub password: String,
+}
+
+/// The User to make the Owner.
+#[derive(Serialize, Deserialize)]
+pub struct HandOver {
+    pub user: String,
 }
 
 #[derive(Serialize, Deserialize)]

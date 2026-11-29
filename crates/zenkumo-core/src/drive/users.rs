@@ -26,11 +26,94 @@ const MAX_NAME_CHARS: usize = 64;
 const TOUCH_EVERY_SECS: i64 = 60;
 
 /// What a User may do on their Instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     /// The first User, above every Admin.
     Owner,
     Admin,
+}
+
+/// Something a User asks of the Instance that their Role must allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// Unlocking the drive, which also needs the Passphrase.
+    Unlock,
+    /// Running an admin command: Storage Accounts, upkeep, restores.
+    Administer,
+    SeeUsers,
+    AddUser,
+    RemoveUser,
+    /// Setting another User's Password without the old one.
+    ResetPassword,
+    /// Signing out a User's Sign-ins, or revoking their App Passwords.
+    SignOut,
+    /// Seeing a User's Sign-ins and App Passwords.
+    SeeSignIns,
+    /// Making another User the Owner.
+    HandOver,
+}
+
+/// The User an [`Act`] is done to.
+struct Target<'a> {
+    role: Role,
+    /// Whether it is the asking User themselves.
+    themselves: bool,
+    name: &'a str,
+}
+
+/// Whether a User of Role `by` may do `act`, to `target` if it is done to a
+/// User. Every Role is checked here and nowhere else, so a new Role adds
+/// its rules here.
+fn allowed(by: Role, act: Act, target: Option<&Target<'_>>) -> Result<()> {
+    let refuse = |why: String| Err(Error::NotAllowed(why));
+    if let Some(target) = target {
+        if target.themselves && matches!(act, Act::SeeSignIns | Act::SignOut) {
+            return Ok(());
+        }
+        if target.role == Role::Owner {
+            match act {
+                Act::RemoveUser => {
+                    return refuse(format!(
+                        "{} is the Owner, who can't be removed; the Owner hands ownership to another User first",
+                        target.name
+                    ));
+                }
+                Act::ResetPassword | Act::SignOut if by != Role::Owner => {
+                    return refuse(format!(
+                        "{} is the Owner: an Admin can't reset the Owner's Password or sign the Owner out",
+                        target.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if act == Act::HandOver && target.themselves {
+            return refuse("you are the Owner already".into());
+        }
+    }
+    if by == Role::Admin && act == Act::HandOver {
+        return refuse("only the Owner hands ownership over".into());
+    }
+    Ok(())
+}
+
+impl SignedIn {
+    /// Whether this User's Role allows `act`, which isn't done to a User.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAllowed`] when it doesn't.
+    pub fn may(&self, act: Act) -> Result<()> {
+        allowed(self.role, act, None)
+    }
+}
+
+/// A User of the Instance, as Admins see them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub name: String,
+    pub role: Role,
 }
 
 impl Role {
@@ -336,8 +419,78 @@ impl Users<'_> {
             .ok_or_else(|| Error::UnknownUser(user.trim().to_owned()))
     }
 
-    fn sign_ins(&self, user: &str) -> Result<Vec<SignIn>> {
-        let user = self.known(user)?;
+    /// Whether `by` may do `act`, to `user` if it is done to a User, with
+    /// both their Roles as they are now: not as when `by` signed in.
+    fn check_act(&self, by: &SignedIn, act: Act, user: Option<&str>) -> Result<Option<UserRecord>> {
+        let asking = self.known(&by.user)?;
+        let role = Role::from_stored(&asking.role)?;
+        let Some(user) = user else {
+            allowed(role, act, None)?;
+            return Ok(None);
+        };
+        let target = self.known(user)?;
+        allowed(
+            role,
+            act,
+            Some(&Target {
+                role: Role::from_stored(&target.role)?,
+                themselves: target.key == asking.key,
+                name: &target.name,
+            }),
+        )?;
+        Ok(Some(target))
+    }
+
+    /// `check_act` for an act done to `user`, giving their record.
+    fn check_on(&self, by: &SignedIn, act: Act, user: &str) -> Result<UserRecord> {
+        Ok(self
+            .check_act(by, act, Some(user))?
+            .expect("a target was given"))
+    }
+
+    fn users(&self, by: &SignedIn) -> Result<Vec<User>> {
+        self.check_act(by, Act::SeeUsers, None)?;
+        self.catalog
+            .users()?
+            .into_iter()
+            .map(|(name, role)| {
+                Ok(User {
+                    name,
+                    role: Role::from_stored(&role)?,
+                })
+            })
+            .collect()
+    }
+
+    fn add_user(&self, by: &SignedIn, user: &str, password: &str) -> Result<()> {
+        self.check_act(by, Act::AddUser, None)?;
+        let name = checked_name(user, "a User")?;
+        let password = new_password(password, self.kdf)?;
+        self.catalog.add_user(&UserRecord {
+            key: key(&name),
+            name,
+            role: Role::Admin.stored().to_owned(),
+            password,
+        })
+    }
+
+    fn remove_user(&self, by: &SignedIn, user: &str) -> Result<()> {
+        let user = self.check_on(by, Act::RemoveUser, user)?;
+        self.catalog.remove_user(&user.key)
+    }
+
+    fn reset_password_of(&self, by: &SignedIn, user: &str, new: &str) -> Result<()> {
+        let user = self.check_on(by, Act::ResetPassword, user)?;
+        self.reset_password(&user.name, new)
+    }
+
+    fn hand_over(&self, by: &SignedIn, to: &str) -> Result<()> {
+        let to = self.check_on(by, Act::HandOver, to)?;
+        self.catalog.hand_over(&key(&by.user), &to.key)
+    }
+
+    fn sign_ins(&self, by: &SignedIn, user: &str) -> Result<Vec<SignIn>> {
+        let user = self.check_on(by, Act::SeeSignIns, user)?;
         Ok(self
             .catalog
             .sign_ins(&user.key)?
@@ -346,8 +499,8 @@ impl Users<'_> {
             .collect())
     }
 
-    fn sign_out(&self, user: &str, sign_in: &str) -> Result<()> {
-        let user = self.known(user)?;
+    fn sign_out(&self, by: &SignedIn, user: &str, sign_in: &str) -> Result<()> {
+        let user = self.check_on(by, Act::SignOut, user)?;
         if self
             .catalog
             .remove_sign_ins(&user.key, Some(sign_in), None)?
@@ -358,8 +511,8 @@ impl Users<'_> {
         Ok(())
     }
 
-    fn sign_out_everywhere(&self, user: &str) -> Result<()> {
-        let user = self.known(user)?;
+    fn sign_out_everywhere(&self, by: &SignedIn, user: &str) -> Result<()> {
+        let user = self.check_on(by, Act::SignOut, user)?;
         self.catalog.remove_sign_ins(&user.key, None, None)?;
         Ok(())
     }
@@ -393,8 +546,8 @@ impl Users<'_> {
         Ok(NewAppPassword { id, secret })
     }
 
-    fn app_passwords(&self, user: &str) -> Result<Vec<AppPassword>> {
-        let user = self.known(user)?;
+    fn app_passwords(&self, by: &SignedIn, user: &str) -> Result<Vec<AppPassword>> {
+        let user = self.check_on(by, Act::SeeSignIns, user)?;
         Ok(self
             .catalog
             .app_passwords(&user.key)?
@@ -403,8 +556,8 @@ impl Users<'_> {
             .collect())
     }
 
-    fn revoke_app_password(&self, user: &str, id: &str) -> Result<()> {
-        let user = self.known(user)?;
+    fn revoke_app_password(&self, by: &SignedIn, user: &str, id: &str) -> Result<()> {
+        let user = self.check_on(by, Act::SignOut, user)?;
         if !self.catalog.remove_app_password(&user.key, id)? {
             return Err(Error::UnknownAppPassword(id.to_owned()));
         }
@@ -486,21 +639,59 @@ macro_rules! user_methods {
             Users::new(&self.catalog)?.signed_in(secret)
         }
 
-        /// The machines `user` is signed in on, the most recently used first.
-        pub fn sign_ins(&self, user: &str) -> Result<Vec<SignIn>> {
-            Users::new(&self.catalog)?.sign_ins(user)
+        /// The machines `user` is signed in on, the most recently used
+        /// first, as `by` asks: themselves, or as an Admin.
+        pub fn sign_ins(&self, by: &SignedIn, user: &str) -> Result<Vec<SignIn>> {
+            Users::new(&self.catalog)?.sign_ins(by, user)
         }
 
-        /// Signs out one of `user`'s Sign-ins; the others stay.
-        pub fn sign_out(&mut self, user: &str, sign_in: &str) -> Result<()> {
-            Users::new(&self.catalog)?.sign_out(user, sign_in)?;
+        /// Signs out one of `user`'s Sign-ins, as `by` asks; the others
+        /// stay.
+        pub fn sign_out(&mut self, by: &SignedIn, user: &str, sign_in: &str) -> Result<()> {
+            Users::new(&self.catalog)?.sign_out(by, user, sign_in)?;
             self.$changed();
             Ok(())
         }
 
-        /// Signs `user` out on every machine.
-        pub fn sign_out_everywhere(&mut self, user: &str) -> Result<()> {
-            Users::new(&self.catalog)?.sign_out_everywhere(user)?;
+        /// Signs `user` out on every machine, as `by` asks.
+        pub fn sign_out_everywhere(&mut self, by: &SignedIn, user: &str) -> Result<()> {
+            Users::new(&self.catalog)?.sign_out_everywhere(by, user)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Every User and their Role, by name, as `by` asks.
+        pub fn users(&self, by: &SignedIn) -> Result<Vec<User>> {
+            Users::new(&self.catalog)?.users(by)
+        }
+
+        /// Adds a User, an Admin, with a first Password, as `by` asks.
+        pub fn add_user(&mut self, by: &SignedIn, user: &str, password: &str) -> Result<()> {
+            Users::new(&self.catalog)?.add_user(by, user, password)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Removes `user`, with their Sign-ins and App Passwords, as `by`
+        /// asks. The Owner is never removed.
+        pub fn remove_user(&mut self, by: &SignedIn, user: &str) -> Result<()> {
+            Users::new(&self.catalog)?.remove_user(by, user)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Sets `user`'s Password without the old one, as `by` asks, and
+        /// signs them out everywhere.
+        pub fn reset_password_of(&mut self, by: &SignedIn, user: &str, new: &str) -> Result<()> {
+            Users::new(&self.catalog)?.reset_password_of(by, user, new)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Makes `to` the Owner, as the Owner `by` asks, who becomes an
+        /// Admin.
+        pub fn hand_over(&mut self, by: &SignedIn, to: &str) -> Result<()> {
+            Users::new(&self.catalog)?.hand_over(by, to)?;
             self.$changed();
             Ok(())
         }
@@ -527,14 +718,16 @@ macro_rules! user_methods {
             Ok(made)
         }
 
-        /// `user`'s App Passwords, the most recently used first.
-        pub fn app_passwords(&self, user: &str) -> Result<Vec<AppPassword>> {
-            Users::new(&self.catalog)?.app_passwords(user)
+        /// `user`'s App Passwords, the most recently used first, as `by`
+        /// asks.
+        pub fn app_passwords(&self, by: &SignedIn, user: &str) -> Result<Vec<AppPassword>> {
+            Users::new(&self.catalog)?.app_passwords(by, user)
         }
 
-        /// Revokes one of `user`'s App Passwords; the others stay.
-        pub fn revoke_app_password(&mut self, user: &str, id: &str) -> Result<()> {
-            Users::new(&self.catalog)?.revoke_app_password(user, id)?;
+        /// Revokes one of `user`'s App Passwords, as `by` asks; the others
+        /// stay.
+        pub fn revoke_app_password(&mut self, by: &SignedIn, user: &str, id: &str) -> Result<()> {
+            Users::new(&self.catalog)?.revoke_app_password(by, user, id)?;
             self.$changed();
             Ok(())
         }

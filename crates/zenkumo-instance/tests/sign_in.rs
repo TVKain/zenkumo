@@ -1,6 +1,7 @@
 //! Users sign in with a name and Password from any machine (ADR 0013). A new
 //! Instance's Owner is made with the one-time Setup Code from its log
-//! (#177). File managers reach the files with App Passwords (#210).
+//! (#177). File managers reach the files with App Passwords (#210). Admins
+//! look after Users, and nothing they do reaches the Owner (#211).
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use base64::Engine;
-use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor, SignInSecret};
+use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor, Role, SignInSecret};
 use zenkumo_instance::{Client, ClientError, Options, SignInDetails, serve};
 
 const PASSWORD: &str = "correct horse battery";
@@ -347,4 +348,137 @@ fn a_file_manager_is_told_the_instance_is_locked() {
     let made = laptop.make_app_password("Finder").unwrap();
 
     assert_eq!(dav_status(&url, "Khanh", made.secret.expose()), 423);
+}
+
+/// The Owner, Khanh, signed in and unlocked, and an Admin, Ana, whom
+/// Khanh added.
+fn owner_and_admin(url: &str) -> (Client, Client) {
+    let (owner, _) = signed_in_unlocked(url);
+    owner.add_user("Ana", PASSWORD).unwrap();
+    let ana = SignInDetails {
+        user: "Ana",
+        password: PASSWORD,
+        machine: "phone",
+    };
+    let admin = Client::new(url, Client::sign_in(url, false, &ana).unwrap(), false).unwrap();
+    (owner, admin)
+}
+
+fn roles(client: &Client) -> Vec<(String, Role)> {
+    client
+        .users()
+        .unwrap()
+        .into_iter()
+        .map(|u| (u.name, u.role))
+        .collect()
+}
+
+#[test]
+fn an_admin_adds_users_who_are_admins_and_removing_one_signs_them_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (owner, admin) = owner_and_admin(&url);
+
+    admin.add_user("Bảo", PASSWORD).unwrap();
+    let bao = SignInDetails {
+        user: "bảo",
+        password: PASSWORD,
+        machine: "desktop",
+    };
+    let bao = Client::new(&url, Client::sign_in(&url, false, &bao).unwrap(), false).unwrap();
+    let finder = bao.make_app_password("Finder").unwrap();
+
+    assert_eq!(
+        roles(&admin),
+        [
+            ("Ana".to_owned(), Role::Admin),
+            ("Bảo".to_owned(), Role::Admin),
+            ("Khanh".to_owned(), Role::Owner),
+        ]
+    );
+    owner.remove_user("Bảo").unwrap();
+    assert!(matches!(bao.sign_ins(), Err(ClientError::NotSignedIn(_))));
+    assert_eq!(dav_status(&url, "Bảo", finder.secret.expose()), 401);
+}
+
+#[test]
+fn an_admin_resets_a_password_and_ends_anyones_sign_ins_and_app_passwords() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (owner, admin) = owner_and_admin(&url);
+    let finder = admin.make_app_password("Finder").unwrap();
+
+    let ana = owner.sign_ins_of("ana").unwrap();
+    assert_eq!(ana.len(), 1);
+    assert_eq!(owner.app_passwords_of("Ana").unwrap().len(), 1);
+    owner.revoke_app_password_of("Ana", &finder.id).unwrap();
+    assert_eq!(dav_status(&url, "Ana", finder.secret.expose()), 401);
+    owner.sign_out_of("Ana", &ana[0].id).unwrap();
+    assert!(matches!(admin.sign_ins(), Err(ClientError::NotSignedIn(_))));
+
+    let new = "set by the Owner, long enough";
+    owner.reset_password_of("Ana", new).unwrap();
+    let ana = SignInDetails {
+        user: "Ana",
+        password: new,
+        machine: "phone",
+    };
+    Client::sign_in(&url, false, &ana).unwrap();
+}
+
+#[test]
+fn nothing_an_admin_does_reaches_the_owner_and_the_instance_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (owner, admin) = owner_and_admin(&url);
+    let laptop = owner.sign_ins().unwrap().this_sign_in;
+    let finder = owner.make_app_password("Finder").unwrap();
+
+    let refusals = [
+        admin.remove_user("Khanh").unwrap_err(),
+        admin
+            .reset_password_of("Khanh", "taken over, long enough")
+            .unwrap_err(),
+        admin.sign_out_of("Khanh", &laptop).unwrap_err(),
+        admin.sign_out_everywhere_of("Khanh").unwrap_err(),
+        admin
+            .revoke_app_password_of("Khanh", &finder.id)
+            .unwrap_err(),
+        admin.hand_over("Ana").unwrap_err(),
+    ];
+
+    for refused in &refusals {
+        assert!(
+            matches!(refused, ClientError::NotAllowed(why) if why.contains("Owner")),
+            "{refused:?}"
+        );
+    }
+    owner.sign_ins().unwrap();
+    assert_eq!(dav_status(&url, "Khanh", finder.secret.expose()), 207);
+}
+
+#[test]
+fn the_owner_hands_ownership_over_and_becomes_an_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (owner, admin) = owner_and_admin(&url);
+    assert!(matches!(
+        owner.remove_user("Khanh"),
+        Err(ClientError::NotAllowed(_))
+    ));
+
+    owner.hand_over("Ana").unwrap();
+
+    assert_eq!(
+        roles(&owner),
+        [
+            ("Ana".to_owned(), Role::Owner),
+            ("Khanh".to_owned(), Role::Admin)
+        ]
+    );
+    assert!(matches!(
+        owner.remove_user("Ana"),
+        Err(ClientError::NotAllowed(_))
+    ));
+    admin.remove_user("Khanh").unwrap();
 }

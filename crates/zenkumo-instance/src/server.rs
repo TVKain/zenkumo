@@ -17,15 +17,15 @@ use axum::{Json, Router};
 use base64::Engine;
 use dav_server::{DavConfig, DavHandler};
 use zenkumo_core::{
-    AppPasswordSecret, Drive, Error, LockedDrive, ServingLock, SetupCode, SignInSecret, SignedIn,
-    SnapshotSchedule,
+    Act, AppPasswordSecret, Drive, Error, LockedDrive, ServingLock, SetupCode, SignInSecret,
+    SignedIn, SnapshotSchedule,
 };
 
 use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{
-    self, AppPassword, AppPasswords, ChangePassword, MadeAppPassword, NewAppPasswordRequest,
-    NewSignIn, Refusal, SetupRequest, SignIn, SignInRequest, SignIns, Status, UnlockRequest,
-    Upkeep,
+    self, AppPassword, AppPasswords, ChangePassword, HandOver, MadeAppPassword,
+    NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword, SetupRequest, SignIn,
+    SignInRequest, SignIns, Status, UnlockRequest, Upkeep, User, Users,
 };
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
@@ -126,6 +126,17 @@ pub fn serve(
             get(app_passwords).post(make_app_password),
         )
         .route(api::APP_PASSWORD_BY_ID, delete(revoke_app_password))
+        .route(api::USERS, get(users).post(add_user))
+        .route(api::USER, delete(remove_user))
+        .route(api::USER_PASSWORD, post(reset_password_of))
+        .route(
+            api::USER_SIGN_INS,
+            get(sign_ins_of).delete(sign_out_everywhere_of),
+        )
+        .route(api::USER_SIGN_IN_BY_ID, delete(sign_out_of))
+        .route(api::USER_APP_PASSWORDS, get(app_passwords_of))
+        .route(api::USER_APP_PASSWORD_BY_ID, delete(revoke_app_password_of))
+        .route(api::OWNER, post(hand_over))
         .route(DAV, any(webdav))
         .route(&format!("{DAV}/"), any(webdav))
         .route(&format!("{DAV}/{{*path}}"), any(webdav))
@@ -455,7 +466,9 @@ impl From<Failed> for Refused {
 
 fn status_for(e: &Error) -> StatusCode {
     match e {
-        Error::WrongPassphrase | Error::WrongPassword => StatusCode::FORBIDDEN,
+        Error::WrongPassphrase | Error::WrongPassword | Error::NotAllowed(_) => {
+            StatusCode::FORBIDDEN
+        }
         Error::EmptyPassphrase
         | Error::InvalidPath(_)
         | Error::PasswordTooShort
@@ -598,7 +611,8 @@ async fn unlock(
     as_user(
         Arc::clone(&app.instance),
         &headers,
-        move |instance, phase, _| {
+        move |instance, phase, me| {
+            me.may(Act::Unlock)?;
             let Phase::Locked(locked) = phase else {
                 return Ok(StatusCode::NO_CONTENT);
             };
@@ -702,7 +716,7 @@ async fn sign_in(
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {
     let upkeep = app.instance.upkeep();
-    on_drive(&app, &headers, move |drive| {
+    on_drive(&app, &headers, None, move |drive| {
         Ok(Json(Status {
             replication_factor: drive.replication_factor()?.get(),
             under_replicated_files: drive.under_replicated_files()?,
@@ -758,13 +772,17 @@ async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
 }
 
 /// Runs `work` on the unlocked drive, for the signed-in User presenting
-/// `headers`.
+/// `headers`, if their Role allows `act`.
 async fn on_drive<T: Send + 'static>(
     app: &App,
     headers: &HeaderMap,
+    act: Option<Act>,
     work: impl FnOnce(&mut Drive) -> Result<T, Refused> + Send + 'static,
 ) -> Result<T, Refused> {
-    as_user(Arc::clone(&app.instance), headers, |_, phase, _| {
+    as_user(Arc::clone(&app.instance), headers, move |_, phase, me| {
+        if let Some(act) = act {
+            me.may(act)?;
+        }
         let Phase::Unlocked(drive) = phase else {
             return Err(Refused::locked());
         };
@@ -786,7 +804,7 @@ async fn administer(
         None
     };
     let _upkeep = UpkeepShown(&app.instance);
-    let mut next = on_drive(&app, &headers, move |drive| {
+    let mut next = on_drive(&app, &headers, Some(Act::Administer), move |drive| {
         Ok(admin::start(drive, request)?)
     })
     .await?;
@@ -796,55 +814,13 @@ async fn administer(
             admin::Step::More(job) => {
                 app.instance.set_upkeep(Some(job.upkeep()));
                 app.instance.give_way().await;
-                next = on_drive(&app, &headers, move |drive| Ok(admin::step(drive, job)?)).await?;
+                next = on_drive(&app, &headers, Some(Act::Administer), move |drive| {
+                    Ok(admin::step(drive, job)?)
+                })
+                .await?;
             }
         }
     }
-}
-
-async fn sign_ins(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-) -> Result<Json<SignIns>, Refused> {
-    as_user(Arc::clone(&app.instance), &headers, |_, phase, me| {
-        let sign_ins = either!(&*phase, drive => drive.sign_ins(&me.user)?);
-        Ok(Json(SignIns {
-            sign_ins: sign_ins
-                .into_iter()
-                .map(|s| SignIn {
-                    id: s.id,
-                    machine: s.machine,
-                    created_at: s.created_at,
-                    last_used: s.last_used,
-                })
-                .collect(),
-            user: me.user,
-            this_sign_in: me.sign_in,
-        }))
-    })
-    .await
-}
-
-/// The asking User's App Passwords.
-async fn app_passwords(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-) -> Result<Json<AppPasswords>, Refused> {
-    as_user(Arc::clone(&app.instance), &headers, |_, phase, me| {
-        let listed = either!(&*phase, drive => drive.app_passwords(&me.user)?);
-        Ok(Json(AppPasswords {
-            app_passwords: listed
-                .into_iter()
-                .map(|a| AppPassword {
-                    id: a.id,
-                    name: a.name,
-                    created_at: a.created_at,
-                    last_used: a.last_used,
-                })
-                .collect(),
-        }))
-    })
-    .await
 }
 
 /// Makes the asking User an App Password.
@@ -863,38 +839,227 @@ async fn make_app_password(
     .await
 }
 
-/// Revokes one of the asking User's own App Passwords.
+/// Admins look after Users, and every User looks after their own Sign-ins
+/// and App Passwords (#211). Each route without `{user}` is the same as
+/// the one with it, for the asking User. Which may do what is decided in
+/// one place, `zenkumo_core::Act`.
+async fn app_passwords(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<AppPasswords>, Refused> {
+    listed_app_passwords(app, headers, None).await
+}
+
+async fn app_passwords_of(
+    State(app): State<Arc<App>>,
+    UrlPath(user): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<AppPasswords>, Refused> {
+    listed_app_passwords(app, headers, Some(user)).await
+}
+
+async fn listed_app_passwords(
+    app: Arc<App>,
+    headers: HeaderMap,
+    user: Option<String>,
+) -> Result<Json<AppPasswords>, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        let user = user.unwrap_or_else(|| me.user.clone());
+        let listed = either!(&*phase, drive => drive.app_passwords(&me, &user)?);
+        Ok(Json(AppPasswords {
+            app_passwords: listed
+                .into_iter()
+                .map(|a| AppPassword {
+                    id: a.id,
+                    name: a.name,
+                    created_at: a.created_at,
+                    last_used: a.last_used,
+                })
+                .collect(),
+        }))
+    })
+    .await
+}
+
 async fn revoke_app_password(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Refused> {
+    revoked_app_password(app, headers, None, id).await
+}
+
+async fn revoke_app_password_of(
+    State(app): State<Arc<App>>,
+    UrlPath((user, id)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Refused> {
+    revoked_app_password(app, headers, Some(user), id).await
+}
+
+async fn revoked_app_password(
+    app: Arc<App>,
+    headers: HeaderMap,
+    user: Option<String>,
+    id: String,
+) -> Result<StatusCode, Refused> {
     as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
-        either!(phase, drive => drive.revoke_app_password(&me.user, &id)?);
+        let user = user.unwrap_or_else(|| me.user.clone());
+        either!(phase, drive => drive.revoke_app_password(&me, &user, &id)?);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
 
-/// Signs out one of the asking User's own Sign-ins.
+async fn sign_ins(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<SignIns>, Refused> {
+    listed_sign_ins(app, headers, None).await
+}
+
+async fn sign_ins_of(
+    State(app): State<Arc<App>>,
+    UrlPath(user): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<SignIns>, Refused> {
+    listed_sign_ins(app, headers, Some(user)).await
+}
+
+async fn listed_sign_ins(
+    app: Arc<App>,
+    headers: HeaderMap,
+    user: Option<String>,
+) -> Result<Json<SignIns>, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        let user = user.unwrap_or_else(|| me.user.clone());
+        let sign_ins = either!(&*phase, drive => drive.sign_ins(&me, &user)?);
+        Ok(Json(SignIns {
+            sign_ins: sign_ins
+                .into_iter()
+                .map(|s| SignIn {
+                    id: s.id,
+                    machine: s.machine,
+                    created_at: s.created_at,
+                    last_used: s.last_used,
+                })
+                .collect(),
+            user: me.user,
+            this_sign_in: me.sign_in,
+        }))
+    })
+    .await
+}
+
 async fn sign_out(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Refused> {
-    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
-        either!(phase, drive => drive.sign_out(&me.user, &id)?);
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
+    signed_out(app, headers, None, Some(id)).await
+}
+
+async fn sign_out_of(
+    State(app): State<Arc<App>>,
+    UrlPath((user, id)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Refused> {
+    signed_out(app, headers, Some(user), Some(id)).await
 }
 
 async fn sign_out_everywhere(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Refused> {
+    signed_out(app, headers, None, None).await
+}
+
+async fn sign_out_everywhere_of(
+    State(app): State<Arc<App>>,
+    UrlPath(user): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Refused> {
+    signed_out(app, headers, Some(user), None).await
+}
+
+/// Signs out one of `user`'s Sign-ins, or all of them.
+async fn signed_out(
+    app: Arc<App>,
+    headers: HeaderMap,
+    user: Option<String>,
+    sign_in: Option<String>,
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        let user = user.unwrap_or_else(|| me.user.clone());
+        match &sign_in {
+            Some(id) => either!(phase, drive => drive.sign_out(&me, &user, id)?),
+            None => either!(phase, drive => drive.sign_out_everywhere(&me, &user)?),
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn users(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Users>, Refused> {
     as_user(Arc::clone(&app.instance), &headers, |_, phase, me| {
-        either!(phase, drive => drive.sign_out_everywhere(&me.user)?);
+        let users = either!(&*phase, drive => drive.users(&me)?);
+        Ok(Json(Users {
+            users: users
+                .into_iter()
+                .map(|u| User {
+                    name: u.name,
+                    role: u.role,
+                })
+                .collect(),
+        }))
+    })
+    .await
+}
+
+async fn add_user(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<NewUser>,
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        either!(phase, drive => drive.add_user(&me, &request.name, &request.password)?);
+        Ok(StatusCode::CREATED)
+    })
+    .await
+}
+
+async fn remove_user(
+    State(app): State<Arc<App>>,
+    UrlPath(user): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        either!(phase, drive => drive.remove_user(&me, &user)?);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn reset_password_of(
+    State(app): State<Arc<App>>,
+    UrlPath(user): UrlPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<ResetPassword>,
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        either!(phase, drive => drive.reset_password_of(&me, &user, &request.password)?);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn hand_over(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<HandOver>,
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        either!(phase, drive => drive.hand_over(&me, &request.user)?);
         Ok(StatusCode::NO_CONTENT)
     })
     .await

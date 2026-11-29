@@ -59,17 +59,18 @@ fn a_user_signs_in_from_any_machine_and_each_sign_in_is_signed_out_alone() {
     let laptop = locked.make_owner("Khanh", PASSWORD, "laptop").unwrap();
 
     let phone = locked.sign_in("KHANH", PASSWORD, "phone").unwrap();
+    let me = locked.signed_in(&laptop).unwrap().unwrap();
 
-    let sign_ins = locked.sign_ins("khanh").unwrap();
+    let sign_ins = locked.sign_ins(&me, "khanh").unwrap();
     let machines: Vec<_> = sign_ins.iter().map(|s| s.machine.as_str()).collect();
     assert_eq!(machines.len(), 2);
     assert!(machines.contains(&"laptop") && machines.contains(&"phone"));
     let phone_id = locked.signed_in(&phone).unwrap().unwrap().sign_in;
-    locked.sign_out("Khanh", &phone_id).unwrap();
+    locked.sign_out(&me, "Khanh", &phone_id).unwrap();
     assert!(locked.signed_in(&phone).unwrap().is_none());
     assert!(locked.signed_in(&laptop).unwrap().is_some());
     assert!(matches!(
-        locked.sign_out("Khanh", &phone_id),
+        locked.sign_out(&me, "Khanh", &phone_id),
         Err(Error::UnknownSignIn(_))
     ));
 }
@@ -120,7 +121,8 @@ fn signing_out_everywhere_signs_out_this_machine_too() {
     let laptop = locked.make_owner("Khanh", PASSWORD, "laptop").unwrap();
     let phone = locked.sign_in("Khanh", PASSWORD, "phone").unwrap();
 
-    locked.sign_out_everywhere("Khanh").unwrap();
+    let me = locked.signed_in(&laptop).unwrap().unwrap();
+    locked.sign_out_everywhere(&me, "Khanh").unwrap();
 
     assert!(locked.signed_in(&laptop).unwrap().is_none());
     assert!(locked.signed_in(&phone).unwrap().is_none());

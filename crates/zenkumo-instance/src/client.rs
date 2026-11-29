@@ -9,14 +9,15 @@ use serde::de::DeserializeOwned;
 use ureq::Agent;
 use ureq::http::{Response, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
-use zenkumo_core::{AppPasswordSecret, SignInSecret};
+use zenkumo_core::{AppPasswordSecret, SignInSecret, User};
 
 use crate::admin::{Admin, Done};
 pub mod files;
 
 use crate::api::{
-    self, AppPassword, AppPasswords, ChangePassword, MadeAppPassword, NewAppPasswordRequest,
-    NewSignIn, Refusal, SetupRequest, SignInRequest, SignIns, Status, UnlockRequest,
+    self, AppPassword, AppPasswords, ChangePassword, HandOver, MadeAppPassword,
+    NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword, SetupRequest, SignInRequest,
+    SignIns, Status, UnlockRequest, Users,
 };
 
 /// How long the Instance has to accept a connection.
@@ -39,6 +40,9 @@ pub enum ClientError {
     /// The Passphrase given to unlock with is not the drive's.
     #[error("{0}")]
     WrongPassphrase(String),
+    /// The asking User's Role doesn't allow it, and why (#211).
+    #[error("{0}")]
+    NotAllowed(String),
     /// The Setup Code given is not the one the Instance logged.
     #[error("{0}")]
     WrongSetupCode(String),
@@ -334,6 +338,129 @@ impl Client {
         self.answer(response).map(drop)
     }
 
+    /// Every User of the Instance and their Role, by name (#211).
+    pub fn users(&self) -> Result<Vec<User>, ClientError> {
+        let response = self
+            .quick
+            .get(self.url(api::USERS))
+            .header("Authorization", self.authorization())
+            .call();
+        let mut response = self.answer(response).map_err(not_allowed)?;
+        let listed: Users = self.json(&mut response)?;
+        Ok(listed
+            .users
+            .into_iter()
+            .map(|u| User {
+                name: u.name,
+                role: u.role,
+            })
+            .collect())
+    }
+
+    /// Adds a User, an Admin, with their first Password.
+    pub fn add_user(&self, name: &str, password: &str) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .post(self.url(api::USERS))
+            .header("Authorization", self.authorization())
+            .send_json(&NewUser {
+                name: name.to_owned(),
+                password: password.to_owned(),
+            });
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
+    /// Removes a User, with their Sign-ins and App Passwords.
+    pub fn remove_user(&self, name: &str) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .delete(self.url(&user_path(api::USER, name, None)))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
+    /// Sets a User's Password without the old one, signing them out
+    /// everywhere.
+    pub fn reset_password_of(&self, name: &str, new: &str) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .post(self.url(&user_path(api::USER_PASSWORD, name, None)))
+            .header("Authorization", self.authorization())
+            .send_json(&ResetPassword {
+                password: new.to_owned(),
+            });
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
+    /// A User's Sign-ins, the most recently used first.
+    pub fn sign_ins_of(&self, name: &str) -> Result<Vec<api::SignIn>, ClientError> {
+        let response = self
+            .quick
+            .get(self.url(&user_path(api::USER_SIGN_INS, name, None)))
+            .header("Authorization", self.authorization())
+            .call();
+        let mut response = self.answer(response).map_err(not_allowed)?;
+        let listed: SignIns = self.json(&mut response)?;
+        Ok(listed.sign_ins)
+    }
+
+    /// Signs out one of a User's Sign-ins, by id.
+    pub fn sign_out_of(&self, name: &str, sign_in: &str) -> Result<(), ClientError> {
+        let path = user_path(api::USER_SIGN_IN_BY_ID, name, Some(sign_in));
+        let response = self
+            .quick
+            .delete(self.url(&path))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
+    /// Signs a User out on every machine.
+    pub fn sign_out_everywhere_of(&self, name: &str) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .delete(self.url(&user_path(api::USER_SIGN_INS, name, None)))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
+    /// A User's App Passwords, the most recently used first.
+    pub fn app_passwords_of(&self, name: &str) -> Result<Vec<AppPassword>, ClientError> {
+        let response = self
+            .quick
+            .get(self.url(&user_path(api::USER_APP_PASSWORDS, name, None)))
+            .header("Authorization", self.authorization())
+            .call();
+        let mut response = self.answer(response).map_err(not_allowed)?;
+        let listed: AppPasswords = self.json(&mut response)?;
+        Ok(listed.app_passwords)
+    }
+
+    /// Revokes one of a User's App Passwords, by id.
+    pub fn revoke_app_password_of(&self, name: &str, id: &str) -> Result<(), ClientError> {
+        let path = user_path(api::USER_APP_PASSWORD_BY_ID, name, Some(id));
+        let response = self
+            .quick
+            .delete(self.url(&path))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
+    /// Makes another User the Owner; the signed-in Owner becomes an Admin.
+    pub fn hand_over(&self, to: &str) -> Result<(), ClientError> {
+        let response = self
+            .quick
+            .post(self.url(api::OWNER))
+            .header("Authorization", self.authorization())
+            .send_json(&HandOver {
+                user: to.to_owned(),
+            });
+        self.answer(response).map_err(not_allowed).map(drop)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.url)
     }
@@ -453,6 +580,24 @@ fn insecure(error: &ureq::Error) -> String {
 }
 
 /// `text` made safe as one segment of a URL path.
+/// `route` with its `{user}`, and its `{id}` if it has one, filled in.
+fn user_path(route: &str, user: &str, id: Option<&str>) -> String {
+    let path = route.replace("{user}", &percent_encode(user));
+    match id {
+        Some(id) => path.replace("{id}", &percent_encode(id)),
+        None => path,
+    }
+}
+
+/// A refusal of a request about Users: the asking User's Role doesn't
+/// allow it.
+fn not_allowed(e: ClientError) -> ClientError {
+    match e {
+        ClientError::WrongPassphrase(why) => ClientError::NotAllowed(why),
+        other => other,
+    }
+}
+
 fn percent_encode(text: &str) -> String {
     text.bytes()
         .map(|b| {
