@@ -135,6 +135,16 @@ CREATE TABLE sign_ins (
     created_at  INTEGER NOT NULL,
     last_used   INTEGER NOT NULL
 );
+-- A secret a User made for a file manager, which reaches the files over
+-- WebDAV and nothing else (#210). Only its hash is kept, as a Sign-in's.
+CREATE TABLE app_passwords (
+    id          TEXT PRIMARY KEY,
+    user_key    TEXT NOT NULL REFERENCES users(key) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    secret_hash BLOB NOT NULL UNIQUE,
+    created_at  INTEGER NOT NULL,
+    last_used   INTEGER NOT NULL
+);
 ";
 
 /// A Storage Account still to be taken over after a restore, from the
@@ -170,6 +180,14 @@ pub struct PasswordRecord {
 pub struct SignInRecord {
     pub id: String,
     pub machine: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub last_used: i64,
+}
+
+pub struct AppPasswordRecord {
+    pub id: String,
+    pub name: String,
     /// Seconds since the Unix epoch.
     pub created_at: i64,
     pub last_used: i64,
@@ -460,6 +478,71 @@ impl Catalog {
                AND (?3 IS NULL OR id != ?3)",
             params![user_key, only, keep],
         )?)
+    }
+
+    /// Records an App Password by the hash of its secret.
+    pub fn add_app_password(
+        &self,
+        app_password: &AppPasswordRecord,
+        user_key: &str,
+        secret_hash: &[u8],
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_passwords (id, user_key, name, secret_hash, created_at, last_used)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                app_password.id,
+                user_key,
+                app_password.name,
+                secret_hash,
+                app_password.created_at,
+                app_password.last_used
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The User and App Password whose secret has this hash.
+    pub fn app_password_by_secret_hash(
+        &self,
+        secret_hash: &[u8],
+    ) -> Result<Option<(String, AppPasswordRecord)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT user_key, id, name, created_at, last_used FROM app_passwords
+                 WHERE secret_hash = ?1",
+                [secret_hash],
+                |r| Ok((r.get(0)?, app_password_from(r, 1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Notes that an App Password was just used.
+    pub fn touch_app_password(&self, id: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE app_passwords SET last_used = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// A User's App Passwords, the most recently used first.
+    pub fn app_passwords(&self, user_key: &str) -> Result<Vec<AppPasswordRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at, last_used FROM app_passwords
+             WHERE user_key = ?1 ORDER BY last_used DESC, id",
+        )?;
+        let rows = stmt.query_map([user_key], |r| app_password_from(r, 0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets one of a User's App Passwords; whether it was there.
+    pub fn remove_app_password(&self, user_key: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM app_passwords WHERE user_key = ?1 AND id = ?2",
+            params![user_key, id],
+        )? > 0)
     }
 
     /// Stores the locked Master Key, replacing any stored before.
@@ -1304,4 +1387,15 @@ fn remove_file_id(tx: &Transaction, file_id: i64) -> Result<()> {
     )?;
     tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
     Ok(())
+}
+
+/// An App Password from the columns `id, name, created_at, last_used`,
+/// starting at `first`.
+fn app_password_from(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<AppPasswordRecord> {
+    Ok(AppPasswordRecord {
+        id: r.get(first)?,
+        name: r.get(first + 1)?,
+        created_at: r.get(first + 2)?,
+        last_used: r.get(first + 3)?,
+    })
 }

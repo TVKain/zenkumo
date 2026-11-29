@@ -9,14 +9,14 @@ use serde::de::DeserializeOwned;
 use ureq::Agent;
 use ureq::http::{Response, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
-use zenkumo_core::SignInSecret;
+use zenkumo_core::{AppPasswordSecret, SignInSecret};
 
 use crate::admin::{Admin, Done};
 pub mod files;
 
 use crate::api::{
-    self, ChangePassword, NewSignIn, Refusal, SetupRequest, SignInRequest, SignIns, Status,
-    UnlockRequest,
+    self, AppPassword, AppPasswords, ChangePassword, MadeAppPassword, NewAppPasswordRequest,
+    NewSignIn, Refusal, SetupRequest, SignInRequest, SignIns, Status, UnlockRequest,
 };
 
 /// How long the Instance has to accept a connection.
@@ -66,6 +66,13 @@ pub enum ClientError {
         "the server at {url} is not a Zenkumo Instance, or not one this Zenkumo understands ({detail}); is the URL right?"
     )]
     Garbled { url: String, detail: String },
+}
+
+/// An App Password just made; its secret is not shown again.
+#[derive(Debug)]
+pub struct NewAppPassword {
+    pub id: String,
+    pub secret: AppPasswordSecret,
 }
 
 /// A connection from this machine to the Instance at one URL.
@@ -284,6 +291,47 @@ impl Client {
                 new: new.to_owned(),
             });
         self.answer(response).map_err(wrong_password).map(drop)
+    }
+
+    /// Makes the signed-in User an App Password called `name`, for a file
+    /// manager to reach the files with over WebDAV (#210).
+    pub fn make_app_password(&self, name: &str) -> Result<NewAppPassword, ClientError> {
+        let response = self
+            .quick
+            .post(self.url(api::APP_PASSWORDS))
+            .header("Authorization", self.authorization())
+            .send_json(&NewAppPasswordRequest {
+                name: name.to_owned(),
+            });
+        let mut response = self.answer(response)?;
+        let made: MadeAppPassword = self.json(&mut response)?;
+        Ok(NewAppPassword {
+            id: made.id,
+            secret: AppPasswordSecret::new(made.secret),
+        })
+    }
+
+    /// The signed-in User's App Passwords, the most recently used first.
+    pub fn app_passwords(&self) -> Result<Vec<AppPassword>, ClientError> {
+        let response = self
+            .quick
+            .get(self.url(api::APP_PASSWORDS))
+            .header("Authorization", self.authorization())
+            .call();
+        let mut response = self.answer(response)?;
+        let listed: AppPasswords = self.json(&mut response)?;
+        Ok(listed.app_passwords)
+    }
+
+    /// Revokes one of the signed-in User's App Passwords, by id.
+    pub fn revoke_app_password(&self, id: &str) -> Result<(), ClientError> {
+        let path = api::APP_PASSWORD_BY_ID.replace("{id}", &percent_encode(id));
+        let response = self
+            .quick
+            .delete(self.url(&path))
+            .header("Authorization", self.authorization())
+            .call();
+        self.answer(response).map(drop)
     }
 
     fn url(&self, path: &str) -> String {

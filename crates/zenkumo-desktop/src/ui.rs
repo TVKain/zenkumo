@@ -555,10 +555,22 @@ impl ZenkumoApp {
     /// be reached, and the app forgets the Instance and the Sign-in.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(client) = self.client.clone() {
+            let kept = self
+                .remembered
+                .app_password
+                .get()
+                .as_deref()
+                .and_then(crate::remember::KeptAppPassword::read);
             // Not waited for: an Instance out of reach mustn't hold up
             // signing out here, and one that was reached has nothing to say.
-            cx.background_spawn(async move { crate::sign_ins::sign_out_here(&client) })
-                .detach();
+            // The App Password goes first, while this Sign-in can revoke it.
+            cx.background_spawn(async move {
+                if let Some(kept) = kept {
+                    let _ = crate::app_password::revoke(&client, &kept);
+                }
+                crate::sign_ins::sign_out_here(&client)
+            })
+            .detach();
         }
         self.unmount_on_sign_out();
         drive_mount::keep_drive(None, cx);

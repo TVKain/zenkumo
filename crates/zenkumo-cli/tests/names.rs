@@ -5,8 +5,7 @@
 mod common;
 
 use assert_cmd::assert::Assert;
-use base64::Engine;
-use common::{Instance, drive_with_an_owner, on_the_box, signed_in};
+use common::{Instance, app_password, dav_auth, drive_with_an_owner, on_the_box, signed_in};
 use tempfile::TempDir;
 use ureq::Agent;
 use ureq::http::{Request, Response};
@@ -166,8 +165,7 @@ struct Dav {
 }
 
 impl Dav {
-    fn new(instance: &Instance, token: &str) -> Dav {
-        let pair = format!("laptop:{token}");
+    fn new(instance: &Instance, app_password: &str) -> Dav {
         Dav {
             agent: Agent::config_builder()
                 .http_status_as_error(false)
@@ -175,10 +173,7 @@ impl Dav {
                 .build()
                 .into(),
             root: format!("{}/dav", instance.url),
-            authorization: format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(pair)
-            ),
+            authorization: dav_auth(app_password),
         }
     }
 
@@ -280,26 +275,28 @@ fn decode(href: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// A drive with somewhere to keep Chunks, served and unlocked.
+/// A drive with somewhere to keep Chunks, served and unlocked. Returns
+/// the Instance and an App Password of its Owner.
 fn unlocked_instance(tmp: &TempDir) -> (Instance, String) {
     let token = drive_with_an_owner(tmp);
     ok(
         tmp,
         &["account", "add", "disk", "local-dir", "--path", "blobs"],
     );
+    let app = app_password(tmp);
     let instance = Instance::start(tmp);
     signed_in(tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
-    (instance, token)
+    (instance, app)
 }
 
 #[test]
 fn unusual_names_put_list_move_get_and_delete_over_webdav() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp);
-    let dav = Dav::new(&instance, &token);
+    let (instance, app) = unlocked_instance(&tmp);
+    let dav = Dav::new(&instance, &app);
     assert_eq!(dav.send("MKCOL", &format!("/{FOLDER}"), &[], b"").0, 201);
     for name in NAMES {
         assert_eq!(
@@ -333,12 +330,13 @@ fn a_name_from_the_cli_shows_up_the_same_over_webdav_and_the_other_way_round() {
     );
     cli_put_all(&tmp);
 
+    let app = app_password(&tmp);
     let instance = Instance::start(&tmp);
     signed_in(&tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
-    let dav = Dav::new(&instance, &token);
+    let dav = Dav::new(&instance, &app);
     assert_eq!(dav.ls(&format!("/{FOLDER}")), sorted(NAMES.iter().copied()));
     for name in NAMES {
         assert_eq!(
@@ -366,8 +364,8 @@ fn a_name_from_the_cli_shows_up_the_same_over_webdav_and_the_other_way_round() {
 #[test]
 fn names_that_differ_only_in_unicode_normalisation_are_one_file_over_webdav() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp);
-    let dav = Dav::new(&instance, &token);
+    let (instance, app) = unlocked_instance(&tmp);
+    let dav = Dav::new(&instance, &app);
 
     assert_eq!(dav.put(&format!("/{CAFE_NFD}"), b"one"), 201);
     assert_eq!(dav.ls("/"), [CAFE_NFC]);

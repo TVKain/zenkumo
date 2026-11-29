@@ -1,15 +1,20 @@
 //! Opening the Virtual Drive in the OS's file manager, with the OS's own
 //! WebDAV client: `net use` on Windows, `gio mount` on Linux, Finder's
-//! Connect to Server on macOS. The Instance serves WebDAV at `/dav/` and
-//! takes the Sign-in secret as the Basic auth password; the user name is not
-//! checked.
+//! Connect to Server on macOS. The Instance serves WebDAV at `/dav/` to a
+//! User's name with one of their App Passwords, as Basic auth.
 
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::Arc;
 
-/// The user name the mount presents.
-const USER: &str = "zenkumo";
+/// What the mount signs in to the Instance's WebDAV with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DavLogin<'a> {
+    /// The User's name on the Instance.
+    pub user: &'a str,
+    /// The App Password this computer's file manager uses.
+    pub app_password: &'a str,
+}
 
 /// The OSes the app runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,10 +37,10 @@ impl Os {
         }
     }
 
-    /// Whether the user types the Sign-in secret into the OS's own prompt,
+    /// Whether the user types the App Password into the OS's own prompt,
     /// so the app puts it on the clipboard first.
     #[must_use]
-    pub fn asks_for_the_token(self) -> bool {
+    pub fn asks_for_the_app_password(self) -> bool {
         self == Os::MacOs
     }
 }
@@ -120,24 +125,38 @@ fn dav_url(url: &str) -> String {
     format!("{}/dav/", url.trim_end_matches('/'))
 }
 
-/// `url` with the user name in it, as a URL with `scheme`.
-fn with_user(url: &str, https: &str, http: &str) -> String {
+/// `user` as it goes before the `@` of a URL: anything but letters, digits
+/// and `-._~` is spelled out as `%XX` bytes.
+fn in_url(user: &str) -> String {
+    user.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// `url` with `user` in it, as a URL with `scheme`.
+fn with_user(url: &str, user: &str, https: &str, http: &str) -> String {
     let dav = dav_url(url);
     let (scheme, rest) = match dav.split_once("://") {
         Some(("http", rest)) => (http, rest.to_owned()),
         Some((_, rest)) => (https, rest.to_owned()),
         None => (https, dav),
     };
-    format!("{scheme}://{USER}@{rest}")
+    format!("{scheme}://{}@{rest}", in_url(user))
 }
 
-fn gio_location(url: &str) -> String {
-    with_user(url, "davs", "dav")
+fn gio_location(url: &str, user: &str) -> String {
+    with_user(url, user, "davs", "dav")
 }
 
 /// What mounts the Virtual Drive of the Instance at `url`.
 #[must_use]
-pub fn mount_command(os: Os, url: &str, token: &str) -> Command {
+pub fn mount_command(os: Os, url: &str, login: &DavLogin) -> Command {
     match os {
         Os::Windows => Command::new(
             "net",
@@ -145,23 +164,26 @@ pub fn mount_command(os: Os, url: &str, token: &str) -> Command {
                 "use",
                 "*",
                 &dav_url(url),
-                token,
-                &format!("/user:{USER}"),
+                login.app_password,
+                &format!("/user:{}", login.user),
                 "/persistent:no",
             ],
         ),
         // gio asks for the password itself; it is answered on its input,
         // where other users' processes cannot see it.
         Os::Linux => Command {
-            stdin: Some(format!("{token}\n")),
-            ..Command::new("gio", &["mount", &gio_location(url)])
+            stdin: Some(format!("{}\n", login.app_password)),
+            ..Command::new("gio", &["mount", &gio_location(url, login.user)])
         },
         // Finder asks for it; the app has put it on the clipboard.
         Os::MacOs => Command::new(
             "osascript",
             &[
                 "-e",
-                &format!("mount volume \"{}\"", with_user(url, "https", "http")),
+                &format!(
+                    "mount volume \"{}\"",
+                    with_user(url, login.user, "https", "http")
+                ),
             ],
         ),
     }
@@ -169,7 +191,7 @@ pub fn mount_command(os: Os, url: &str, token: &str) -> Command {
 
 /// Where the mount went, from what `mount_command` printed.
 #[must_use]
-pub fn mounted(os: Os, url: &str, printed: &str) -> Mounted {
+pub fn mounted(os: Os, url: &str, user: &str, printed: &str) -> Mounted {
     match os {
         Os::Windows => {
             // "Drive Z: is now connected to …"
@@ -185,7 +207,7 @@ pub fn mounted(os: Os, url: &str, printed: &str) -> Mounted {
             }
         }
         Os::Linux => {
-            let at = gio_location(url);
+            let at = gio_location(url, user);
             Mounted {
                 open: Command::new("gio", &["open", &at]),
                 unmount: Command::new("gio", &["mount", "-u", &at]),
@@ -217,7 +239,7 @@ pub enum MountError {
     Failed(String),
     /// Windows' WebDAV client sends a password only over HTTPS unless told
     /// otherwise ([`ALLOW_BASIC_AUTH`]), so it never gives a plain-HTTP
-    /// Instance the Sign-in secret, and `net use` says error 67.
+    /// Instance the App Password, and `net use` says error 67.
     PlainHttpOnWindows,
 }
 
@@ -226,7 +248,7 @@ impl std::fmt::Display for MountError {
         match self {
             Self::Failed(said) => f.write_str(said),
             Self::PlainHttpOnWindows => {
-                f.write_str("Windows sends the Sign-in secret only over HTTPS")
+                f.write_str("Windows sends the App Password only over HTTPS")
             }
         }
     }
@@ -249,8 +271,8 @@ fn refused_plain_http(said: &str) -> bool {
 ///
 /// What the OS said when mounting failed. A drive that mounted but would
 /// not open is still mounted, and returned.
-pub fn mount(os: Os, url: &str, token: &str, run: &Runner) -> Result<Mounted, MountError> {
-    let printed = match run(&mount_command(os, url, token)) {
+pub fn mount(os: Os, url: &str, login: &DavLogin, run: &Runner) -> Result<Mounted, MountError> {
+    let printed = match run(&mount_command(os, url, login)) {
         Ok(printed) => printed,
         // gio says so when it already is; that is as good.
         Err(e) if os == Os::Linux && e.contains("already mounted") => String::new(),
@@ -259,7 +281,7 @@ pub fn mount(os: Os, url: &str, token: &str, run: &Runner) -> Result<Mounted, Mo
         }
         Err(e) => return Err(MountError::Failed(e)),
     };
-    let m = mounted(os, url, &printed);
+    let m = mounted(os, url, login.user, &printed);
     // Opening is a convenience; the drive is mounted either way.
     let _ = run(&m.open);
     Ok(m)

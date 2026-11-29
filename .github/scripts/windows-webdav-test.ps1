@@ -3,10 +3,10 @@
 # (the WebDAV mini-redirector), and so does `net use`, so this is what
 # Explorer sends.
 #
-#   windows-webdav-test.ps1 -Server 172.17.0.1 -Port 7884 -Token TOKEN
+#   windows-webdav-test.ps1 -Server 172.17.0.1 -Port 7884 -User NAME -AppPassword SECRET
 #
 # Runs in Windows PowerShell 5.1, as on a fresh Windows install.
-param([string]$Server = '127.0.0.1', [int]$Port, [string]$Token)
+param([string]$Server = '127.0.0.1', [int]$Port, [string]$User, [string]$AppPassword)
 $ErrorActionPreference = 'Stop'
 
 function Step($s) { Write-Host "--- $(Get-Date -Format HH:mm:ss) $s" }
@@ -15,7 +15,7 @@ function Fail($s) { Write-Host "FAILED: $s"; exit 1 }
 # The SHA-256 of a file as the Instance holds it. Read over HTTP rather
 # than through W:, whose reads the WebClient service may answer from its
 # own cache.
-$auth = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("laptop:$Token"))
+$auth = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${User}:$AppPassword"))
 function ServerHash($rel) {
   $url = "http://${Server}:$Port/dav" + (($rel -split '\\' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
   $out = Join-Path $env:TEMP 'dav-fetched'
@@ -56,7 +56,7 @@ StartWebClient
 
 Step "so the desktop app's net use to plain HTTP fails with what it tells apart (#181)"
 # As src/mount.rs runs it; cmd keeps net's stderr from stopping the script.
-$said = cmd /c "net use * http://${Server}:$Port/dav/ $Token /user:zenkumo /persistent:no 2>&1" | Out-String
+$said = cmd /c "net use * http://${Server}:$Port/dav/ $AppPassword /user:$User /persistent:no 2>&1" | Out-String
 $code = $LASTEXITCODE
 Write-Host $said
 if ($code -eq 0) { Fail "net use over plain HTTP worked with BasicAuthLevel 1" }
@@ -72,7 +72,7 @@ Set-ItemProperty -Path $params -Name FileSizeLimitInBytes -Value 0xffffffff -Typ
 StartWebClient
 
 Step "mapped as Explorer maps a drive"
-net use W: "\\$Server@$Port\dav" /user:laptop $Token /persistent:no
+net use W: "\\$Server@$Port\dav" /user:$User $AppPassword /persistent:no
 if ($LASTEXITCODE -ne 0) { Fail "net use" }
 Get-ChildItem W:\ | Out-Null
 
@@ -127,7 +127,7 @@ if ((Test-Path W:\tree\hi.txt) -or (Test-Path W:\tree\empty)) { Fail "delete" }
 
 Step "after mapping it again, everything is as it was left"
 net use W: /delete /y | Out-Null
-net use W: "\\$Server@$Port\dav" /user:laptop $Token /persistent:no
+net use W: "\\$Server@$Port\dav" /user:$User $AppPassword /persistent:no
 if ($LASTEXITCODE -ne 0) { Fail "net use, again" }
 if ((ServerHash '\tree\docs\deeper\big.bin') -ne (Get-FileHash "$src\docs\deeper\big.bin").Hash) {
   Fail "big.bin after mapping again"

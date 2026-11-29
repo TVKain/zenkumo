@@ -28,7 +28,8 @@ fail() {
 }
 
 "$here/os-dav-instance.sh" "$bin" "$work" "$port"
-token=$(cat "$work/token")
+user=$(cat "$work/user")
+app=$(cat "$work/app-password")
 
 # Finder hands mount_webdav the credentials on a file descriptor, as five
 # fields each a big-endian 4-byte length then the bytes: user, password,
@@ -36,7 +37,7 @@ token=$(cat "$work/token")
 # readCredentialsFromFile). Credentials in the URL are refused, and the
 # keychain route drops the last character of the password (webdavfs's
 # KeychainItemCopyAccountPassword).
-perl -e 'print map { pack("N", length) . $_ } @ARGV' laptop "$token" "" "" "" >"$work/credentials"
+perl -e 'print map { pack("N", length) . $_ } @ARGV' "$user" "$app" "" "" "" >"$work/credentials"
 mount_drive() {
   mkdir -p "$mnt"
   mount_webdav -S -a 3 "http://127.0.0.1:$port/dav/" "$mnt" 3<"$work/credentials" || fail "mount_webdav: exit $?"

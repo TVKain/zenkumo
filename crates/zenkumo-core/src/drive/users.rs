@@ -1,5 +1,6 @@
-//! Users and their Sign-ins (ADR 0013): who may reach the Instance, from
-//! which machines.
+//! Users, their Sign-ins and their App Passwords (ADR 0013): who may reach
+//! the Instance, from which machines, and which file managers reach the
+//! files.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use blake2::{Blake2s256, Digest};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{CATALOG_FILE, Drive};
-use crate::catalog::{Catalog, PasswordRecord, SignInRecord, UserRecord};
+use crate::catalog::{AppPasswordRecord, Catalog, PasswordRecord, SignInRecord, UserRecord};
 use crate::crypto::{KdfParams, hash_password, random_bytes};
 use crate::error::{Error, Result};
 
@@ -112,6 +113,79 @@ impl From<SignInRecord> for SignIn {
             last_used: r.last_used,
         }
     }
+}
+
+/// The secret a file manager presents, with its User's name, over WebDAV.
+/// Only its hash is stored, so it is seen once, when it is made.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppPasswordSecret(String);
+
+impl AppPasswordSecret {
+    /// An App Password as a file manager presents it.
+    #[must_use]
+    pub fn new(secret: impl Into<String>) -> Self {
+        AppPasswordSecret(secret.into())
+    }
+
+    fn generate() -> Self {
+        AppPasswordSecret(hex::encode(random_bytes::<32>()))
+    }
+
+    /// The secret itself, to give the file manager.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// A fast hash: the secret is random, so it needs no Argon2, and a
+    /// WebDAV session checks it on each of its many requests.
+    fn hash(&self) -> [u8; 32] {
+        Blake2s256::digest(self.0.as_bytes()).into()
+    }
+}
+
+impl fmt::Debug for AppPasswordSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AppPasswordSecret(..)")
+    }
+}
+
+/// An App Password just made: its secret is shown this once.
+#[derive(Debug)]
+pub struct NewAppPassword {
+    pub id: String,
+    pub secret: AppPasswordSecret,
+}
+
+/// One of a User's App Passwords.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPassword {
+    pub id: String,
+    /// What the User called it, such as "Finder on the laptop".
+    pub name: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub last_used: i64,
+}
+
+impl From<AppPasswordRecord> for AppPassword {
+    fn from(r: AppPasswordRecord) -> AppPassword {
+        AppPassword {
+            id: r.id,
+            name: r.name,
+            created_at: r.created_at,
+            last_used: r.last_used,
+        }
+    }
+}
+
+/// Whose App Password a file manager presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPasswordUser {
+    /// The User's name, as they chose it.
+    pub user: String,
+    /// Which of their App Passwords it was.
+    pub app_password: String,
 }
 
 fn now() -> i64 {
@@ -300,6 +374,67 @@ impl Users<'_> {
         Ok(())
     }
 
+    fn make_app_password(&self, user: &str, name: &str) -> Result<NewAppPassword> {
+        let name = checked_name(name, "an App Password")?;
+        let user = self.known(user)?;
+        let secret = AppPasswordSecret::generate();
+        let at = now();
+        let id = hex::encode(random_bytes::<6>());
+        self.catalog.add_app_password(
+            &AppPasswordRecord {
+                id: id.clone(),
+                name,
+                created_at: at,
+                last_used: at,
+            },
+            &user.key,
+            &secret.hash(),
+        )?;
+        Ok(NewAppPassword { id, secret })
+    }
+
+    fn app_passwords(&self, user: &str) -> Result<Vec<AppPassword>> {
+        let user = self.known(user)?;
+        Ok(self
+            .catalog
+            .app_passwords(&user.key)?
+            .into_iter()
+            .map(AppPassword::from)
+            .collect())
+    }
+
+    fn revoke_app_password(&self, user: &str, id: &str) -> Result<()> {
+        let user = self.known(user)?;
+        if !self.catalog.remove_app_password(&user.key, id)? {
+            return Err(Error::UnknownAppPassword(id.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn app_password_user(
+        &self,
+        user: &str,
+        secret: &AppPasswordSecret,
+    ) -> Result<Option<AppPasswordUser>> {
+        let Some((user_key, app_password)) =
+            self.catalog.app_password_by_secret_hash(&secret.hash())?
+        else {
+            return Ok(None);
+        };
+        if user_key != key(user) {
+            return Ok(None);
+        }
+        let found = self.known(user)?;
+        let at = now();
+        if at - app_password.last_used >= TOUCH_EVERY_SECS {
+            self.catalog.touch_app_password(&app_password.id, at)?;
+        }
+        Ok(Some(AppPasswordUser {
+            user: found.name,
+            app_password: app_password.id,
+        }))
+    }
+
     fn reset_password(&self, user: &str, new: &str) -> Result<()> {
         let user = self.known(user)?;
         let password = new_password(new, self.kdf)?;
@@ -382,6 +517,37 @@ macro_rules! user_methods {
             Users::new(&self.catalog)?.change_password(secret, current, new)?;
             self.$changed();
             Ok(())
+        }
+
+        /// Makes `user` an App Password called `name`, for a file manager.
+        /// Its secret is in what is returned, and nowhere else.
+        pub fn make_app_password(&mut self, user: &str, name: &str) -> Result<NewAppPassword> {
+            let made = Users::new(&self.catalog)?.make_app_password(user, name)?;
+            self.$changed();
+            Ok(made)
+        }
+
+        /// `user`'s App Passwords, the most recently used first.
+        pub fn app_passwords(&self, user: &str) -> Result<Vec<AppPassword>> {
+            Users::new(&self.catalog)?.app_passwords(user)
+        }
+
+        /// Revokes one of `user`'s App Passwords; the others stay.
+        pub fn revoke_app_password(&mut self, user: &str, id: &str) -> Result<()> {
+            Users::new(&self.catalog)?.revoke_app_password(user, id)?;
+            self.$changed();
+            Ok(())
+        }
+
+        /// Whether `secret` is one of the App Passwords of the User named
+        /// `user` (ignoring case), and which. Neither their Password nor a
+        /// Sign-in secret is one.
+        pub fn app_password_user(
+            &self,
+            user: &str,
+            secret: &AppPasswordSecret,
+        ) -> Result<Option<AppPasswordUser>> {
+            Users::new(&self.catalog)?.app_password_user(user, secret)
         }
 
         /// Sets `user`'s Password without the old one, and signs them out

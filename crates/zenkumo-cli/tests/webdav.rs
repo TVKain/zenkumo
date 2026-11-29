@@ -7,13 +7,12 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use common::{Instance, drive_with_an_owner, on_the_box, signed_in};
+use common::{Instance, app_password, dav_auth, drive_with_an_owner, on_the_box, signed_in};
 use tempfile::TempDir;
 use ureq::Agent;
 use ureq::http::{Request, Response};
 
-/// A WebDAV client on a signed-in machine, signing in with `token`.
+/// A WebDAV client, signing in with `app_password`.
 struct Dav {
     agent: Agent,
     root: String,
@@ -21,20 +20,15 @@ struct Dav {
 }
 
 impl Dav {
-    fn new(instance: &Instance, token: Option<&str>) -> Dav {
+    fn new(instance: &Instance, app_password: Option<&str>) -> Dav {
         let agent = Agent::config_builder()
             .http_status_as_error(false)
             .allow_non_standard_methods(true)
             .build()
             .into();
-        // WebDAV clients sign in with Basic auth; the Sign-in secret is the password.
-        let authorization = token.map(|t| {
-            let pair = format!("laptop:{t}");
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(pair)
-            )
-        });
+        // WebDAV clients sign in with Basic auth: the User's name and an
+        // App Password.
+        let authorization = app_password.map(dav_auth);
         Dav {
             agent,
             root: format!("{}/dav", instance.url),
@@ -109,14 +103,14 @@ impl Dav {
 
 /// Starts a PUT of `size` bytes to `path`, sends only `sent`, and hangs up,
 /// as a client does when its connection drops or it is closed mid-upload.
-fn put_and_hang_up(instance: &Instance, token: &str, path: &str, size: usize, sent: &[u8]) {
+fn put_and_hang_up(instance: &Instance, app: &str, path: &str, size: usize, sent: &[u8]) {
     let address = instance.url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).unwrap();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    let auth = dav_auth(app);
     write!(
         stream,
         "PUT /dav{path} HTTP/1.1\r\nHost: {address}\r\n\
-         Authorization: Basic {auth}\r\nContent-Length: {size}\r\n\r\n"
+         Authorization: {auth}\r\nContent-Length: {size}\r\n\r\n"
     )
     .unwrap();
     stream.write_all(sent).unwrap();
@@ -200,7 +194,7 @@ impl Reply {
 }
 
 /// A drive with its Owner signed in on one machine and, if `storage`, somewhere to keep Chunks;
-/// served and unlocked. Returns the Instance and the Sign-in secret.
+/// served and unlocked. Returns the Instance and an App Password of the Owner.
 fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
     let token = drive_with_an_owner(tmp);
     if storage {
@@ -209,19 +203,20 @@ fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
             .assert()
             .success();
     }
+    let app = app_password(tmp);
     let instance = Instance::start(tmp);
     signed_in(tmp, &instance.url, &token, "pw")
         .arg("unlock")
         .assert()
         .success();
-    (instance, token)
+    (instance, app)
 }
 
 #[test]
 fn a_signed_in_machine_puts_gets_lists_moves_and_deletes_over_webdav() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
 
     assert_eq!(dav.mkcol("/docs").status, 201);
     assert_eq!(dav.ls("/docs"), Vec::<String>::new());
@@ -251,8 +246,8 @@ fn a_signed_in_machine_puts_gets_lists_moves_and_deletes_over_webdav() {
 #[test]
 fn a_get_with_a_range_answers_with_just_those_bytes() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(
         dav.put("/alphabet", b"abcdefghijklmnopqrstuvwxyz").status,
         201
@@ -271,15 +266,15 @@ fn a_get_with_a_range_answers_with_just_those_bytes() {
 #[test]
 fn an_upload_whose_client_hangs_up_leaves_no_file_and_no_chunks() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
+    let (instance, app) = unlocked_instance(&tmp, true);
     let blobs = tmp.path().join("blobs");
     let before = chunk_blobs(&blobs);
 
     // Past the first Chunk, so some of it could have been stored already.
     let sent = vec![7u8; 9 * 1024 * 1024];
-    put_and_hang_up(&instance, &token, "/half.bin", 20 * 1024 * 1024, &sent);
+    put_and_hang_up(&instance, &app, "/half.bin", 20 * 1024 * 1024, &sent);
 
-    let dav = Dav::new(&instance, Some(&token));
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.get("/half.bin").status, 404);
     assert_eq!(dav.ls("/"), Vec::<String>::new());
     assert_chunks_become(&blobs, &before);
@@ -288,13 +283,13 @@ fn an_upload_whose_client_hangs_up_leaves_no_file_and_no_chunks() {
 #[test]
 fn an_interrupted_upload_over_a_file_keeps_the_old_file() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
     let blobs = tmp.path().join("blobs");
     let before = chunk_blobs(&blobs);
 
-    put_and_hang_up(&instance, &token, "/notes.txt", 1000, b"the new no");
+    put_and_hang_up(&instance, &app, "/notes.txt", 1000, b"the new no");
 
     let got = dav.get("/notes.txt");
     assert_eq!(got.status, 200);
@@ -305,15 +300,15 @@ fn an_interrupted_upload_over_a_file_keeps_the_old_file() {
 #[test]
 fn an_upload_of_several_chunks_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
     let blobs = tmp.path().join("blobs");
     let before = chunk_blobs(&blobs);
 
     // Two whole Chunks and some, each stored as it arrives.
     let sent = vec![7u8; 17 * 1024 * 1024];
-    put_and_hang_up(&instance, &token, "/notes.txt", 40 * 1024 * 1024, &sent);
+    put_and_hang_up(&instance, &app, "/notes.txt", 40 * 1024 * 1024, &sent);
 
     assert_eq!(dav.get("/notes.txt").body, b"the old notes");
     assert_eq!(dav.ls("/"), ["notes.txt"]);
@@ -323,8 +318,8 @@ fn an_upload_of_several_chunks_cut_off_over_a_file_keeps_the_old_file_and_no_new
 #[test]
 fn a_chunked_upload_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/notes.txt", b"the old notes").status, 201);
     let blobs = tmp.path().join("blobs");
     let before = chunk_blobs(&blobs);
@@ -333,11 +328,11 @@ fn a_chunked_upload_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
     // only the missing last chunk tells that the upload was cut off.
     let address = instance.url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).unwrap();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    let auth = dav_auth(&app);
     write!(
         stream,
         "PUT /dav/notes.txt HTTP/1.1\r\nHost: {address}\r\n\
-         Authorization: Basic {auth}\r\nTransfer-Encoding: chunked\r\n\r\n"
+         Authorization: {auth}\r\nTransfer-Encoding: chunked\r\n\r\n"
     )
     .unwrap();
     let part = vec![7u8; 1024 * 1024];
@@ -358,16 +353,16 @@ fn a_chunked_upload_cut_off_over_a_file_keeps_the_old_file_and_no_new_chunks() {
 #[test]
 fn an_upload_stores_each_chunk_as_it_arrives_not_once_it_ends() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
+    let (instance, app) = unlocked_instance(&tmp, true);
     let blobs = tmp.path().join("blobs");
     let before = chunk_blobs(&blobs).len();
     let address = instance.url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).unwrap();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    let auth = dav_auth(&app);
     write!(
         stream,
         "PUT /dav/big.bin HTTP/1.1\r\nHost: {address}\r\n\
-         Authorization: Basic {auth}\r\nContent-Length: {}\r\n\r\n",
+         Authorization: {auth}\r\nContent-Length: {}\r\n\r\n",
         40 * 1024 * 1024
     )
     .unwrap();
@@ -392,8 +387,8 @@ fn an_upload_stores_each_chunk_as_it_arrives_not_once_it_ends() {
 #[test]
 fn an_upload_of_exactly_two_chunks_reads_back_whole_as_two_chunks() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     let data = pattern(3, 2 * zenkumo_core::CHUNK_SIZE);
 
     assert_eq!(dav.put("/two.bin", &data).status, 201);
@@ -405,8 +400,8 @@ fn an_upload_of_exactly_two_chunks_reads_back_whole_as_two_chunks() {
 fn a_put_that_cannot_be_fully_replicated_fails_and_leaves_no_file() {
     let tmp = TempDir::new().unwrap();
     // No Storage Account to hold the one Replica each Chunk needs.
-    let (instance, token) = unlocked_instance(&tmp, false);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, false);
+    let dav = Dav::new(&instance, Some(&app));
 
     let put = dav.put("/report", b"important");
     assert_eq!(put.status, 507, "{}", put.text());
@@ -415,18 +410,21 @@ fn a_put_that_cannot_be_fully_replicated_fails_and_leaves_no_file() {
 }
 
 #[test]
-fn webdav_needs_a_sign_in_of_this_instance_and_an_unlocked_drive() {
+fn webdav_needs_an_app_password_and_an_unlocked_drive() {
     let tmp = TempDir::new().unwrap();
     let token = drive_with_an_owner(&tmp);
+    let app = app_password(&tmp);
     let instance = Instance::start(&tmp);
 
     for dav in [
         Dav::new(&instance, None),
-        Dav::new(&instance, Some("not-a-real-token")),
+        Dav::new(&instance, Some("not-a-real-app-password")),
+        // A Sign-in secret is for the API, not the files.
+        Dav::new(&instance, Some(&token)),
     ] {
         let reply = dav.get("/");
         assert_eq!(reply.status, 401);
-        // So a WebDAV client knows to ask for the Sign-in secret.
+        // So a WebDAV client knows to ask for the App Password.
         assert!(
             reply
                 .header("WWW-Authenticate")
@@ -434,7 +432,7 @@ fn webdav_needs_a_sign_in_of_this_instance_and_an_unlocked_drive() {
         );
     }
 
-    let dav = Dav::new(&instance, Some(&token));
+    let dav = Dav::new(&instance, Some(&app));
     let locked = dav.send("PROPFIND", "/", &[("Depth", "1")], b"");
     assert_eq!(locked.status, 423);
     assert!(
@@ -448,8 +446,8 @@ fn webdav_needs_a_sign_in_of_this_instance_and_an_unlocked_drive() {
 #[test]
 fn changes_are_in_a_catalog_snapshot_once_the_instance_stops() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.mkcol("/docs").status, 201);
     assert_eq!(dav.put("/docs/a.txt", b"one").status, 201);
     assert_eq!(dav.put("/docs/b.txt", b"two").status, 201);
@@ -481,14 +479,14 @@ const BIG: usize = 20 * 1024 * 1024;
 #[test]
 fn two_machines_putting_different_files_at_once_both_succeed() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
+    let (instance, app) = unlocked_instance(&tmp, true);
     std::thread::scope(|s| {
         for (name, seed) in [("/a.bin", 1), ("/b.bin", 2)] {
-            let dav = Dav::new(&instance, Some(&token));
+            let dav = Dav::new(&instance, Some(&app));
             s.spawn(move || assert_eq!(dav.put(name, &pattern(seed, BIG)).status, 201));
         }
     });
-    let dav = Dav::new(&instance, Some(&token));
+    let dav = Dav::new(&instance, Some(&app));
     for (name, seed) in [("/a.bin", 1), ("/b.bin", 2)] {
         let got = dav.get(name);
         assert_eq!(got.status, 200);
@@ -502,17 +500,17 @@ fn two_machines_putting_different_files_at_once_both_succeed() {
 #[test]
 fn two_machines_putting_one_path_at_once_leave_one_whole_file_and_no_extra_chunks() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
+    let (instance, app) = unlocked_instance(&tmp, true);
     std::thread::scope(|s| {
         for seed in [1, 2] {
-            let dav = Dav::new(&instance, Some(&token));
+            let dav = Dav::new(&instance, Some(&app));
             s.spawn(move || {
                 let status = dav.put("/same.bin", &pattern(seed, BIG)).status;
                 assert!(status == 201 || status == 204, "PUT gave {status}");
             });
         }
     });
-    let got = Dav::new(&instance, Some(&token)).get("/same.bin");
+    let got = Dav::new(&instance, Some(&app)).get("/same.bin");
     assert_eq!(got.status, 200);
     assert!(
         got.body == pattern(1, BIG) || got.body == pattern(2, BIG),
@@ -531,15 +529,16 @@ fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replica
             .assert()
             .success();
     }
+    let app = app_password(&tmp);
     let instance = Instance::start(&tmp);
-    let device = || signed_in(&tmp, &instance.url, &token, "pw");
-    device().arg("unlock").assert().success();
+    let laptop = || signed_in(&tmp, &instance.url, &token, "pw");
+    laptop().arg("unlock").assert().success();
     let files: Vec<(String, Vec<u8>)> = (0..6)
         .map(|i| (format!("/f{i}.bin"), pattern(i, 9 * 1024 * 1024)))
         .collect();
 
     std::thread::scope(|s| {
-        let dav = Dav::new(&instance, Some(&token));
+        let dav = Dav::new(&instance, Some(&app));
         let files = &files;
         s.spawn(move || {
             for (name, body) in files {
@@ -547,17 +546,17 @@ fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replica
             }
         });
         std::thread::sleep(Duration::from_millis(300));
-        device().args(["account", "rm", "disk"]).assert().success();
-        device().arg("scrub").assert().success();
+        laptop().args(["account", "rm", "disk"]).assert().success();
+        laptop().arg("scrub").assert().success();
     });
 
-    let dav = Dav::new(&instance, Some(&token));
+    let dav = Dav::new(&instance, Some(&app));
     for (name, body) in &files {
         let got = dav.get(name);
         assert_eq!(got.status, 200, "GET {name}");
         assert!(got.body == *body, "{name} read back other bytes");
     }
-    device()
+    laptop()
         .arg("status")
         .assert()
         .success()
@@ -567,8 +566,8 @@ fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replica
 #[test]
 fn a_get_while_the_file_is_replaced_gives_the_old_file_or_the_new_whole() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     let (old, new) = (pattern(1, BIG), pattern(2, BIG));
     assert_eq!(dav.put("/f.bin", &old).status, 201);
 
@@ -576,10 +575,10 @@ fn a_get_while_the_file_is_replaced_gives_the_old_file_or_the_new_whole() {
     // replaced while the first of its Chunks is still on its way.
     let address = instance.url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).unwrap();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
+    let auth = dav_auth(&app);
     write!(
         stream,
-        "GET /dav/f.bin HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {auth}\r\n\r\n"
+        "GET /dav/f.bin HTTP/1.1\r\nHost: {address}\r\nAuthorization: {auth}\r\n\r\n"
     )
     .unwrap();
     let mut response = std::io::BufReader::new(stream);
@@ -646,8 +645,8 @@ impl Dav {
 #[test]
 fn a_copy_of_a_file_or_a_folder_reads_back_and_leaves_the_original() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.mkcol("/docs").status, 201);
     assert_eq!(dav.mkcol("/docs/deep").status, 201);
     assert_eq!(dav.put("/docs/deep/big.bin", &pattern(3, BIG)).status, 201);
@@ -679,8 +678,8 @@ fn a_copy_of_a_file_or_a_folder_reads_back_and_leaves_the_original() {
 #[test]
 fn a_lock_on_a_new_path_makes_an_empty_file() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
 
     let (reply, lock) = dav.lock("/new.txt", &[]);
     assert_eq!(reply.status, 201, "{}", reply.text());
@@ -699,10 +698,10 @@ fn a_lock_on_a_new_path_makes_an_empty_file() {
 #[test]
 fn a_locked_file_is_changed_only_with_its_lock_token_until_unlocked() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
+    let (instance, app) = unlocked_instance(&tmp, true);
     let (mine, theirs) = (
-        Dav::new(&instance, Some(&token)),
-        Dav::new(&instance, Some(&token)),
+        Dav::new(&instance, Some(&app)),
+        Dav::new(&instance, Some(&app)),
     );
     assert_eq!(mine.put("/notes.txt", b"mine").status, 201);
     let (reply, lock) = mine.lock("/notes.txt", &[]);
@@ -727,8 +726,8 @@ fn a_locked_file_is_changed_only_with_its_lock_token_until_unlocked() {
 #[test]
 fn a_lock_stops_holding_its_file_once_it_times_out() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/notes.txt", b"old").status, 201);
     let (reply, _) = dav.lock("/notes.txt", &[("Timeout", "Second-1")]);
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -742,8 +741,8 @@ fn a_lock_stops_holding_its_file_once_it_times_out() {
 #[test]
 fn a_put_onto_a_folder_or_a_new_only_put_onto_a_file_is_refused() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/docs/a", b"abc").status, 409);
     assert_eq!(dav.mkcol("/docs").status, 201);
     assert_eq!(dav.put("/docs/a", b"abc").status, 201);
@@ -761,8 +760,8 @@ fn a_put_onto_a_folder_or_a_new_only_put_onto_a_file_is_refused() {
 #[test]
 fn a_folder_is_listed_not_downloaded() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.mkcol("/docs").status, 201);
     assert_eq!(dav.get("/docs/").status, 405);
 }
@@ -770,8 +769,8 @@ fn a_folder_is_listed_not_downloaded() {
 #[test]
 fn a_path_that_is_not_utf8_is_refused() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     // Refused before the body is read, so none is sent: the Instance may
     // close the connection while a body is still on its way.
     assert_eq!(dav.put("/%FF", b"").status, 403);
@@ -782,8 +781,8 @@ fn a_path_that_is_not_utf8_is_refused() {
 #[test]
 fn a_get_of_a_file_no_storage_account_can_serve_fails_with_bad_gateway() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/f", b"on the disk").status, 201);
     std::fs::rename(tmp.path().join("blobs"), tmp.path().join("away")).unwrap();
 
@@ -806,8 +805,8 @@ const WIN32_PROPPATCH: &str = r#"<?xml version="1.0" encoding="utf-8" ?>
 #[test]
 fn the_win32_properties_explorer_sets_after_an_upload_are_acknowledged() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/copied.txt", b"from explorer").status, 201);
 
     let patch = dav.send("PROPPATCH", "/copied.txt", &[], WIN32_PROPPATCH.as_bytes());
@@ -820,8 +819,8 @@ fn the_win32_properties_explorer_sets_after_an_upload_are_acknowledged() {
 #[test]
 fn a_property_the_drive_cannot_keep_is_refused_by_itself() {
     let tmp = TempDir::new().unwrap();
-    let (instance, token) = unlocked_instance(&tmp, true);
-    let dav = Dav::new(&instance, Some(&token));
+    let (instance, app) = unlocked_instance(&tmp, true);
+    let dav = Dav::new(&instance, Some(&app));
     assert_eq!(dav.put("/f", b"x").status, 201);
 
     let patch = dav.send(

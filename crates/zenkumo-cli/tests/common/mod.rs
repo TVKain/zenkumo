@@ -148,3 +148,26 @@ pub fn drive_with_an_owner(tmp: &TempDir) -> String {
         .expose()
         .to_owned()
 }
+
+/// Makes the Owner of the drive in `tmp`, which isn't served yet, an App
+/// Password for a file manager, and returns its secret (#210).
+pub fn app_password(tmp: &TempDir) -> String {
+    zenkumo_core::LockedDrive::open(&tmp.path().join("home"))
+        .unwrap()
+        .make_app_password(OWNER, "file manager")
+        .unwrap()
+        .secret
+        .expose()
+        .to_owned()
+}
+
+/// The Basic auth a WebDAV client presents: the Owner's name and an App
+/// Password.
+pub fn dav_auth(app_password: &str) -> String {
+    use base64::Engine;
+    let pair = format!("{OWNER}:{app_password}");
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(pair)
+    )
+}

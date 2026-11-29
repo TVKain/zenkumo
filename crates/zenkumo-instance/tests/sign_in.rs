@@ -1,6 +1,6 @@
 //! Users sign in with a name and Password from any machine (ADR 0013). A new
 //! Instance's Owner is made with the one-time Setup Code from its log
-//! (#177).
+//! (#177). File managers reach the files with App Passwords (#210).
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use base64::Engine;
 use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor, SignInSecret};
 use zenkumo_instance::{Client, ClientError, Options, SignInDetails, serve};
 
@@ -239,4 +240,111 @@ fn a_machine_that_never_signed_in_is_refused() {
         matches!(refused, Err(ClientError::NotSignedIn(_))),
         "{refused:?}"
     );
+}
+
+/// What `/dav/` answers a file manager presenting `user` and `password`.
+fn dav_status(url: &str, user: &str, password: &str) -> u16 {
+    let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .allow_non_standard_methods(true)
+        .build()
+        .into();
+    agent
+        .run(
+            ureq::http::Request::builder()
+                .method("PROPFIND")
+                .uri(format!("{url}/dav/"))
+                .header("Authorization", format!("Basic {pair}"))
+                .header("Depth", "0")
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+fn signed_in_unlocked(url: &str) -> (Client, SignInSecret) {
+    let secret = Client::sign_in(url, false, &khanh_on("laptop")).unwrap();
+    let laptop = Client::new(url, secret.clone(), false).unwrap();
+    laptop.unlock("pw").unwrap();
+    (laptop, secret)
+}
+
+#[test]
+fn a_file_manager_reaches_the_files_with_an_app_password_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (laptop, sign_in) = signed_in_unlocked(&url);
+
+    let made = laptop.make_app_password("Finder").unwrap();
+    let app = made.secret.expose();
+
+    assert_eq!(dav_status(&url, "khanh", app), 207);
+    assert_eq!(
+        dav_status(&url, "Khanh", sign_in.expose()),
+        401,
+        "a Sign-in secret"
+    );
+    assert_eq!(dav_status(&url, "Khanh", PASSWORD), 401, "the Password");
+    assert_eq!(dav_status(&url, "Ana", app), 401, "another name");
+    let as_api = Client::new(&url, SignInSecret::new(app), false).unwrap();
+    assert!(
+        matches!(as_api.sign_ins(), Err(ClientError::NotSignedIn(_))),
+        "an App Password reaches no more than the files"
+    );
+}
+
+#[test]
+fn the_desktop_apps_files_page_reaches_the_files_with_its_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (laptop, sign_in) = signed_in_unlocked(&url);
+
+    assert!(laptop.list("/").unwrap().is_empty(), "a new drive");
+
+    laptop.sign_out_everywhere().unwrap();
+    let signed_out = Client::new(&url, sign_in, false).unwrap();
+    assert!(
+        signed_out.list("/").is_err(),
+        "an ended Sign-in reaches nothing"
+    );
+}
+
+#[test]
+fn a_revoked_app_password_stops_working_and_the_list_shows_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let (laptop, _) = signed_in_unlocked(&url);
+    let finder = laptop.make_app_password("Finder").unwrap();
+    let phone = laptop.make_app_password("Files on the phone").unwrap();
+
+    laptop.revoke_app_password(&finder.id).unwrap();
+
+    assert_eq!(dav_status(&url, "Khanh", finder.secret.expose()), 401);
+    assert_eq!(dav_status(&url, "Khanh", phone.secret.expose()), 207);
+    let names: Vec<String> = laptop
+        .app_passwords()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    assert_eq!(names, ["Files on the phone"]);
+}
+
+#[test]
+fn a_file_manager_is_told_the_instance_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = instance(&dir.path().join("home"), true);
+    let laptop = Client::new(
+        &url,
+        Client::sign_in(&url, false, &khanh_on("laptop")).unwrap(),
+        false,
+    )
+    .unwrap();
+
+    let made = laptop.make_app_password("Finder").unwrap();
+
+    assert_eq!(dav_status(&url, "Khanh", made.secret.expose()), 423);
 }
