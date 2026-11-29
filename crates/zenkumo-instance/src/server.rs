@@ -713,11 +713,9 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
     .await
 }
 
-/// Serves the Virtual Drive over WebDAV to a signed-in machine, once it is
-/// unlocked.
-/// Serves the files to a WebDAV client presenting one of its User's App
-/// Passwords (#210), and only then: neither a Password nor a Sign-in
-/// secret reaches the files this way.
+/// Serves the files, once unlocked, to a file manager presenting a User's
+/// name and one of their App Passwords (#210), or to the desktop app's
+/// Files page presenting its Sign-in. A Password never reaches them.
 async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
     // A file manager gives a name and an App Password; the desktop app's
     // Files page gives its Sign-in secret, as it does to the API.
