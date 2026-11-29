@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use zenkumo_core::{LastScrub, ScrubReport};
 use zenkumo_desktop::overview::{Loaded, Overview, Room, attention, load};
-use zenkumo_desktop::sign_in::{Field, InstanceAddress, Reached, sign_in};
+use zenkumo_desktop::sign_in::{
+    Field, InstanceAddress, Reached, is_setup_code, sign_in, sign_in_with_setup_code,
+};
 
 #[test]
 fn signing_in_to_a_locked_instance_reaches_it_locked() {
@@ -233,4 +235,35 @@ fn too_few_storage_accounts_with_room_is_said_first() {
         attention(&ready(&instance), SystemTime::now()),
         ["1 Storage Account is Full: new Replicas go to the others"]
     );
+}
+
+#[test]
+fn a_setup_code_is_told_from_a_device_token_however_it_is_typed() {
+    assert!(is_setup_code("K7QM-3XWD-9FHT-P2RV"));
+    assert!(is_setup_code(" k7qm 3xwd 9fht p2rv "));
+    assert!(!is_setup_code(&"ab12".repeat(16)), "a Device Token");
+    assert!(!is_setup_code("K7QM-3XWD"));
+}
+
+#[test]
+fn the_first_device_signs_in_with_the_setup_code_and_keeps_a_device_token() {
+    let (instance, code) = common::new_instance();
+
+    let (_, reached, token) = sign_in_with_setup_code(&instance.address, &code, "laptop").unwrap();
+
+    assert_eq!(reached, Reached::Locked);
+    let (_, again) = sign_in(&instance.address, token.expose()).unwrap();
+    assert_eq!(again, Reached::Locked);
+}
+
+#[test]
+fn a_wrong_setup_code_or_no_name_is_said_next_to_its_field() {
+    let (instance, code) = common::new_instance();
+
+    let error = sign_in_with_setup_code(&instance.address, &code, " ").unwrap_err();
+    assert_eq!(error.field, Field::DeviceName);
+    let error =
+        sign_in_with_setup_code(&instance.address, "AAAA-AAAA-AAAA-AAAA", "laptop").unwrap_err();
+    assert_eq!(error.field, Field::DeviceToken);
+    assert!(error.message.contains("Setup Code"), "{}", error.message);
 }

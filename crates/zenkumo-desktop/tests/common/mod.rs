@@ -73,6 +73,48 @@ pub fn slow_instance(read: Duration) -> Instance {
     }
 }
 
+/// A new Instance, locked, with no Devices yet; and the Setup Code it
+/// logged for its first Device. Its `token` is empty.
+pub fn new_instance() -> (Instance, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    Drive::init(
+        &home,
+        &InitOptions {
+            passphrase: PASSPHRASE.into(),
+            kdf: KdfCost::Testing,
+            replication_factor: ReplicationFactor::new(1).unwrap(),
+        },
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let logged = Arc::new(Mutex::new(None));
+    let log = Arc::clone(&logged);
+    let (ready, started) = mpsc::channel();
+    thread::spawn(move || {
+        let options = Options {
+            setup_code: Box::new(move |code: &str| *log.lock().unwrap() = Some(code.to_owned())),
+            ..Options::default()
+        };
+        serve(&home, listener, &options, move || {
+            let _ = ready.send(());
+            Ok(())
+        })
+    });
+    started.recv().expect("the Instance started");
+    let code = logged.lock().unwrap().clone().expect("a Setup Code");
+    let instance = Instance {
+        address: InstanceAddress {
+            url,
+            allow_plain_http: false,
+        },
+        token: String::new(),
+        dir,
+    };
+    (instance, code)
+}
+
 /// An Instance whose drive has `folders` made and `files` Put, with a
 /// local-dir Storage Account to hold them.
 pub fn instance_with_files(unlocked: bool, folders: &[&str], files: &[(&str, &[u8])]) -> Instance {

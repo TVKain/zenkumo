@@ -19,7 +19,11 @@ pub struct InstanceAddress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Address,
+    /// The Device Token, or a new Instance's Setup Code: the one field
+    /// takes either.
     DeviceToken,
+    /// The name a Device signing in with a Setup Code gives itself.
+    DeviceName,
 }
 
 /// Why signing in failed, said next to the field it is about.
@@ -60,7 +64,7 @@ pub fn sign_in(address: &InstanceAddress, token: &str) -> Result<(Client, Reache
     if token.is_empty() {
         return Err(FieldError::on(
             Field::DeviceToken,
-            "Paste the Device Token made for this Device with `zenkumo device add <name>` on the Instance",
+            "Paste the Setup Code from a new Instance's log, or a Device Token made on another of your Devices",
         ));
     }
     let client = Client::new(url, DeviceToken::new(token), address.allow_plain_http)
@@ -73,6 +77,68 @@ pub fn sign_in(address: &InstanceAddress, token: &str) -> Result<(Client, Reache
             "This Instance does not know this Device Token; it may have been revoked",
         )),
         Err(e) => Err(on_address(url, &e)),
+    }
+}
+
+/// Whether `given` is a Setup Code rather than a Device Token: sixteen
+/// letters and digits, however they are grouped. A Device Token is 64.
+#[must_use]
+pub fn is_setup_code(given: &str) -> bool {
+    let symbols: Vec<char> = given.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    symbols.len() == 16 && symbols.iter().all(char::is_ascii_alphanumeric)
+}
+
+/// Signs in to a new Instance, one with no Devices yet, with the Setup
+/// Code it logged, as the Device `name`. Returns the Device Token it gave,
+/// to keep.
+pub fn sign_in_with_setup_code(
+    address: &InstanceAddress,
+    code: &str,
+    name: &str,
+) -> Result<(Client, Reached, DeviceToken), FieldError> {
+    let url = address.url.trim();
+    let name = name.trim();
+    if url.is_empty() {
+        return Err(FieldError::on(
+            Field::Address,
+            "Give the Instance's address, such as https://zenkumo.example.com",
+        ));
+    }
+    if name.is_empty() {
+        return Err(FieldError::on(
+            Field::DeviceName,
+            "Give this computer a name, such as laptop, to tell it apart from your other Devices",
+        ));
+    }
+    let token = Client::sign_in_with_setup_code(url, address.allow_plain_http, code.trim(), name)
+        .map_err(|e| match e {
+            ClientError::WrongSetupCode(_) => FieldError::on(
+                Field::DeviceToken,
+                "That is not this Instance's Setup Code. It is in the Instance's log, or `docker compose logs zenkumo`",
+            ),
+            ClientError::Refused(why) => FieldError::on(Field::DeviceToken, why),
+            e => on_address(url, &e),
+        })?;
+    let (client, reached) = sign_in(address, token.expose())?;
+    Ok((client, reached, token))
+}
+
+/// The name this computer goes by, to offer as its Device's name.
+#[must_use]
+pub fn this_computers_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| {
+            let out = std::process::Command::new("hostname").output().ok()?;
+            String::from_utf8(out.stdout).ok()
+        })
+        .unwrap_or_default();
+    let name = name.trim();
+    let name = name.strip_suffix(".local").unwrap_or(name);
+    if name.is_empty() {
+        "desktop".to_owned()
+    } else {
+        name.to_owned()
     }
 }
 

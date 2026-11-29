@@ -2,8 +2,8 @@
 # Follows packaging/compose.yaml's own steps, with IMAGE in place of the
 # published one and the zenkumo binary on the Device side:
 #
-#   - the first `up` makes the Virtual Drive and shows the first Device
-#     Token in the setup service's log;
+#   - the first `up` makes the Virtual Drive, and the Instance logs a
+#     Setup Code that signs in the first Device;
 #   - the Instance runs read-only, as uid 10001, and starts locked;
 #   - from the Device it unlocks, takes two folder Storage Accounts the
 #     Instance keeps in its own volume, and puts and gets a file;
@@ -48,13 +48,20 @@ serving() {
   fail "the Instance did not start"
 }
 
-step "the first up sets up the drive and logs the first Device Token"
+step "the first up sets up the drive, and the Instance logs a Setup Code"
 dc up -d --quiet-pull >/dev/null 2>&1 || fail "docker compose up"
-token=$(dc logs --no-log-prefix setup | sed -n 's/^Device Token: //p')
-[ -n "$token" ] || fail "no Device Token in the setup log"
+token=
+serving
+code=$(dc logs --no-log-prefix zenkumo | sed -n 's/.*Setup Code: //p' | tail -1)
+[ -n "$code" ] || fail "no Setup Code in the Instance's log"
+
+step "the first Device signs in with it, as the desktop app does"
+token=$(curl -sS -X POST -H 'Content-Type: application/json' \
+  -d "{\"code\":\"$code\",\"name\":\"desktop\"}" "$url/api/setup" |
+  sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
+[ -n "$token" ] || fail "signing in with the Setup Code"
 
 step "it runs read-only, as uid 10001, and starts locked"
-serving
 [ "$(dc exec -T zenkumo id -u)" = 10001 ] || fail "not running as uid 10001"
 container=$(dc ps -q zenkumo)
 [ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$container")" = true ] || fail "not read-only"
