@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -222,6 +222,7 @@ impl ZenkumoApp {
                             this.load_files(window, cx);
                         }
                         let panel = &mut this.transfers;
+                        panel.list.sample(Instant::now());
                         cx.notify();
                         if let Some(waited) = &mut panel.closing {
                             *waited += 1;
@@ -312,7 +313,13 @@ impl ZenkumoApp {
 
 /// The panel, once there has been a transfer.
 pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Option<AnyElement> {
-    let summary = panel.list.summary()?;
+    let mut summary = panel.list.summary()?;
+    // Each row has its own; several at once also show what they add up to.
+    if panel.list.running() > 1
+        && let Some(pace) = panel.list.pace()
+    {
+        summary = format!("{summary} \u{b7} {pace}");
+    }
     let finished = panel.list.iter().any(|t| t.state != State::Running);
     let collapsed = panel.collapsed;
     let theme = cx.theme();
@@ -388,20 +395,23 @@ pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Opt
 fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let (done, total) = (t.progress.done(), t.progress.total());
     let name = &t.name;
-    let (said, shown) = match &t.state {
-        State::Running => {
-            let far = format!("{} of {}", size(done), size(total));
-            (format!("{name}, {far}"), far)
-        }
-        State::Done => (format!("{name}, {}, done", size(total)), size(total)),
-        State::Cancelled => (format!("{name}, cancelled"), "Cancelled".to_owned()),
-        State::Failed(why) => (format!("{name}, failed: {why}"), "Failed".to_owned()),
-    };
     let percent = match (&t.state, total) {
         (State::Done, _) => 100.,
         (_, 0) => 0.,
         #[allow(clippy::cast_precision_loss)]
         _ => done as f32 / total as f32 * 100.,
+    };
+    let (said, shown) = match &t.state {
+        State::Running => {
+            let pace = transfers::pace(t.rate.speed(), total.saturating_sub(done));
+            (
+                format!("{name}, {} of {}, {pace}", size(done), size(total)),
+                format!("{percent:.0}% \u{b7} {pace}"),
+            )
+        }
+        State::Done => (format!("{name}, {}, done", size(total)), size(total)),
+        State::Cancelled => (format!("{name}, cancelled"), "Cancelled".to_owned()),
+        State::Failed(why) => (format!("{name}, failed: {why}"), "Failed".to_owned()),
     };
     let id = t.id;
     let theme = cx.theme();
@@ -441,7 +451,7 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         )
         .child(
             div()
-                .w(px(180.))
+                .w(px(260.))
                 .min_w_0()
                 .truncate()
                 .text_sm()

@@ -2,16 +2,19 @@
 //! it (#165), each on a thread of its own, and the list the transfer panel
 //! shows.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use zenkumo_instance::files::Kind;
 use zenkumo_instance::{Client, ClientError};
 
 use crate::files::{child, kept_both};
+use crate::words::size;
 
 /// How far a transfer has got, shared between its thread and the window.
 #[derive(Debug, Default)]
@@ -30,6 +33,16 @@ impl Progress {
     /// Bytes to move in all, once known.
     pub fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
+    }
+
+    /// Records that `bytes` more have moved.
+    pub fn moved(&self, bytes: u64) {
+        self.done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Records how many bytes there are to move in all.
+    pub fn expect(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
     }
 
     /// Asks the transfer to stop, and undo what it has done.
@@ -80,7 +93,7 @@ pub fn download(
             Step::Folder(_) => 0,
         })
         .sum();
-    progress.total.store(total, Ordering::Relaxed);
+    progress.expect(total);
 
     let mut made: Vec<PathBuf> = Vec::new();
     let result = steps.iter().try_for_each(|step| match step {
@@ -171,7 +184,7 @@ fn fetch(client: &Client, remote: &str, local: &Path, progress: &Progress) -> Re
             }
             out.write_all(&buf[..n]).map_err(|e| disk(&part, &e))?;
             got += n as u64;
-            progress.done.fetch_add(n as u64, Ordering::Relaxed);
+            progress.moved(n as u64);
         }
         if got != size {
             return Err(Stopped::Failed(format!(
@@ -220,7 +233,7 @@ pub fn upload(
             Up::Folder(_) => 0,
         })
         .sum();
-    progress.total.store(total, Ordering::Relaxed);
+    progress.expect(total);
 
     let is_folder = matches!(steps.first(), Some(Up::Folder(_)));
     let there = client
@@ -318,7 +331,7 @@ impl Read for Counted {
             return Err(std::io::Error::other("cancelled"));
         }
         let n = self.file.read(buf)?;
-        self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
+        self.progress.moved(n as u64);
         Ok(n)
     }
 }
@@ -387,6 +400,9 @@ pub struct Transfer {
     pub name: String,
     pub progress: Arc<Progress>,
     pub state: State,
+    /// How fast it goes.
+    pub rate: Rate,
+    started: Instant,
 }
 
 /// The transfers of this run of the app, oldest first.
@@ -408,6 +424,8 @@ impl Transfers {
             name: name.to_owned(),
             progress: progress.clone(),
             state: State::Running,
+            rate: Rate::default(),
+            started: Instant::now(),
         });
         (id, progress)
     }
@@ -456,6 +474,30 @@ impl Transfers {
         Some(format!("Transfers: {done} of {} done", self.list.len()))
     }
 
+    /// Notes how far each running transfer has got by `now`.
+    pub fn sample(&mut self, now: Instant) {
+        for t in self.list.iter_mut().filter(|t| t.state == State::Running) {
+            let at = now.saturating_duration_since(t.started);
+            t.rate.sample(at, t.progress.done());
+        }
+    }
+
+    /// The running transfers' combined speed and time left, or nothing
+    /// before any has been sampled.
+    #[must_use]
+    pub fn pace(&self) -> Option<String> {
+        let running = || self.list.iter().filter(|t| t.state == State::Running);
+        if running().all(|t| t.rate.samples.is_empty()) {
+            return None;
+        }
+        let speeds: Vec<f64> = running().filter_map(|t| t.rate.speed()).collect();
+        let speed = (!speeds.is_empty()).then(|| speeds.iter().sum());
+        let left = running()
+            .map(|t| t.progress.total().saturating_sub(t.progress.done()))
+            .sum();
+        Some(pace(speed, left))
+    }
+
     /// Forgets the transfers that have ended.
     pub fn clear_finished(&mut self) {
         self.list.retain(|t| t.state == State::Running);
@@ -464,4 +506,96 @@ impl Transfers {
     pub fn iter(&self) -> impl Iterator<Item = &Transfer> {
         self.list.iter()
     }
+}
+
+/// How many one-second slices back a [`Rate`] looks.
+const SLICES: usize = 5;
+
+/// How fast a transfer goes, from samples of how far it has got (#203).
+///
+/// The speed is the median of the last few one-second slices, so a brief
+/// spike doesn't swing it, and a stall brings it to nothing.
+#[derive(Debug, Default)]
+pub struct Rate {
+    /// When, since the transfer started, and how many bytes had moved by
+    /// then; oldest first.
+    samples: VecDeque<(Duration, u64)>,
+}
+
+impl Rate {
+    /// Notes that `done` bytes had moved by `at`.
+    pub fn sample(&mut self, at: Duration, done: u64) {
+        self.samples.push_back((at, done));
+        // Keeps one sample from before the window, where its first slice starts.
+        let from = at.saturating_sub(Duration::from_secs(SLICES as u64));
+        while self.samples.len() > 1 && self.samples[1].0 <= from {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Bytes a second, once there are two seconds to go on and while
+    /// anything moves.
+    #[must_use]
+    pub fn speed(&self) -> Option<f64> {
+        const SECOND: Duration = Duration::from_secs(1);
+        let (first, _) = *self.samples.front()?;
+        let (last, _) = *self.samples.back()?;
+        let mut slices = Vec::new();
+        let mut end = last;
+        while slices.len() < SLICES {
+            let Some(start) = end.checked_sub(SECOND).filter(|start| *start >= first) else {
+                break;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            slices.push(self.done_at(end).saturating_sub(self.done_at(start)) as f64);
+            end = start;
+        }
+        if slices.len() < 2 {
+            return None;
+        }
+        slices.sort_by(f64::total_cmp);
+        let middle = slices.len() / 2;
+        let median = if slices.len() % 2 == 0 {
+            f64::midpoint(slices[middle - 1], slices[middle])
+        } else {
+            slices[middle]
+        };
+        (median > 0.0).then_some(median)
+    }
+
+    /// How many bytes had moved by `at`, from the last sample then.
+    fn done_at(&self, at: Duration) -> u64 {
+        self.samples
+            .iter()
+            .take_while(|(when, _)| *when <= at)
+            .last()
+            .map_or(0, |(_, done)| *done)
+    }
+}
+
+/// `4.8 MB/s · about 1 min left`, from a speed in bytes a second and the
+/// bytes left; without a speed, `Working out time left…`.
+#[must_use]
+pub fn pace(speed: Option<f64>, left: u64) -> String {
+    let Some(speed) = speed.filter(|s| *s > 0.0) else {
+        return "Working out time left\u{2026}".to_owned();
+    };
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let (per_second, secs) = (speed as u64, (left as f64 / speed).ceil().max(1.0) as u64);
+    let time = if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        format!("{} min", (secs + 30) / 60)
+    } else {
+        let minutes = (secs + 30) / 60;
+        match (minutes / 60, minutes % 60) {
+            (hours, 0) => format!("{hours} h"),
+            (hours, m) => format!("{hours} h {m} min"),
+        }
+    };
+    format!("{}/s \u{b7} about {time} left", size(per_second))
 }
