@@ -1,0 +1,3 @@
+# Files written by a released Zenkumo, read back byte for byte: never
+# convert their line endings (core.autocrlf on Windows did).
+crates/zenkumo-core/tests/formats/** binary
