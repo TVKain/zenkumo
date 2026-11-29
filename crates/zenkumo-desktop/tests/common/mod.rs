@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use zenkumo_core::{
-    Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, Takeover,
+    Drive, FakeKind, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, Takeover,
 };
 use zenkumo_desktop::sign_in::InstanceAddress;
 use zenkumo_instance::admin::Admin;
@@ -31,6 +31,38 @@ pub fn instance(unlocked: bool) -> Instance {
     let dir = tempfile::tempdir().unwrap();
     let (home, token) = init(&dir);
     let url = serve_at(home, unlocked);
+    Instance {
+        address: InstanceAddress {
+            url,
+            allow_plain_http: false,
+        },
+        token,
+        dir,
+    }
+}
+
+/// An unlocked Instance holding three files on one Storage Account whose
+/// every read takes `read`: its own Scrub, due at start, takes three.
+pub fn slow_instance(read: Duration) -> Instance {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, token) = init(&dir);
+    let account = dir.path().join("slow");
+    let mut drive = Drive::open(&home, PASSPHRASE).unwrap();
+    let login = Login::Fake {
+        path: account.clone(),
+        kind: FakeKind::Alpha,
+    };
+    drive
+        .add_storage_account(NewStorageAccount::new("slow", login), Takeover::Refuse)
+        .unwrap();
+    for name in ["/one", "/two", "/three"] {
+        drive.put(name, name.as_bytes()).unwrap();
+    }
+    drop(drive);
+    let mut delay = account.into_os_string();
+    delay.push(".read-delay");
+    std::fs::write(delay, read.as_millis().to_string()).unwrap();
+    let url = serve_at(home, true);
     Instance {
         address: InstanceAddress {
             url,

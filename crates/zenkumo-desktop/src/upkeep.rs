@@ -2,7 +2,7 @@
 //! are done; they go on there if the app is closed meanwhile.
 
 use zenkumo_instance::admin::{Admin, Done};
-use zenkumo_instance::{Client, ClientError};
+use zenkumo_instance::{Client, ClientError, UpkeepJob};
 
 /// Work the Instance does to keep every file's Replicas whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,46 @@ impl Upkeep {
             Upkeep::Repair => "Repairing",
         }
     }
+}
+
+/// How far a running job has got, in words, such as "1,240 of 8,000
+/// Chunks checked · 15%", and as a percentage for a progress bar. Scrub
+/// and Repair count Chunks; a Drain counts Replicas.
+#[must_use]
+pub fn how_far(upkeep: &zenkumo_instance::Upkeep) -> (String, f32) {
+    let zenkumo_instance::Upkeep { job, progress } = upkeep;
+    let (done, of) = (progress.done, progress.of.max(progress.done));
+    let (thing, did) = match job {
+        UpkeepJob::Scrub | UpkeepJob::Repair => ("Chunk", "checked"),
+        UpkeepJob::Drain { .. } => ("Replica", "moved"),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let percent = if of == 0 {
+        100.
+    } else {
+        done as f32 / of as f32 * 100.
+    };
+    let plural = if of == 1 { "" } else { "s" };
+    let said = format!(
+        "{} of {} {thing}{plural} {did} · {}%",
+        grouped(done),
+        grouped(of),
+        percent.floor()
+    );
+    (said, percent)
+}
+
+/// `8000` as `8,000`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// Runs `upkeep` on the Instance, and says what it found or did.

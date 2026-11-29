@@ -29,6 +29,9 @@ pub struct Overview {
     pub room: Room,
     /// Every Storage Account, for the Storage Accounts page.
     pub accounts: Vec<Account>,
+    /// The Scrub, Repair or Drain running on the Instance, if any, and how
+    /// far it has got.
+    pub upkeep: Option<zenkumo_instance::Upkeep>,
 }
 
 /// What the Instance gave when asked for the Overview.
@@ -69,6 +72,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         taken_over_accounts: count(StorageAccountState::TakenOver),
         room,
         accounts,
+        upkeep: status.upkeep,
     }))
 }
 

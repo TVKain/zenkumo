@@ -176,6 +176,7 @@ fn scrubbed(at: Option<SystemTime>) -> Overview {
         taken_over_accounts: 0,
         room: Room::Unlimited,
         accounts: Vec::new(),
+        upkeep: None,
     }
 }
 
