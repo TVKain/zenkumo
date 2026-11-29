@@ -354,7 +354,9 @@ fn breadcrumb(folder: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
 fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let column =
         |id: &'static str, title: &'static str, which: Column, cx: &mut Context<ZenkumoApp>| {
-            let mut button = Button::new(id).ghost().label(title);
+            // Text buttons have no padding, so each title starts where its
+            // column's cells do.
+            let mut button = Button::new(id).text().label(title);
             let said = if sort.column == which {
                 let (icon, way) = match (which, sort.descending) {
                     (Column::Name, false) => (IconName::ArrowUp, "A to Z"),
@@ -364,7 +366,8 @@ fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                     (Column::Modified, false) => (IconName::ArrowUp, "oldest first"),
                     (Column::Modified, true) => (IconName::ArrowDown, "newest first"),
                 };
-                button = button.icon(icon);
+                // After the title, so the title stays put.
+                button = button.child(Icon::new(icon).size_3());
                 format!("{title}, {way}")
             } else {
                 format!("Sort by {title}")
@@ -373,27 +376,31 @@ fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                 .accessibility_label(SharedString::from(said))
                 .on_click(cx.listener(move |this, _, _, cx| this.sort_by(which, cx)))
         };
+    // The rows' padding and border, so the columns line up.
     h_flex()
+        .px(px(9.))
+        .py_2()
         .gap_3()
         .border_b_1()
         .border_color(cx.theme().border)
         .text_sm()
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w_0()
                 .child(column("sort-name", "Name", Column::Name, cx)),
         )
         .child(
-            div()
+            h_flex()
                 .w(px(110.))
                 .child(column("sort-size", "Size", Column::Size, cx)),
         )
-        .child(
-            div()
-                .w(px(160.))
-                .child(column("sort-modified", "Modified", Column::Modified, cx)),
-        )
+        .child(h_flex().w(px(160.)).child(column(
+            "sort-modified",
+            "Modified",
+            Column::Modified,
+            cx,
+        )))
         .into_any_element()
 }
 
@@ -428,6 +435,8 @@ fn row(
         .hover(|s| s.bg(theme.list_hover))
         .child(
             h_flex()
+                .id("name")
+                .test_support()
                 .flex_1()
                 .min_w_0()
                 .gap_2()
@@ -436,6 +445,8 @@ fn row(
         )
         .child(
             div()
+                .id("size")
+                .test_support()
                 .w(px(110.))
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -447,6 +458,8 @@ fn row(
         )
         .child(
             div()
+                .id("modified")
+                .test_support()
                 .w(px(160.))
                 .text_sm()
                 .text_color(theme.muted_foreground)
