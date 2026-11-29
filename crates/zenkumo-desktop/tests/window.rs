@@ -238,7 +238,7 @@ async fn the_owner_is_made_with_the_instances_setup_code(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-async fn a_wrong_password_is_said_next_to_the_password(cx: &mut TestAppContext) {
+async fn a_wrong_password_is_said_next_to_the_password_and_the_name_stays(cx: &mut TestAppContext) {
     let instance = instance(true);
     let window = open(cx, remembered(&instance, false));
 
@@ -250,6 +250,13 @@ async fn a_wrong_password_is_said_next_to_the_password(cx: &mut TestAppContext) 
 
     wait_for_id(cx, window, "password-error").await;
     assert!(label(cx, window, "password-error").contains("don't match"));
+
+    // Only the Password is typed again, once a wrong one stops holding
+    // sign-in back.
+    std::thread::sleep(Duration::from_millis(1500));
+    type_into(cx, window, "password", common::PASSWORD);
+    click(cx, window, "sign-in");
+    on_overview(cx, window).await;
 }
 
 #[gpui_kit::test]

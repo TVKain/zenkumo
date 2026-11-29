@@ -281,7 +281,12 @@ impl ZenkumoApp {
                 .placeholder("https://zenkumo.example.com")
                 .default_value(url)
         });
-        let user = cx.new(|cx| InputState::new(window, cx));
+        // Trying again keeps the name typed; the Password is typed afresh.
+        let typed_user = match &self.screen {
+            Screen::SignIn(form) => form.user.read(cx).value().to_string(),
+            _ => String::new(),
+        };
+        let user = cx.new(|cx| InputState::new(window, cx).default_value(typed_user));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let setup_code = cx.new(|cx| {
             InputState::new(window, cx)
