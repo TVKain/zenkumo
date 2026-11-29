@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use zenkumo_core::{LastScrub, Progress};
 
 pub const UNLOCK: &str = "/api/unlock";
+/// Where a new Instance's first Device signs in with its Setup Code.
+pub const SETUP: &str = "/api/setup";
 pub const STATUS: &str = "/api/status";
 /// Runs one [`crate::admin::Admin`] command.
 pub const ADMIN: &str = "/api/admin";
@@ -54,6 +56,15 @@ pub struct Refusal {
 
 #[derive(Serialize, Deserialize)]
 pub struct AddDevice {
+    pub name: String,
+}
+
+/// A new Instance's first Device, signing in with the Setup Code the
+/// Instance logged.
+#[derive(Serialize, Deserialize)]
+pub struct SetupRequest {
+    pub code: String,
+    /// What to call this Device.
     pub name: String,
 }
 

@@ -22,7 +22,7 @@ pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
-pub use drive::devices::{DeviceToken, LockedDrive};
+pub use drive::devices::{DeviceToken, LockedDrive, SetupCode};
 pub use drive::in_steps::{Progress, RemovalInProgress, RepairInProgress, ScrubInProgress};
 pub use drive::pinned::PinnedFile;
 pub use drive::put::PutInProgress;

@@ -34,6 +34,10 @@ _Avoid_: Client, node, session
 The revocable secret one Device uses to reach the Zenkumo Instance; revoking it shuts out that Device alone.
 _Avoid_: API key, password
 
+**Setup Code**:
+The one-time code a new Zenkumo Instance, one with no Devices yet, shows in its log; its first Device signs in with it and is given its Device Token.
+_Avoid_: pairing code, invite, PIN
+
 ### Data
 
 **Chunk**:
