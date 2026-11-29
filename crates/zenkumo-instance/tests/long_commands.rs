@@ -68,16 +68,31 @@ fn the_instance_answers_while_a_scrub_runs_on_a_slow_provider() {
     };
     // Asked again and again until the Scrub ends: the Instance's own Scrub,
     // due at start, runs first, and then the one asked for.
-    let mut slowest = Duration::ZERO;
+    // Several Devices ask at once, so a step that took the drive straight
+    // back, ahead of a request already waiting for it, would show.
+    let askers: Vec<_> = (0..4)
+        .map(|_| {
+            let client = client();
+            thread::spawn(move || {
+                let mut slowest = Duration::ZERO;
+                let until = Instant::now() + READ * 12;
+                while Instant::now() < until {
+                    let asked = Instant::now();
+                    client.status().unwrap();
+                    slowest = slowest.max(asked.elapsed());
+                    thread::sleep(READ / 8);
+                }
+                slowest
+            })
+        })
+        .collect();
+    let slowest = askers.into_iter().map(|a| a.join().unwrap()).max().unwrap();
     while !scrubbing.is_finished() {
-        let asked = Instant::now();
-        client().status().unwrap();
-        slowest = slowest.max(asked.elapsed());
         thread::sleep(READ / 4);
     }
 
     assert!(
-        slowest < READ * 2,
+        slowest < READ + READ / 2,
         "a status took {slowest:?}, as long as a Scrub of three Chunks"
     );
     match scrubbing.join().unwrap().unwrap() {
