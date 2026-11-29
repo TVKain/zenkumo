@@ -35,15 +35,34 @@ impl Draining {
     }
 }
 
+/// How far a Scrub, Repair or Drain has got: `done` of `of` Chunks (for a
+/// Drain, Replicas), counted from when it began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Progress {
+    pub done: u64,
+    pub of: u64,
+}
+
+impl Progress {
+    fn left(of: u64, left: usize) -> Progress {
+        Progress {
+            done: of.saturating_sub(left as u64),
+            of,
+        }
+    }
+}
+
 /// A Scrub begun with [`Drive::begin_scrub`].
 pub struct ScrubInProgress {
     chunks: VecDeque<String>,
+    total: u64,
     report: ScrubReport,
 }
 
 /// A Repair begun with [`Drive::begin_repair`].
 pub struct RepairInProgress {
     chunks: VecDeque<String>,
+    total: u64,
     report: RepairReport,
     /// Storage Accounts a Provider call failed on; this Repair places
     /// nothing more on them.
@@ -61,9 +80,33 @@ pub struct RemovalInProgress {
     removal: Removal,
     /// Replicas still to move, for a Drain.
     replicas: VecDeque<HeldReplica>,
+    total: u64,
     replicas_added: u64,
     excluded: HashSet<i64>,
     draining: Draining,
+}
+
+impl ScrubInProgress {
+    #[must_use]
+    pub fn progress(&self) -> Progress {
+        Progress::left(self.total, self.chunks.len())
+    }
+}
+
+impl RepairInProgress {
+    #[must_use]
+    pub fn progress(&self) -> Progress {
+        Progress::left(self.total, self.chunks.len())
+    }
+}
+
+impl RemovalInProgress {
+    /// Replicas moved off the account; nothing to move for a forced
+    /// removal.
+    #[must_use]
+    pub fn progress(&self) -> Progress {
+        Progress::left(self.total, self.replicas.len())
+    }
 }
 
 impl fmt::Debug for ScrubInProgress {
@@ -111,9 +154,15 @@ impl Drive {
     /// Begins a [`Drive::scrub`], to be made with [`Drive::scrub_step`] and
     /// [`Drive::finish_scrub`].
     pub fn begin_scrub(&self) -> Result<ScrubInProgress> {
-        let chunks = self.catalog.chunk_replicas()?;
+        let chunks: VecDeque<_> = self
+            .catalog
+            .chunk_replicas()?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
         Ok(ScrubInProgress {
-            chunks: chunks.into_iter().map(|c| c.id).collect(),
+            total: chunks.len() as u64,
+            chunks,
             report: ScrubReport::default(),
         })
     }
@@ -185,13 +234,16 @@ impl Drive {
     /// and [`Drive::finish_repair`].
     pub fn begin_repair(&self) -> Result<RepairInProgress> {
         let wanted = self.catalog.replication_factor()?.get() as usize;
-        let chunks = self.catalog.chunk_replicas()?;
+        let chunks: VecDeque<_> = self
+            .catalog
+            .chunk_replicas()?
+            .into_iter()
+            .filter(|c| c.holders.len() != wanted)
+            .map(|c| c.id)
+            .collect();
         Ok(RepairInProgress {
-            chunks: chunks
-                .into_iter()
-                .filter(|c| c.holders.len() != wanted)
-                .map(|c| c.id)
-                .collect(),
+            total: chunks.len() as u64,
+            chunks,
             report: RepairReport::default(),
             excluded: HashSet::new(),
             ownership: HashMap::new(),
@@ -297,6 +349,7 @@ impl Drive {
             account_id,
             name: name.to_owned(),
             removal,
+            total: replicas.len() as u64,
             replicas,
             replicas_added: 0,
             excluded: HashSet::new(),

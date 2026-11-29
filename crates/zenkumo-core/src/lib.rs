@@ -23,7 +23,7 @@ pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
 pub use drive::devices::{DeviceToken, LockedDrive};
-pub use drive::in_steps::{RemovalInProgress, RepairInProgress, ScrubInProgress};
+pub use drive::in_steps::{Progress, RemovalInProgress, RepairInProgress, ScrubInProgress};
 pub use drive::pinned::PinnedFile;
 pub use drive::put::PutInProgress;
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};

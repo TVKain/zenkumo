@@ -12,7 +12,7 @@ use zenkumo_core::{
     ReplicationFactor, RestoreOptions, StorageAccountState,
 };
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
-use zenkumo_instance::{Client, Status};
+use zenkumo_instance::{Client, Status, Upkeep, UpkeepJob};
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
 #[derive(Parser)]
@@ -519,6 +519,7 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             replication_factor: drive.replication_factor()?.get(),
             under_replicated_files: drive.under_replicated_files()?,
             last_scrub: drive.last_scrub()?,
+            upkeep: None,
         }),
     }
     Ok(())
@@ -684,6 +685,17 @@ fn print_status(status: &Status) {
                 r.skipped
             );
         }
+    }
+    if let Some(Upkeep { job, progress }) = &status.upkeep {
+        let (what, done) = match job {
+            UpkeepJob::Scrub => ("Scrub".to_owned(), "Chunks checked"),
+            UpkeepJob::Repair => ("Repair".to_owned(), "Chunks repaired"),
+            UpkeepJob::Drain { account } => (format!("Drain of {account}"), "Replicas moved"),
+        };
+        println!(
+            "Running: {what}, {} of {} {done}",
+            progress.done, progress.of
+        );
     }
 }
 

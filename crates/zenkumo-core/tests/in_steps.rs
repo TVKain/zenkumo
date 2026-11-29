@@ -3,7 +3,7 @@
 //! (#143).
 
 use common::{Fixture, content};
-use zenkumo_core::{Removal, ReplicationFactor, ScrubReport};
+use zenkumo_core::{Progress, Removal, ReplicationFactor, ScrubReport};
 
 mod common;
 
@@ -111,4 +111,39 @@ fn a_drain_dropped_unfinished_leaves_the_account_taking_replicas_again() {
     let before = f.blobs("a").len();
     f.drive.put("/new", &b"x"[..]).unwrap();
     assert_eq!(f.blobs("a").len(), before + 1);
+}
+
+#[test]
+fn scrub_repair_and_drain_say_how_far_they_have_got() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.put("/one", &content(2)[..]).unwrap();
+    f.drive.put("/two", &content(1)[..]).unwrap();
+
+    let mut scrub = f.drive.begin_scrub().unwrap();
+    assert_eq!(scrub.progress(), Progress { done: 0, of: 3 });
+    f.drive.scrub_step(&mut scrub).unwrap();
+    assert_eq!(scrub.progress(), Progress { done: 1, of: 3 });
+    while f.drive.scrub_step(&mut scrub).unwrap() {}
+    assert_eq!(scrub.progress(), Progress { done: 3, of: 3 });
+
+    f.add_local("b");
+    f.drive
+        .set_replication_factor(ReplicationFactor::new(2).unwrap())
+        .unwrap();
+    let mut repair = f.drive.begin_repair().unwrap();
+    assert_eq!(repair.progress(), Progress { done: 0, of: 3 });
+    f.drive.repair_step(&mut repair).unwrap();
+    assert_eq!(repair.progress(), Progress { done: 1, of: 3 });
+    while f.drive.repair_step(&mut repair).unwrap() {}
+    f.drive.finish_repair(repair).unwrap();
+
+    f.drive
+        .set_replication_factor(ReplicationFactor::new(1).unwrap())
+        .unwrap();
+    f.add_local("c");
+    let mut drain = f.drive.begin_removal("a", Removal::Drain).unwrap();
+    assert_eq!(drain.progress(), Progress { done: 0, of: 3 });
+    f.drive.drain_step(&mut drain).unwrap();
+    assert_eq!(drain.progress(), Progress { done: 1, of: 3 });
 }

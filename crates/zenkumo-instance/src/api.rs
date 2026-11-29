@@ -1,7 +1,7 @@
 //! What the Instance and a Device say to each other over HTTP.
 
 use serde::{Deserialize, Serialize};
-use zenkumo_core::LastScrub;
+use zenkumo_core::{LastScrub, Progress};
 
 pub const UNLOCK: &str = "/api/unlock";
 pub const STATUS: &str = "/api/status";
@@ -22,6 +22,28 @@ pub struct Status {
     pub replication_factor: u32,
     pub under_replicated_files: u64,
     pub last_scrub: Option<LastScrub>,
+    /// The Scrub, Repair or Drain running now, if any. Absent from an
+    /// Instance before 1.3.
+    #[serde(default)]
+    pub upkeep: Option<Upkeep>,
+}
+
+/// A Scrub, Repair or Drain under way, and how far it has got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upkeep {
+    pub job: UpkeepJob,
+    pub progress: Progress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UpkeepJob {
+    Scrub,
+    Repair,
+    /// Moving a Storage Account's Replicas off it before it is removed.
+    Drain {
+        account: String,
+    },
 }
 
 /// Why the Instance refused a request, in words for the user.
