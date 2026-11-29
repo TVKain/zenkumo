@@ -36,6 +36,7 @@ mod sign_ins_page;
 mod transfers_panel;
 mod upkeep_panel;
 mod uploads;
+mod users_page;
 
 /// The sidebar's pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub enum Page {
     Overview,
     StorageAccounts,
     SignIns,
+    Users,
     Settings,
 }
 
@@ -58,38 +60,42 @@ gpui_kit::actions!(
         GoToStorageAccounts,
         /// Show the Sign-ins page.
         GoToSignIns,
+        /// Show the Users page.
+        GoToUsers,
         /// Show the Settings page.
         GoToSettings
     ]
 );
 
 /// The sidebar's items can't take focus, so each page has a key: Ctrl+1 to
-/// Ctrl+5, or ⌘1 to ⌘5 on macOS, in sidebar order (#156).
+/// Ctrl+6, or ⌘1 to ⌘6 on macOS, in sidebar order (#156).
 fn bind_page_keys(cx: &mut App) {
-    let [one, two, three, four, five] = PAGE_KEYS;
+    let [one, two, three, four, five, six] = PAGE_KEYS;
     cx.bind_keys([
         KeyBinding::new(one, GoToFiles, None),
         KeyBinding::new(two, GoToOverview, None),
         KeyBinding::new(three, GoToStorageAccounts, None),
         KeyBinding::new(four, GoToSignIns, None),
-        KeyBinding::new(five, GoToSettings, None),
+        KeyBinding::new(five, GoToUsers, None),
+        KeyBinding::new(six, GoToSettings, None),
     ]);
     files_page::bind_keys(cx);
 }
 
-/// The keys to the five pages, in sidebar order.
-pub const PAGE_KEYS: [&str; 5] = if cfg!(target_os = "macos") {
-    ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5"]
+/// The keys to the six pages, in sidebar order.
+pub const PAGE_KEYS: [&str; 6] = if cfg!(target_os = "macos") {
+    ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6"]
 } else {
-    ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5"]
+    ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6"]
 };
 
 impl Page {
-    const ALL: [Page; 5] = [
+    const ALL: [Page; 6] = [
         Page::Files,
         Page::Overview,
         Page::StorageAccounts,
         Page::SignIns,
+        Page::Users,
         Page::Settings,
     ];
 
@@ -99,6 +105,7 @@ impl Page {
             Page::Overview => "Overview",
             Page::StorageAccounts => "Storage Accounts",
             Page::SignIns => "Sign-ins",
+            Page::Users => "Users",
             Page::Settings => "Settings",
         }
     }
@@ -109,6 +116,7 @@ impl Page {
             Page::Overview => IconName::LayoutDashboard,
             Page::StorageAccounts => IconName::HardDrive,
             Page::SignIns => IconName::Laptop,
+            Page::Users => IconName::Users,
             Page::Settings => IconName::Settings,
         }
     }
@@ -161,6 +169,17 @@ struct Main {
     sign_ins: Option<SignIns>,
     /// Why the last sign-out failed.
     sign_in_problem: Option<String>,
+    /// This User's App Passwords, loaded with the Sign-ins.
+    app_passwords: Option<Vec<zenkumo_instance::AppPassword>>,
+    /// The id of the App Password this app mounts the drive with.
+    kept_app_password: Option<String>,
+    /// Why the last revoke failed.
+    app_password_problem: Option<String>,
+    /// Every User, once the Users page has loaded them.
+    users: Option<crate::users::Users>,
+    /// What the last change on the Users page did, or why it failed.
+    users_done: Option<String>,
+    users_problem: Option<String>,
     /// The Settings page, once it has been shown.
     settings: Option<Entity<settings_page::SettingsPage>>,
     /// Whether the Virtual Drive is mounted here.
@@ -202,6 +221,8 @@ pub struct ZenkumoApp {
     naming: Option<manage::NewFolder>,
     /// The Move to… dialog, while it is open.
     picking: Option<moves::Picking>,
+    /// The Add User or Reset Password dialog, while it is open.
+    user_form: Option<users_page::UserForm>,
     /// The downloads of this run, and the panel that shows them.
     transfers: transfers_panel::TransferPanel,
 }
@@ -235,6 +256,7 @@ impl ZenkumoApp {
             files_focus: cx.focus_handle(),
             naming: None,
             picking: None,
+            user_form: None,
             transfers: transfers_panel::TransferPanel::default(),
         };
         let this = cx.entity().downgrade();
@@ -461,6 +483,12 @@ impl ZenkumoApp {
             account_problem: None,
             sign_ins: None,
             sign_in_problem: None,
+            app_passwords: None,
+            kept_app_password: None,
+            app_password_problem: None,
+            users: None,
+            users_done: None,
+            users_problem: None,
             settings: None,
             drive: drive_mount::kept_drive(cx).map_or(
                 drive_mount::DriveState::Unmounted,
@@ -594,6 +622,7 @@ impl ZenkumoApp {
         match page {
             Page::Files => self.load_files(window, cx),
             Page::SignIns => self.load_sign_ins(window, cx),
+            Page::Users => self.load_users(window, cx),
             Page::Settings => self.open_settings(window, cx),
             Page::Overview | Page::StorageAccounts => {}
         }
@@ -782,6 +811,7 @@ impl ZenkumoApp {
             Page::Overview => render_overview(main, &address, cx),
             Page::StorageAccounts => accounts_page::render(main, &address, cx),
             Page::SignIns => sign_ins_page::render(main, &address, cx),
+            Page::Users => users_page::render(main, &address, cx),
             Page::Settings => settings_page::render(main, &address, cx),
         };
         h_flex()
@@ -836,6 +866,9 @@ impl Render for ZenkumoApp {
             }))
             .on_action(cx.listener(|this, _: &GoToSignIns, window, cx| {
                 this.go_to(Page::SignIns, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToUsers, window, cx| {
+                this.go_to(Page::Users, window, cx);
             }))
             .on_action(cx.listener(|this, _: &GoToSettings, window, cx| {
                 this.go_to(Page::Settings, window, cx);

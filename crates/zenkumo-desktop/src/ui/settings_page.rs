@@ -1,5 +1,5 @@
-//! The Settings page: the Replication Factor, the Passphrase, starting at
-//! login, and signing out.
+//! The Settings page: the Replication Factor, your Password, the
+//! Passphrase, starting at login, and signing out.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
 use crate::autostart::Autostart;
 use crate::settings::{self, PassphraseField, PassphraseForm};
+use crate::users::{self, FormError, PasswordForm};
 
 /// How this computer starts the app at login. Set only where the app has a
 /// tray to start into; without it, Settings has no switch for it.
@@ -85,6 +86,15 @@ impl ZenkumoApp {
     }
 }
 
+/// The Your Password section's state.
+struct YourPassword {
+    /// The one you have now, the new one, and it again.
+    inputs: [Entity<InputState>; 3],
+    changing: bool,
+    error: Option<FormError>,
+    changed: bool,
+}
+
 pub(super) struct SettingsPage {
     app: WeakEntity<ZenkumoApp>,
     client: Arc<Client>,
@@ -99,6 +109,7 @@ pub(super) struct SettingsPage {
     changing: bool,
     passphrase_error: Option<settings::PassphraseError>,
     passphrase_changed: bool,
+    password: YourPassword,
     /// Why starting at login could not be switched.
     launch_problem: Option<String>,
 }
@@ -110,17 +121,29 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut masked = || {
+        let mut masked = |on_enter: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let input = cx.new(|cx| InputState::new(window, cx).masked(true));
-            cx.subscribe_in(&input, window, |this: &mut Self, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.change_passphrase(window, cx);
-                }
-            })
+            cx.subscribe_in(
+                &input,
+                window,
+                move |this: &mut Self, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        on_enter(this, window, cx);
+                    }
+                },
+            )
             .detach();
             input
         };
-        let (current, new, repeat) = (masked(), masked(), masked());
+        let passphrase = Self::change_passphrase;
+        let (current, new, repeat) = (masked(passphrase), masked(passphrase), masked(passphrase));
+        let password = Self::change_password;
+        let password = YourPassword {
+            inputs: [masked(password), masked(password), masked(password)],
+            changing: false,
+            error: None,
+            changed: false,
+        };
         SettingsPage {
             app,
             client,
@@ -134,6 +157,7 @@ impl SettingsPage {
             changing: false,
             passphrase_error: None,
             passphrase_changed: false,
+            password,
             launch_problem: None,
         }
     }
@@ -271,6 +295,116 @@ impl SettingsPage {
             .ok();
         })
         .detach();
+    }
+
+    fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.password.changing {
+            return;
+        }
+        let [current, new, repeat] = self.password.inputs.clone();
+        let form = PasswordForm {
+            current: current.read(cx).value().to_string(),
+            new: new.read(cx).value().to_string(),
+            repeat: repeat.read(cx).value().to_string(),
+        };
+        let client = self.client.clone();
+        self.password.changing = true;
+        self.password.error = None;
+        self.password.changed = false;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { users::change_password(&client, &form) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.password.changing = false;
+                let cleared: Vec<_> = match &result {
+                    Ok(()) => vec![current, new, repeat],
+                    Err(e) if e.field == Some(users::Field::Current) => vec![current],
+                    Err(_) => Vec::new(),
+                };
+                for input in cleared {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                match result {
+                    Ok(()) => this.password.changed = true,
+                    Err(e) => this.password.error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn your_password(&self, cx: &mut Context<Self>) -> AnyElement {
+        let error_on = |field| {
+            self.password
+                .error
+                .as_ref()
+                .filter(|e| e.field == Some(field))
+                .map(|e| e.message.clone())
+        };
+        let [current, new, repeat] = &self.password.inputs;
+        let mut body = v_flex()
+            .gap_3()
+            .max_w(px(420.))
+            .child(field(
+                "Current Password",
+                Input::new(current)
+                    .id("current-password")
+                    .aria_label("Current Password")
+                    .mask_toggle(),
+                error_on(users::Field::Current),
+                "current-password-error",
+                cx,
+            ))
+            .child(field(
+                "New Password",
+                Input::new(new)
+                    .id("new-password")
+                    .aria_label("New Password")
+                    .mask_toggle(),
+                error_on(users::Field::New),
+                "new-password-error",
+                cx,
+            ))
+            .child(field(
+                "Repeat the new Password",
+                Input::new(repeat)
+                    .id("repeat-password")
+                    .aria_label("Repeat the new Password")
+                    .mask_toggle(),
+                error_on(users::Field::Repeat),
+                "repeat-password-error",
+                cx,
+            ));
+        if let Some(e) = self.password.error.as_ref().filter(|e| e.field.is_none()) {
+            body = body.child(notice(
+                "password-problem",
+                Kind::Problem,
+                e.message.clone(),
+                cx,
+            ));
+        }
+        if self.password.changed {
+            body = body.child(notice(
+                "password-changed",
+                Kind::Done,
+                "Password changed. Your other computers are signed out; this one stays signed in.",
+                cx,
+            ));
+        }
+        body.child(
+            h_flex().child(
+                Button::new("change-password")
+                    .primary()
+                    .label("Change Password")
+                    .loading(self.password.changing)
+                    .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
+            ),
+        )
+        .into_any_element()
     }
 
     fn replication_factor(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -457,6 +591,12 @@ impl Render for SettingsPage {
                 "Replication Factor",
                 "How many Storage Accounts each file is kept on. More survives more lost Storage Accounts, and takes more Room.",
                 div().id("rf").child(self.replication_factor(cx)),
+                cx,
+            ))
+            .child(section(
+                "Your Password",
+                "Signs you in, with your name. Changing it signs out your other computers.",
+                self.your_password(cx),
                 cx,
             ))
             .child(section(
