@@ -218,6 +218,9 @@ impl Drive {
             drop(catalog);
             fs::rename(&partial, &catalog_file)?;
             let mut drive = Drive::over(home, Catalog::open(&catalog_file)?, newest.key)?;
+            if let Some(uid) = &searched {
+                drive.found_at(uid, login, provider)?;
+            }
             drive.snapshot_after_change();
             Ok(drive)
         });
