@@ -3,8 +3,8 @@
 #   1. Put the Passphrase in passphrase.txt, next to this file:
 #        printf '%s' 'your passphrase' > passphrase.txt && chmod 600 passphrase.txt
 #   2. docker compose up -d
-#   3. docker compose logs setup      # the first Device Token, shown only once
-#   4. In the desktop app, sign in to http://127.0.0.1:7878 with that token,
+#   3. docker compose logs zenkumo    # the one-time Setup Code
+#   4. In the desktop app, sign in to http://127.0.0.1:7878 with that code,
 #      unlock with the Passphrase, and add Storage Accounts: at least two,
 #      since each file is kept on two.
 #
@@ -13,7 +13,7 @@
 name: zenkumo
 
 services:
-  # Runs once: makes the Virtual Drive and its first Device, then exits.
+  # Runs once: makes the Virtual Drive, then exits.
   # On later starts it finds the drive and changes nothing.
   setup:
     image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.2.1}
@@ -30,11 +30,8 @@ services:
           ZENKUMO_PASSPHRASE="$$(cat /run/secrets/passphrase)"
           export ZENKUMO_PASSPHRASE
           zenkumo init
-          zenkumo device add "$$FIRST_DEVICE"
         fi
         chown -R zenkumo:zenkumo /data
-    environment:
-      FIRST_DEVICE: desktop
     secrets: [passphrase]
     volumes: [data:/data]
     restart: "no"

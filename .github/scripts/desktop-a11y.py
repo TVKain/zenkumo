@@ -173,12 +173,12 @@ if find(named("Instance address"), "the sign-in form") is None:
 s = screen("Sign in")
 heading(s, "Sign in", "Sign in to your Instance")
 type_into("Instance address", URL)
-type_into("Device Token", "not-a-token")
+type_into("Setup Code or Device Token", "not-a-token")
 press("Sign in")
 if find(lambda n: "does not know this Device Token" in (n.name or "") + (n.description or ""), "") is None:
     problems.append("Sign in: an unknown Device Token isn't said")
 screen("Sign in, unknown Device Token")
-type_into("Device Token", TOKEN)
+type_into("Setup Code or Device Token", TOKEN)
 press("Sign in")
 
 # Unlock, first with a wrong Passphrase.

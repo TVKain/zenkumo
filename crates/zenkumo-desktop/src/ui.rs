@@ -19,7 +19,10 @@ use zenkumo_instance::{Client, ClientError, Devices};
 use crate::mount::{self, Os, Runner};
 use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::Remembered;
-use crate::sign_in::{Field, FieldError, InstanceAddress, Reached, sign_in};
+use crate::sign_in::{
+    Field, FieldError, InstanceAddress, Reached, is_setup_code, sign_in, sign_in_with_setup_code,
+    this_computers_name,
+};
 use crate::words::{ago, size};
 use notice::{Kind, notice, titled};
 
@@ -125,6 +128,8 @@ enum Screen {
 struct SignInForm {
     address: Entity<InputState>,
     token: Entity<InputState>,
+    /// The Device's name, asked only when `token` holds a Setup Code.
+    name: Entity<InputState>,
     allow_plain_http: bool,
     error: Option<FieldError>,
     busy: bool,
@@ -207,6 +212,16 @@ pub struct ZenkumoApp {
     transfers: transfers_panel::TransferPanel,
 }
 
+/// What the user signs in with.
+enum Credential {
+    DeviceToken(String),
+    /// A new Instance's Setup Code, and the name this Device takes.
+    SetupCode {
+        code: String,
+        name: String,
+    },
+}
+
 /// How long a copied Device Token stays on the clipboard.
 const CLIPBOARD_CLEARS_AFTER: Duration = Duration::from_secs(120);
 
@@ -241,7 +256,9 @@ impl ZenkumoApp {
                 .unwrap_or(true)
         });
         match (instance, token) {
-            (Some(instance), Some(token)) => Self::reach(instance, token, window, cx),
+            (Some(instance), Some(token)) => {
+                Self::reach(instance, Credential::DeviceToken(token), window, cx);
+            }
             _ => app.show_sign_in(None, window, cx),
         }
         app
@@ -287,10 +304,22 @@ impl ZenkumoApp {
         });
         let token = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Device Token")
+                .placeholder("Setup Code or Device Token")
                 .masked(true)
         });
-        for input in [&address, &token] {
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("laptop")
+                .default_value(this_computers_name())
+        });
+        // Whether the name is asked depends on what is typed here.
+        cx.subscribe_in(&token, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        for input in [&address, &token, &name] {
             cx.subscribe_in(input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_sign_in(window, cx);
@@ -300,6 +329,7 @@ impl ZenkumoApp {
         }
         let focus = match error.as_ref().map(|e| e.field) {
             Some(Field::DeviceToken) => &token,
+            Some(Field::DeviceName) => &name,
             _ => &address,
         };
         focus.update(cx, |input, cx| input.focus(window, cx));
@@ -307,6 +337,7 @@ impl ZenkumoApp {
         self.screen = Screen::SignIn(SignInForm {
             address,
             token,
+            name,
             allow_plain_http: self.instance.as_ref().is_some_and(|i| i.allow_plain_http),
             error,
             busy: false,
@@ -325,29 +356,47 @@ impl ZenkumoApp {
             url: form.address.read(cx).value().trim().to_owned(),
             allow_plain_http: form.allow_plain_http,
         };
-        let token = form.token.read(cx).value().trim().to_owned();
+        let given = form.token.read(cx).value().trim().to_owned();
+        let credential = if is_setup_code(&given) {
+            Credential::SetupCode {
+                code: given,
+                name: form.name.read(cx).value().trim().to_owned(),
+            }
+        } else {
+            Credential::DeviceToken(given)
+        };
         form.busy = true;
         form.error = None;
         cx.notify();
-        Self::reach(instance, token, window, cx);
+        Self::reach(instance, credential, window, cx);
     }
 
     /// Signs in in the background; a wrong address or Device Token goes
     /// back to the sign-in form, said next to its field.
     fn reach(
         instance: InstanceAddress,
-        token: String,
+        credential: Credential,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, cx| {
             let tried = instance.clone();
-            let kept = token.clone();
             let result = cx
-                .background_spawn(async move { sign_in(&tried, &token) })
+                .background_spawn(async move {
+                    match credential {
+                        Credential::DeviceToken(token) => sign_in(&tried, &token)
+                            .map(|(client, reached)| (client, reached, token)),
+                        Credential::SetupCode { code, name } => sign_in_with_setup_code(
+                            &tried, &code, &name,
+                        )
+                        .map(|(client, reached, token)| {
+                            (client, reached, token.expose().to_owned())
+                        }),
+                    }
+                })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok((client, reached)) => {
+                Ok((client, reached, kept)) => {
                     // Losing the settings file only means asking again
                     // at the next launch.
                     let _ = this.remembered.settings.remember(&instance);
@@ -560,6 +609,7 @@ impl ZenkumoApp {
     }
 
     fn render_sign_in(&self, form: &SignInForm, cx: &mut Context<Self>) -> AnyElement {
+        let setting_up = is_setup_code(&form.token.read(cx).value());
         let error_on = |field| {
             form.error
                 .as_ref()
@@ -571,7 +621,7 @@ impl ZenkumoApp {
             .gap_4()
             .child(heading("sign-in-heading", "Sign in to your Instance"))
             .child(muted(
-                "This computer becomes one of the drive's Devices. Make its Device Token on the Instance with `zenkumo device add <name>`.",
+                "This computer becomes one of the drive's Devices. For a new Instance, give the Setup Code from its log. Otherwise, make a Device Token for this computer on the Devices page of another of your Devices.",
                 cx,
             ))
             .child(field(
@@ -582,26 +632,37 @@ impl ZenkumoApp {
                 cx,
             ))
             .child(field(
-                "Device Token",
+                "Setup Code or Device Token",
                 Input::new(&form.token)
                     .id("device-token")
-                    .aria_label("Device Token")
+                    .aria_label("Setup Code or Device Token")
                     .mask_toggle(),
                 error_on(Field::DeviceToken),
                 "device-token-error",
                 cx,
-            ))
-            .child(
-                Checkbox::new("allow-plain-http")
-                    .label("Allow plain HTTP (private network such as Tailscale)")
-                    .checked(form.allow_plain_http)
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        if let Screen::SignIn(form) = &mut this.screen {
-                            form.allow_plain_http = *checked;
-                            cx.notify();
-                        }
-                    })),
-            );
+            ));
+        if setting_up {
+            card = card.child(field(
+                "Name for this computer",
+                Input::new(&form.name)
+                    .id("device-name")
+                    .aria_label("Name for this computer"),
+                error_on(Field::DeviceName),
+                "device-name-error",
+                cx,
+            ));
+        }
+        card = card.child(
+            Checkbox::new("allow-plain-http")
+                .label("Allow plain HTTP (private network such as Tailscale)")
+                .checked(form.allow_plain_http)
+                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    if let Screen::SignIn(form) = &mut this.screen {
+                        form.allow_plain_http = *checked;
+                        cx.notify();
+                    }
+                })),
+        );
         if form.allow_plain_http {
             card = card.child(warning(
                 "Over plain HTTP the Device Token and Passphrase cross the network unprotected. Tick this only on a private network such as Tailscale.",

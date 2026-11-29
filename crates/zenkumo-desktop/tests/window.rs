@@ -224,6 +224,24 @@ async fn signing_in_remembers_the_instance_and_the_device_token(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+async fn the_first_device_signs_in_with_the_instances_setup_code(cx: &mut TestAppContext) {
+    let (instance, code) = common::new_instance();
+    let window = open(cx, remembered(&instance, false));
+
+    wait_for_id(cx, window, "address").await;
+    assert!(!exists(cx, window, "device-name"), "only for a Setup Code");
+    type_into(cx, window, "address", &instance.address.url);
+    type_into(cx, window, "device-token", &code.to_lowercase());
+    wait_for_id(cx, window, "device-name").await;
+    click(cx, window, "sign-in");
+
+    wait_for_id(cx, window, "passphrase").await;
+    type_into(cx, window, "passphrase", PASSPHRASE);
+    click(cx, window, "unlock");
+    on_overview(cx, window).await;
+}
+
+#[gpui_kit::test]
 async fn an_unknown_device_token_is_said_next_to_the_token(cx: &mut TestAppContext) {
     let instance = instance(true);
     let window = open(cx, remembered(&instance, false));

@@ -25,7 +25,10 @@ sha256sum --ignore-missing -c SHA256SUMS
 
 ### The desktop app
 
-The desktop app is a Device. It needs the Instance's address and a Device Token, which you make on the Instance with `zenkumo device add <name>`.
+The desktop app is a Device. It needs the Instance's address, and one of:
+
+- **A Setup Code,** for a new Instance's first Device. The Instance prints it at startup, in its log (`docker compose logs zenkumo`), and it works once.
+- **A Device Token,** for every Device after that. Make one on the Devices page of a Device that's already signed in, or with `zenkumo device add <name>` on the Instance.
 
 The builds are **not signed** yet (#136), so each OS warns about them the first time:
 
