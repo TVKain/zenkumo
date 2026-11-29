@@ -262,6 +262,9 @@ impl Client {
         if status == StatusCode::NOT_FOUND {
             return Err(ClientError::NotFound(path.to_owned()));
         }
+        if status == StatusCode::INSUFFICIENT_STORAGE {
+            return Err(ClientError::NoRoom);
+        }
         // The Instance says why when it refuses the Device or is locked;
         // WebDAV's own refusals are a status alone.
         let mut body = String::new();

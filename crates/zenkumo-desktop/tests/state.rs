@@ -163,7 +163,8 @@ fn scrubbed(at: Option<SystemTime>) -> Overview {
             at,
             report: ScrubReport::default(),
         }),
-        storage_accounts: 0,
+        storage_accounts: 1,
+        available_accounts: 1,
         full_accounts: 0,
         unavailable_accounts: 0,
         taken_over_accounts: 0,
@@ -205,5 +206,24 @@ fn everything_wrong_is_said_at_once() {
             "2 Storage Accounts are Unavailable: their Replicas cannot be reached",
             "1 Storage Account is Taken Over by another Instance: nothing more is written to it",
         ]
+    );
+}
+
+#[test]
+fn too_few_storage_accounts_with_room_is_said_first() {
+    let instance = instance(true);
+    assert_eq!(
+        attention(&ready(&instance), SystemTime::now())[0],
+        "Uploads will fail: each file needs 1 Storage Account with room; 0 have room"
+    );
+    instance.add_account("tiny", Some(1000));
+    assert_eq!(
+        attention(&ready(&instance), SystemTime::now())[0],
+        "Uploads will fail: each file needs 1 Storage Account with room; 0 have room"
+    );
+    instance.add_account("a", Some(1 << 30));
+    assert_eq!(
+        attention(&ready(&instance), SystemTime::now()),
+        ["1 Storage Account is Full: new Replicas go to the others"]
     );
 }

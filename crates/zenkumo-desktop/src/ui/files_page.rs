@@ -19,6 +19,7 @@ use super::moves::Dragged;
 use super::notice::{Kind, notice};
 use super::{Main, Page, Screen, ZenkumoApp, muted, unreachable};
 use crate::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
+use crate::overview::no_room;
 use crate::words::{modified, size};
 
 gpui_kit::actions!(
@@ -137,6 +138,9 @@ pub(super) fn render(
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
     }
+    if let Some(warning) = main.overview.as_ref().and_then(no_room) {
+        page = page.child(no_room_banner(warning, cx));
+    }
     page = page
         .child(actions(browser, cx))
         .child(breadcrumb(&browser.folder, cx));
@@ -195,6 +199,28 @@ pub(super) fn render(
         list = list.opacity(0.6);
     }
     page.child(list).into_any_element()
+}
+
+/// Says uploads will fail for want of Storage Accounts, with a way to add one.
+fn no_room_banner(why: String, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+    h_flex()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(notice("no-room", Kind::Warning, why, cx)),
+        )
+        .child(
+            Button::new("no-room-add")
+                .icon(IconName::Plus)
+                .label("Add Storage Account")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.go_to(Page::StorageAccounts, window, cx);
+                    this.open_account_dialog(None, window, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 /// Upload files, Upload folder, and Download.

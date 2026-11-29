@@ -1,12 +1,12 @@
 //! Downloads from the Virtual Drive to this computer (#164) and uploads
-//! to it (#165), against a real Instance.
+//! to it (#165, #180), against a real Instance.
 
 mod common;
 
 use std::fs;
 use std::path::Path;
 
-use common::instance_with_files;
+use common::{instance, instance_with_files};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -345,4 +345,28 @@ fn a_cancelled_upload_leaves_nothing_on_the_drive() {
 
     assert_eq!(drive_tree(&client, "/"), ["big.bin"]);
     assert_eq!(drive_file(&client, "/big.bin"), b"the old one");
+}
+
+#[test]
+fn an_upload_to_a_drive_without_storage_accounts_says_what_to_do() {
+    let instance = instance(true);
+    let here = tempfile::tempdir().unwrap();
+    let from = here.path().join("activity-share.png");
+    fs::write(&from, b"png").unwrap();
+
+    let stopped = upload(
+        &instance.client(),
+        &from,
+        "/",
+        "activity-share.png",
+        &Arc::new(Progress::default()),
+    );
+
+    assert_eq!(
+        stopped,
+        Err(Stopped::Failed(
+            "not enough Storage Accounts have room: add one, or lower the Replication Factor"
+                .into()
+        ))
+    );
 }

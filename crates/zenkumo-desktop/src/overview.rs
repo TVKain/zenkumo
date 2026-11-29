@@ -22,6 +22,7 @@ pub struct Overview {
     pub under_replicated_files: u64,
     pub last_scrub: Option<LastScrub>,
     pub storage_accounts: usize,
+    pub available_accounts: usize,
     pub full_accounts: usize,
     pub unavailable_accounts: usize,
     pub taken_over_accounts: usize,
@@ -62,6 +63,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         under_replicated_files: status.under_replicated_files,
         last_scrub: status.last_scrub,
         storage_accounts: accounts.len(),
+        available_accounts: count(StorageAccountState::Available),
         full_accounts: count(StorageAccountState::Full),
         unavailable_accounts: count(StorageAccountState::Unavailable),
         taken_over_accounts: count(StorageAccountState::TakenOver),
@@ -74,10 +76,25 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
 /// weekly, and a day more allows for when it was last checked.
 const SCRUB_OVERDUE: Duration = Duration::from_hours(8 * 24);
 
+/// Why every upload will fail, if it will: each Replica of a file goes to
+/// a different Available Storage Account, and too few are Available.
+#[must_use]
+pub fn no_room(overview: &Overview) -> Option<String> {
+    let needed = overview.replication_factor as usize;
+    let have = overview.available_accounts;
+    (have < needed).then(|| {
+        format!(
+            "Uploads will fail: each file needs {needed} Storage Account{} with room; {have} {} room",
+            if needed == 1 { "" } else { "s" },
+            if have == 1 { "has" } else { "have" },
+        )
+    })
+}
+
 /// Everything about the drive that needs the user, in words, as of `now`.
 #[must_use]
 pub fn attention(overview: &Overview, now: SystemTime) -> Vec<String> {
-    let mut said = Vec::new();
+    let mut said: Vec<String> = no_room(overview).into_iter().collect();
     if overview.under_replicated_files > 0 {
         said.push(format!(
             "{}: Repair puts the missing Replicas back",

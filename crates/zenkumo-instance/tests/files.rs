@@ -1,6 +1,5 @@
 //! A Device lists, reads, writes and moves the Virtual Drive through its
-//! Client (#163, #164, #165, #166).
-//! (#163, #164, #165).
+//! Client (#163, #164, #165, #166, #180).
 
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -16,6 +15,16 @@ use zenkumo_instance::{Client, ClientError, Options, serve};
 /// An unlocked Instance serving a drive with `files` Put and `folders`
 /// made, and a Client to it.
 fn instance_with(folders: &[&str], files: &[(&str, &[u8])]) -> (tempfile::TempDir, Client) {
+    keeping(1, folders, files)
+}
+
+/// The same, with each file kept on `replicas` Storage Accounts, though
+/// the drive has one.
+fn keeping(
+    replicas: u32,
+    folders: &[&str],
+    files: &[(&str, &[u8])],
+) -> (tempfile::TempDir, Client) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let mut drive = Drive::init(
@@ -23,7 +32,7 @@ fn instance_with(folders: &[&str], files: &[(&str, &[u8])]) -> (tempfile::TempDi
         &InitOptions {
             passphrase: "pw".into(),
             kdf: KdfCost::Testing,
-            replication_factor: ReplicationFactor::new(1).unwrap(),
+            replication_factor: ReplicationFactor::new(replicas).unwrap(),
         },
     )
     .unwrap();
@@ -329,4 +338,17 @@ fn a_folder_moved_onto_a_folder_replaces_it_when_asked() {
         [("new.txt", Kind::File)]
     );
     assert_eq!(names(&client.list("/").unwrap()), [("Into", Kind::Folder)]);
+}
+
+#[test]
+fn a_write_with_too_few_storage_accounts_says_what_to_do() {
+    let (_dir, client) = keeping(2, &[], &[]);
+
+    let err = client.write("/a.txt", &b"hi"[..], 2).unwrap_err();
+
+    assert!(matches!(err, ClientError::NoRoom), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "not enough Storage Accounts have room: add one, or lower the Replication Factor"
+    );
 }

@@ -12,7 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Role,
+    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Role,
     SharedString, Styled, TestSupportExt, Window, div, prelude::*, px,
 };
 use zenkumo_instance::files::Kind as EntryKind;
@@ -395,7 +395,7 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         }
         State::Done => (format!("{name}, {}, done", size(total)), size(total)),
         State::Cancelled => (format!("{name}, cancelled"), "Cancelled".to_owned()),
-        State::Failed(why) => (format!("{name}, failed: {why}"), format!("Failed: {why}")),
+        State::Failed(why) => (format!("{name}, failed: {why}"), "Failed".to_owned()),
     };
     let percent = match (&t.state, total) {
         (State::Done, _) => 100.,
@@ -466,5 +466,30 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     } else {
         el.child(div().w(px(28.)))
     };
-    el.into_any_element()
+    let State::Failed(why) = &t.state else {
+        return el.into_any_element();
+    };
+    v_flex()
+        .child(el)
+        .child(failure(id, why, cx))
+        .into_any_element()
+}
+
+/// Why a transfer failed, in full, under its name: past the icon and its gap.
+fn failure(id: u64, why: &str, cx: &App) -> AnyElement {
+    let mut why = why.to_owned();
+    if let Some(first) = why.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    div()
+        .id(SharedString::from(format!("transfer-{id}-why")))
+        .test_support()
+        .aria_label(SharedString::from(why.clone()))
+        .pl(px(44.))
+        .pr_4()
+        .pb_1()
+        .text_sm()
+        .text_color(cx.theme().danger)
+        .child(why)
+        .into_any_element()
 }
