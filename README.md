@@ -2,7 +2,7 @@
 
 A single-user, self-hosted cloud aggregator. It pools many storage accounts, across different cloud platforms, into one Virtual Drive, keeping Replicas of each file on several of them so that losing any one account loses no data. The Instance encrypts every file before any of it reaches a storage account.
 
-A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive over WebDAV. You reach it from any computer, with the `zenkumo` command line or the desktop app, by signing in with your name and **Password**. Each computer's **Sign-in** can be signed out on its own. The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
+A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive over WebDAV. You reach it from any computer, with the `zenkumo` command line or the desktop app, by signing in with your name and **Password**. Each computer's **Sign-in** can be signed out on its own. File managers and other WebDAV clients sign in with your name and an **App Password**, which you can revoke on its own. The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Install
 

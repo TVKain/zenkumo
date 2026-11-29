@@ -17,6 +17,10 @@ pub const SIGN_INS: &str = "/api/sign-ins";
 pub const SIGN_IN_BY_ID: &str = "/api/sign-ins/{id}";
 /// Changes the signed-in User's Password.
 pub const PASSWORD: &str = "/api/password";
+/// The signed-in User's App Passwords. `POST` makes one.
+pub const APP_PASSWORDS: &str = "/api/app-passwords";
+/// One of the signed-in User's App Passwords, by id, under `APP_PASSWORDS`.
+pub const APP_PASSWORD_BY_ID: &str = "/api/app-passwords/{id}";
 
 #[derive(Serialize, Deserialize)]
 pub struct UnlockRequest {
@@ -80,6 +84,36 @@ pub struct SignInRequest {
 #[derive(Serialize, Deserialize)]
 pub struct NewSignIn {
     pub secret: String,
+}
+
+/// An App Password to make, for a file manager.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewAppPasswordRequest {
+    /// What the User calls it, such as "Finder on the laptop".
+    pub name: String,
+}
+
+/// An App Password just made. Its secret is not shown again.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MadeAppPassword {
+    pub id: String,
+    pub secret: String,
+}
+
+/// The signed-in User's App Passwords, the most recently used first.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AppPasswords {
+    pub app_passwords: Vec<AppPassword>,
+}
+
+/// One App Password, without its secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPassword {
+    pub id: String,
+    pub name: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub last_used: i64,
 }
 
 /// The signed-in User's Sign-ins, the most recently used first.

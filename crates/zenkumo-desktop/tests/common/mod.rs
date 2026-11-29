@@ -342,6 +342,22 @@ fn pump(mut from: TcpStream, mut to: TcpStream, paused: Arc<AtomicBool>) {
 }
 
 impl Instance {
+    /// The Owner, signed in on another machine: still signed in when the
+    /// app signs out.
+    pub fn elsewhere(&self) -> Client {
+        let secret = Client::sign_in(
+            &self.address.url,
+            false,
+            &zenkumo_instance::SignInDetails {
+                user: OWNER,
+                password: PASSWORD,
+                machine: "phone",
+            },
+        )
+        .unwrap();
+        Client::new(&self.address.url, secret, false).unwrap()
+    }
+
     pub fn client(&self) -> Client {
         Client::new(
             &self.address.url,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts an unlocked Instance on this machine for the OS WebDAV client tests
 # (#74): a drive on a local folder, its Owner signed in, served on HOST:PORT.
-# Leaves the Sign-in secret in $work/token and the server's pid in $work/pid.
+# Leaves the Owner's name in $work/user, an App Password for the OS's client
+# in $work/app-password, and the server's pid in $work/pid.
 #
 #   os-dav-instance.sh ZENKUMO_BINARY WORK_DIR PORT [HOST]
 #
@@ -27,8 +28,9 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 grep -q "Listening on" "$work/serve.log" || { cat "$work/serve.log"; exit 1; }
-make_owner "http://$host:$port" cat "$work/serve.log" | tr -d '\r' >"$work/token"
-test -s "$work/token"
+token=$(make_owner "http://$host:$port" cat "$work/serve.log" | tr -d '\r')
+app_password "http://$host:$port" "$token" "the OS's WebDAV client" >"$work/app-password"
+echo "$OWNER" >"$work/user"
 
-ZENKUMO_TOKEN=$(cat "$work/token") "$bin" unlock --instance "http://$host:$port"
+ZENKUMO_TOKEN=$token "$bin" unlock --instance "http://$host:$port"
 echo "Instance unlocked on $host:$port"

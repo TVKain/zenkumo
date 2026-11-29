@@ -17,13 +17,15 @@ use axum::{Json, Router};
 use base64::Engine;
 use dav_server::{DavConfig, DavHandler};
 use zenkumo_core::{
-    Drive, Error, LockedDrive, ServingLock, SetupCode, SignInSecret, SignedIn, SnapshotSchedule,
+    AppPasswordSecret, Drive, Error, LockedDrive, ServingLock, SetupCode, SignInSecret, SignedIn,
+    SnapshotSchedule,
 };
 
 use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{
-    self, ChangePassword, NewSignIn, Refusal, SetupRequest, SignIn, SignInRequest, SignIns, Status,
-    UnlockRequest, Upkeep,
+    self, AppPassword, AppPasswords, ChangePassword, MadeAppPassword, NewAppPasswordRequest,
+    NewSignIn, Refusal, SetupRequest, SignIn, SignInRequest, SignIns, Status, UnlockRequest,
+    Upkeep,
 };
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
@@ -119,6 +121,11 @@ pub fn serve(
         .route(api::SIGN_INS, get(sign_ins).delete(sign_out_everywhere))
         .route(api::SIGN_IN_BY_ID, delete(sign_out))
         .route(api::PASSWORD, post(change_password))
+        .route(
+            api::APP_PASSWORDS,
+            get(app_passwords).post(make_app_password),
+        )
+        .route(api::APP_PASSWORD_BY_ID, delete(revoke_app_password))
         .route(DAV, any(webdav))
         .route(&format!("{DAV}/"), any(webdav))
         .route(&format!("{DAV}/{{*path}}"), any(webdav))
@@ -455,6 +462,7 @@ fn status_for(e: &Error) -> StatusCode {
         | Error::InvalidName(_) => StatusCode::BAD_REQUEST,
         Error::UnknownUser(_)
         | Error::UnknownSignIn(_)
+        | Error::UnknownAppPassword(_)
         | Error::UnknownStorageAccount(_)
         | Error::NotFound(_) => StatusCode::NOT_FOUND,
         Error::UserExists(_)
@@ -475,8 +483,8 @@ impl IntoResponse for Refused {
         let unauthorized = self.0 == StatusCode::UNAUTHORIZED;
         let mut response = (self.0, Json(Refusal { error: self.1 })).into_response();
         if unauthorized {
-            // WebDAV clients ask for a password only when told to; the
-            // Sign-in secret is the password.
+            // WebDAV clients ask for a password only when told to; an App
+            // Password is the password.
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"Zenkumo\""),
@@ -486,22 +494,23 @@ impl IntoResponse for Refused {
     }
 }
 
-/// The Sign-in secret a request presents: as a bearer token, or as the
-/// password of Basic auth, which is what WebDAV clients send.
+/// The Sign-in secret a request to the API presents, as a bearer token.
 fn presented_secret(headers: &HeaderMap) -> Option<SignInSecret> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    if let Some(secret) = value.strip_prefix("Bearer ") {
-        return Some(SignInSecret::new(secret));
-    }
+    Some(SignInSecret::new(value.strip_prefix("Bearer ")?))
+}
+
+/// The User's name and App Password a WebDAV client presents, as Basic
+/// auth.
+fn presented_app_password(headers: &HeaderMap) -> Option<(String, AppPasswordSecret)> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let encoded = value.strip_prefix("Basic ")?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
-    let (_user, password) = String::from_utf8(decoded)
-        .ok()?
-        .split_once(':')
-        .map(|(u, p)| (u.to_owned(), p.to_owned()))?;
-    Some(SignInSecret::new(password))
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_owned(), AppPasswordSecret::new(password)))
 }
 
 /// `$body` with `$drive` bound to the drive, locked or not: Users sign in,
@@ -706,15 +715,35 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
 
 /// Serves the Virtual Drive over WebDAV to a signed-in machine, once it is
 /// unlocked.
+/// Serves the files to a WebDAV client presenting one of its User's App
+/// Passwords (#210), and only then: neither a Password nor a Sign-in
+/// secret reaches the files this way.
 async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
-    let unlocked = as_user(
-        Arc::clone(&app.instance),
-        request.headers(),
-        |_, phase, _| match phase {
+    // A file manager gives a name and an App Password; the desktop app's
+    // Files page gives its Sign-in secret, as it does to the API.
+    let app_password = presented_app_password(request.headers());
+    let sign_in = presented_secret(request.headers());
+    let instance = Arc::clone(&app.instance);
+    let unlocked = blocking(move || {
+        let phase = instance.phase();
+        let known = match (&app_password, &sign_in) {
+            (Some((user, secret)), _) => {
+                either!(&*phase, drive => drive.app_password_user(user, secret)?).is_some()
+            }
+            (None, Some(secret)) => either!(&*phase, drive => drive.signed_in(secret)?).is_some(),
+            (None, None) => false,
+        };
+        if !known {
+            return Err(Refused(
+                StatusCode::UNAUTHORIZED,
+                "use your name and one of your App Passwords; make one from the desktop app".into(),
+            ));
+        }
+        match &*phase {
             Phase::Unlocked(_) => Ok(()),
             Phase::Locked(_) => Err(Refused::locked()),
-        },
-    )
+        }
+    })
     .await;
     if let Err(refused) = unlocked {
         return refused.into_response();
@@ -794,6 +823,57 @@ async fn sign_ins(
             user: me.user,
             this_sign_in: me.sign_in,
         }))
+    })
+    .await
+}
+
+/// The asking User's App Passwords.
+async fn app_passwords(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<AppPasswords>, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, |_, phase, me| {
+        let listed = either!(&*phase, drive => drive.app_passwords(&me.user)?);
+        Ok(Json(AppPasswords {
+            app_passwords: listed
+                .into_iter()
+                .map(|a| AppPassword {
+                    id: a.id,
+                    name: a.name,
+                    created_at: a.created_at,
+                    last_used: a.last_used,
+                })
+                .collect(),
+        }))
+    })
+    .await
+}
+
+/// Makes the asking User an App Password.
+async fn make_app_password(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<NewAppPasswordRequest>,
+) -> Result<Json<MadeAppPassword>, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        let made = either!(phase, drive => drive.make_app_password(&me.user, &request.name)?);
+        Ok(Json(MadeAppPassword {
+            id: made.id,
+            secret: made.secret.expose().to_owned(),
+        }))
+    })
+    .await
+}
+
+/// Revokes one of the asking User's own App Passwords.
+async fn revoke_app_password(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Refused> {
+    as_user(Arc::clone(&app.instance), &headers, move |_, phase, me| {
+        either!(phase, drive => drive.revoke_app_password(&me.user, &id)?);
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }

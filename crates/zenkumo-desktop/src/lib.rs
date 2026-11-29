@@ -2,6 +2,7 @@
 //! (ADR 0012).
 
 pub mod accounts;
+pub mod app_password;
 pub mod assets;
 pub mod autostart;
 pub mod background;

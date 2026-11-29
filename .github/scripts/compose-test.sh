@@ -40,7 +40,7 @@ signed_in() {
   env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
     HOME="$(mktemp -d)" "$zenkumo" "$@"
 }
-dav() { curl -sS -u "desktop:$token" -o /dev/null -w '%{http_code}' "$@"; }
+dav() { curl -sS -u "$OWNER:$app" -o /dev/null -w '%{http_code}' "$@"; }
 serving() {
   for _ in $(seq 100); do
     [ "$(dav "$url/dav/")" != 000 ] && return
@@ -52,12 +52,14 @@ serving() {
 step "the first up sets up the drive, and the Instance logs a Setup Code"
 dc up -d --quiet-pull >/dev/null 2>&1 || fail "docker compose up"
 token=
+app=
 serving
 code=$(dc logs --no-log-prefix zenkumo | sed -n 's/.*Setup Code: //p' | tail -1)
 [ -n "$code" ] || fail "no Setup Code in the Instance's log"
 
 step "the Owner is made with it, as the desktop app does"
 token=$(make_owner "$url" echo "Setup Code: $code") || fail "making the Owner with the Setup Code"
+app=$(app_password "$url" "$token" curl) || fail "making an App Password"
 
 step "it runs read-only, as uid 10001, and starts locked"
 [ "$(dc exec -T zenkumo id -u)" = 10001 ] || fail "not running as uid 10001"
@@ -72,7 +74,7 @@ for name in one two; do
   signed_in account add "$name" local-dir >/dev/null || fail "adding folder account $name"
 done
 [ "$(dav -T - "$url/dav/notes.txt" <<< "remember the milk")" = 201 ] || fail "PUT"
-got=$(curl -sS -u "desktop:$token" "$url/dav/notes.txt")
+got=$(curl -sS -u "$OWNER:$app" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "GET gave: $got"
 folders=$(dc exec -T zenkumo sh -c 'ls -d /data/storage/*/ | wc -l')
 [ "$folders" = 2 ] || fail "$folders account folders in the volume, not 2"
@@ -84,7 +86,7 @@ dc restart zenkumo >/dev/null 2>&1
 serving
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked after a restart"
 signed_in unlock >/dev/null
-got=$(curl -sS -u "desktop:$token" "$url/dav/notes.txt")
+got=$(curl -sS -u "$OWNER:$app" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "after a restart GET gave: $got"
 
 echo "compose test passed"

@@ -27,7 +27,8 @@ pub use drive::pinned::PinnedFile;
 pub use drive::put::PutInProgress;
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
 pub use drive::users::{
-    LockedDrive, MIN_PASSWORD_CHARS, Role, SetupCode, SignIn, SignInSecret, SignedIn,
+    AppPassword, AppPasswordSecret, AppPasswordUser, LockedDrive, MIN_PASSWORD_CHARS,
+    NewAppPassword, Role, SetupCode, SignIn, SignInSecret, SignedIn,
 };
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, LastScrub, Removal,

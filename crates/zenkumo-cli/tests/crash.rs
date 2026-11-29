@@ -12,7 +12,6 @@ use std::path::Path;
 use std::process::{Command as Process, Stdio};
 
 #[cfg(unix)]
-use base64::Engine;
 #[cfg(unix)]
 use common::Instance;
 use common::zenkumo_bin;
@@ -237,6 +236,7 @@ fn changes_made_before_an_unclean_stop_reach_a_snapshot_once_running_again() {
     let discord = FakeDiscord::start();
     let tmp = TempDir::new().unwrap();
     let token = common::drive_with_an_owner(&tmp);
+    let app = common::app_password(&tmp);
     ok(
         &tmp,
         &discord,
@@ -259,9 +259,8 @@ fn changes_made_before_an_unclean_stop_reach_a_snapshot_once_running_again() {
     // Put well within the quiet time, so no snapshot is taken yet; then
     // the Instance dies with SIGKILL, as on a power cut.
     let instance = serve();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("laptop:{token}"));
     let put = ureq::put(format!("{}/dav/notes.txt", instance.url))
-        .header("Authorization", format!("Basic {auth}"))
+        .header("Authorization", common::dav_auth(&app))
         .send("remember the milk")
         .unwrap();
     assert_eq!(put.status(), 201);

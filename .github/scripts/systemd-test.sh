@@ -35,7 +35,7 @@ signed_in() {
   env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
     HOME="$work/laptop" zenkumo "$@"
 }
-dav() { curl -sS -u "laptop:$token" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }
+dav() { curl -sS -u "$OWNER:$app" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }
 
 step "installed as the unit's comments say, systemd-analyze verify passes"
 install -m 755 "$1" /usr/local/bin/zenkumo
@@ -63,6 +63,7 @@ done
 journalctl -u zenkumo --since "$since" --no-pager | grep -q "Listening on" || fail "the Instance did not start"
 [ "$(ps -o user= -p "$(systemctl show -p MainPID --value zenkumo)")" = zenkumo ] || fail "not running as zenkumo"
 token=$(make_owner "$url" journalctl -u zenkumo --since "$since" --no-pager) || fail "making the Owner"
+app=$(app_password "$url" "$token" curl) || fail "making an App Password"
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
 
 step "the Owner unlocks it, and puts and gets a file over WebDAV"

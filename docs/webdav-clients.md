@@ -2,6 +2,8 @@
 
 How file managers and other WebDAV clients get on with the Instance (#74).
 
+A WebDAV client signs in with your name as the user and one of your **App Passwords** as the password (#210). Your Password and a Sign-in's secret are refused. The desktop app makes an App Password for this computer's file manager the first time it opens the drive, and revokes it when you sign out. Each App Password can be revoked on its own, and a Password change leaves them working.
+
 ## Checked in CI
 
 `.github/scripts/dav-clients-test.sh` runs these against the container image:
@@ -38,17 +40,17 @@ Expected, to be confirmed by hand:
 
 ## From the desktop app
 
-The toolbar's "Open in Finder / Explorer / Files" mounts `/dav/` with the OS's own client and opens it:
+The toolbar's "Open in Finder / Explorer / Files" mounts `/dav/` with the OS's own client and opens it, as you with this computer's App Password (named "<computer> file manager"). If that App Password was revoked, the app makes a new one.
 
-- **Windows:** `net use * <url>/dav/ <token> /user:zenkumo /persistent:no` takes a free drive letter. The token is an argument of `net`, so other processes of the same user can see it while `net` runs.
-- **Linux:** `gio mount davs://zenkumo@<host>/dav/`, with the token written to its input.
-- **macOS:** `mount volume` through `osascript`, which shows Finder's Connect to Server prompt. The app puts the token on the clipboard for it, and clears it after 60 seconds if it is still there.
+- **Windows:** `net use * <url>/dav/ <App Password> /user:<name> /persistent:no` takes a free drive letter. The App Password is an argument of `net`, so other processes of the same user can see it while `net` runs.
+- **Linux:** `gio mount davs://<name>@<host>/dav/`, with the App Password written to its input.
+- **macOS:** `mount volume` through `osascript`, which shows Finder's Connect to Server prompt with your name filled in. The app puts the App Password on the clipboard for it, and clears it after 60 seconds if it is still there.
 
 Unmount, and signing out, unmount it again.
 
 ## Hand check
 
-To be filled in once, by hand. Mount `http(s)://<instance>/dav/` with your name as the user and a Sign-in's secret as the password, then try each of these:
+To be filled in once, by hand. Mount `http(s)://<instance>/dav/` with your name as the user and an App Password as the password, then try each of these:
 
 | | Finder | Windows Explorer |
 |---|---|---|

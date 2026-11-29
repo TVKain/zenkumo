@@ -112,10 +112,10 @@ new_drive() {
   on "$1" init --replication-factor 1 >/dev/null
   on "$1" account add disk local-dir --path "$1-blobs" >/dev/null
 }
-# serve HOME: an Instance on the drive, unlocked, with its Owner signed in
-# for curl.
+# serve HOME: an Instance on the drive, unlocked, with an App Password of
+# its Owner for curl.
 serve() {
-  local home=$1 token
+  local home=$1 token app
   printf 'pw\n' > "$work/passphrase"
   ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE_FILE=$work/passphrase \
     "$zenkumo" serve --listen "127.0.0.1:$port" > "$work/serve.log" 2>&1 &
@@ -128,7 +128,8 @@ serve() {
   # A drive served again already has its Owner.
   token=$(make_owner "http://127.0.0.1:$port" cat "$work/serve.log" 2>/dev/null ||
     sign_in_as_owner "http://127.0.0.1:$port" bench) || fail "signing in as the Owner"
-  printf 'user = "bench:%s"\n' "$token" > "$work/curl.auth"
+  app=$(app_password "http://127.0.0.1:$port" "$token" bench) || fail "making an App Password"
+  printf 'user = "%s:%s"\n' "$OWNER" "$app" > "$work/curl.auth"
 }
 unserve() {
   kill -TERM "$instance"
@@ -304,9 +305,9 @@ dav -K "$work/gets.curl" -w '%{http_code} %{time_total}\n' > "$work/gets.out"
 awk '$1 != 200 { bad++ } END { exit bad > 0 }' "$work/gets.out" || fail "a small download failed"
 awk '{ print $2 }' "$work/gets.out" > "$work/gets.full"
 
-obscured=$(rclone obscure "$(sed -n 's/^user = "bench:\(.*\)"$/\1/p' "$work/curl.auth")")
+obscured=$(rclone obscure "$(sed -n "s/^user = \"$OWNER:\(.*\)\"\$/\1/p" "$work/curl.auth")")
 export RCLONE_CONFIG_ZK_TYPE=webdav RCLONE_CONFIG_ZK_URL=$url/dav/ RCLONE_CONFIG_ZK_VENDOR=other \
-  RCLONE_CONFIG_ZK_USER=bench RCLONE_CONFIG_ZK_PASS=$obscured RCLONE_CONFIG=/dev/null
+  RCLONE_CONFIG_ZK_USER=$OWNER RCLONE_CONFIG_ZK_PASS=$obscured RCLONE_CONFIG=/dev/null
 start=$(date +%s.%N)
 listed=$(rclone lsf -R --files-only zk: --exclude '/empty-drive/**' --exclude '/full-drive/**' | wc -l)
 list_secs=$(since "$start")

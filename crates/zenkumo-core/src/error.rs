@@ -50,6 +50,8 @@ pub enum Error {
     UnknownUser(String),
     #[error("no Sign-in {0}")]
     UnknownSignIn(String),
+    #[error("no App Password {0}")]
+    UnknownAppPassword(String),
     /// A wrong name or Password: which of the two isn't said.
     #[error("wrong name or Password")]
     WrongPassword,

@@ -31,6 +31,7 @@ fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
     Remembered {
         settings,
         tokens: Box::new(tokens),
+        app_password: Box::new(ForThisRun::default()),
         no_keychain: None,
     }
 }
@@ -38,7 +39,7 @@ fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
 /// How often the app looks at the Instance in these tests.
 const POLL: Duration = Duration::from_secs(2);
 
-/// How long a Sign-in secret put on the clipboard for Finder stays there in
+/// How long an App Password put on the clipboard for Finder stays there in
 /// these tests.
 const CLIPBOARD: Duration = Duration::from_secs(3);
 
@@ -788,24 +789,66 @@ async fn the_virtual_drive_is_mounted_opened_and_unmounted_from_the_toolbar(
     click(cx, window, "open-drive");
 
     wait_for_label(cx, window, "drive-mounted", |l| {
-        l.starts_with("Mounted at dav://zenkumo@") && l.ends_with("/dav/")
+        l.starts_with("Mounted at dav://Khanh@") && l.ends_with("/dav/")
     })
     .await;
-    {
+    let given = {
         let ran = ran.lock().unwrap();
         assert_eq!(ran[0].args[0], "mount");
-        assert_eq!(ran[0].stdin, Some(format!("{}\n", instance.token)));
         assert_eq!(ran[1].args[0], "open");
-    }
+        ran[0].stdin.clone().unwrap()
+    };
+    assert_ne!(
+        given.trim(),
+        instance.token,
+        "WebDAV takes no Sign-in secret"
+    );
+    let made = instance.client().app_passwords().unwrap();
+    assert_eq!(made.len(), 1);
+    assert!(made[0].name.ends_with("file manager"), "{:?}", made[0].name);
 
     click(cx, window, "unmount");
 
     wait_for_id(cx, window, "open-drive").await;
     assert!(
-        programs(&ran)[2].starts_with("gio mount -u dav://"),
+        programs(&ran)[2].starts_with("gio mount -u dav://Khanh@"),
         "{:?}",
         programs(&ran)
     );
+
+    // Mounting again signs in with the same App Password.
+    click(cx, window, "open-drive");
+    wait_for_id(cx, window, "drive-mounted").await;
+    assert_eq!(ran.lock().unwrap()[3].stdin.as_ref(), Some(&given));
+    assert_eq!(instance.client().app_passwords().unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
+async fn an_app_password_revoked_elsewhere_is_made_again_at_the_next_mount(
+    cx: &mut TestAppContext,
+) {
+    let instance = instance(true);
+    let (runner, ran) = recording(|_| Ok(String::new()));
+    let window = open_with(cx, remembered(&instance, true), move |app| {
+        app.mounting_with(Os::Linux, runner, CLIPBOARD)
+    });
+    on_overview(cx, window).await;
+    click(cx, window, "open-drive");
+    wait_for_id(cx, window, "drive-mounted").await;
+    click(cx, window, "unmount");
+    wait_for_id(cx, window, "open-drive").await;
+    let client = instance.client();
+    let revoked = client.app_passwords().unwrap().remove(0);
+    client.revoke_app_password(&revoked.id).unwrap();
+
+    click(cx, window, "open-drive");
+
+    wait_for_id(cx, window, "drive-mounted").await;
+    let ran = ran.lock().unwrap();
+    assert_ne!(ran[3].stdin, ran[0].stdin);
+    let now = client.app_passwords().unwrap();
+    assert_eq!(now.len(), 1);
+    assert_ne!(now[0].id, revoked.id);
 }
 
 #[gpui_kit::test]
@@ -843,7 +886,7 @@ async fn windows_refusing_a_plain_http_drive_says_how_to_allow_it(cx: &mut TestA
     wait_for_id(cx, window, "drive-problem").await;
     assert_eq!(
         label(cx, window, "drive-problem"),
-        "Windows won't open a plain-HTTP drive. It sends the Sign-in secret only over HTTPS. \
+        "Windows won't open a plain-HTTP drive. It sends the App Password only over HTTPS. \
          Put HTTPS in front of the Instance, or, on a network you trust, run this in \
          PowerShell as administrator, then try again:"
     );
@@ -853,7 +896,9 @@ async fn windows_refusing_a_plain_http_drive_says_how_to_allow_it(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-async fn on_macos_the_token_is_on_the_clipboard_for_finder_then_cleared(cx: &mut TestAppContext) {
+async fn on_macos_the_app_password_is_on_the_clipboard_for_finder_then_cleared(
+    cx: &mut TestAppContext,
+) {
     let instance = instance(true);
     let (runner, ran) = recording(|c| {
         Ok(if c.program == "osascript" {
@@ -869,20 +914,29 @@ async fn on_macos_the_token_is_on_the_clipboard_for_finder_then_cleared(cx: &mut
 
     click(cx, window, "open-drive");
 
-    assert_eq!(clipboard(cx), Some(instance.token.clone()));
     wait_for_label(cx, window, "drive-mounted", |l| {
         l == "Mounted at /Volumes/dav"
     })
     .await;
-    assert!(!programs(&ran)[0].contains(&instance.token));
+    let copied = clipboard(cx).unwrap();
+    assert_eq!(copied.len(), 64, "an App Password");
+    assert_ne!(copied, instance.token);
+    assert!(
+        programs(&ran)[0].contains("://Khanh@"),
+        "{:?}",
+        programs(&ran)
+    );
+    assert!(!programs(&ran)[0].contains(&copied));
     cx.wait_for(window, PATIENCE, |_, cx| {
-        cx.read_from_clipboard().and_then(|c| c.text()) != Some(instance.token.clone())
+        cx.read_from_clipboard().and_then(|c| c.text()) != Some(copied.clone())
     })
     .await;
 }
 
 #[gpui_kit::test]
-async fn signing_out_unmounts_the_virtual_drive(cx: &mut TestAppContext) {
+async fn signing_out_unmounts_the_virtual_drive_and_revokes_its_app_password(
+    cx: &mut TestAppContext,
+) {
     let instance = instance(true);
     let (runner, ran) = recording(|_| Ok(String::new()));
     let window = open_with(cx, remembered(&instance, true), move |app| {
@@ -896,6 +950,11 @@ async fn signing_out_unmounts_the_virtual_drive(cx: &mut TestAppContext) {
 
     cx.wait_for(window, PATIENCE, |_, _| {
         programs(&ran).iter().any(|p| p.starts_with("gio mount -u"))
+    })
+    .await;
+    let elsewhere = instance.elsewhere();
+    cx.wait_for(window, PATIENCE, |_, _| {
+        elsewhere.app_passwords().unwrap().is_empty()
     })
     .await;
 }

@@ -1,5 +1,6 @@
 //! What the app remembers between launches: which Instance, in a settings
-//! file, and this computer's Sign-in secret, in the OS keychain only (ADR 0012).
+//! file, and this computer's Sign-in secret and its file manager's App
+//! Password, in the OS keychain only (ADR 0012).
 
 use std::fs;
 use std::io;
@@ -7,13 +8,14 @@ use std::path::PathBuf;
 
 use crate::sign_in::InstanceAddress;
 
-/// The keychain entry the Sign-in secret is kept under.
+/// The keychain entries the secrets are kept under.
 const SERVICE: &str = "Zenkumo";
-const ACCOUNT: &str = "Sign-in";
+const SIGN_IN: &str = "Sign-in";
+const APP_PASSWORD: &str = "App Password";
 
-/// Where this computer's Sign-in secret is kept.
+/// Where one of this computer's secrets is kept.
 pub trait TokenStore {
-    /// The Sign-in secret, if one is kept.
+    /// The secret, if one is kept.
     fn get(&self) -> Option<String>;
     /// Keeps `token`; an error says why it could not be.
     fn set(&self, token: &str) -> Result<(), String>;
@@ -25,11 +27,11 @@ pub trait TokenStore {
 pub struct Keychain(keyring_core::Entry);
 
 impl Keychain {
-    /// The keychain, or why there is none to use, such as a Linux desktop
-    /// with no Secret Service running.
-    pub fn open() -> Result<Keychain, String> {
+    /// The keychain's entry `account`, or why there is no keychain to use,
+    /// such as a Linux desktop with no Secret Service running.
+    fn open(account: &str) -> Result<Keychain, String> {
         set_default_store()?;
-        keyring_core::Entry::new(SERVICE, ACCOUNT)
+        keyring_core::Entry::new(SERVICE, account)
             .map(Keychain)
             .map_err(|e| e.to_string())
     }
@@ -71,8 +73,8 @@ fn set_default_store() -> Result<(), String> {
     Ok(())
 }
 
-/// No keychain: the Sign-in secret lasts only while the app runs, and
-/// the app signs in again at the next launch.
+/// No keychain: the secret lasts only while the app runs, and the app
+/// signs in again at the next launch.
 #[derive(Default)]
 pub struct ForThisRun(std::cell::RefCell<Option<String>>);
 
@@ -135,6 +137,9 @@ impl Settings {
 pub struct Remembered {
     pub settings: Settings,
     pub tokens: Box<dyn TokenStore>,
+    /// The App Password the file manager mounts the Virtual Drive with,
+    /// as [`KeptAppPassword`] has it.
+    pub app_password: Box<dyn TokenStore>,
     /// Why the Sign-in secret cannot be kept, when there is no keychain.
     pub no_keychain: Option<String>,
 }
@@ -146,23 +151,53 @@ impl Remembered {
     pub fn on_this_computer() -> Remembered {
         let settings = Settings::in_config_folder()
             .unwrap_or_else(|| Settings::at(PathBuf::from("zenkumo-desktop.json")));
-        match Keychain::open() {
-            Ok(keychain) => Remembered {
+        match Keychain::open(SIGN_IN).and_then(|k| Ok((k, Keychain::open(APP_PASSWORD)?))) {
+            Ok((sign_in, app_password)) => Remembered {
                 settings,
-                tokens: Box::new(keychain),
+                tokens: Box::new(sign_in),
+                app_password: Box::new(app_password),
                 no_keychain: None,
             },
             Err(why) => Remembered {
                 settings,
                 tokens: Box::new(ForThisRun::default()),
+                app_password: Box::new(ForThisRun::default()),
                 no_keychain: Some(why),
             },
         }
     }
 
-    /// Forgets the Instance and the Sign-in secret: signing out.
+    /// Forgets the Instance, the Sign-in secret and the App Password:
+    /// signing out.
     pub fn forget(&self) {
         self.settings.forget();
         self.tokens.forget();
+        self.app_password.forget();
+    }
+}
+
+/// The file manager's App Password as it is kept: its id, to tell whether
+/// the Instance still has it, and its secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptAppPassword {
+    pub id: String,
+    pub secret: String,
+}
+
+impl KeptAppPassword {
+    /// What was kept, if it was kept this way.
+    #[must_use]
+    pub fn read(kept: &str) -> Option<KeptAppPassword> {
+        let (id, secret) = kept.split_once(':')?;
+        (!id.is_empty() && !secret.is_empty()).then(|| KeptAppPassword {
+            id: id.to_owned(),
+            secret: secret.to_owned(),
+        })
+    }
+
+    /// As it is kept.
+    #[must_use]
+    pub fn written(&self) -> String {
+        format!("{}:{}", self.id, self.secret)
     }
 }

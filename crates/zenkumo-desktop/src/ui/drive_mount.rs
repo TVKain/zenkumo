@@ -14,16 +14,18 @@ use gpui_kit::{
 
 use super::notice::{Kind, notice, titled};
 use super::{Main, Screen, ZenkumoApp, muted};
-use crate::mount::{self, ALLOW_BASIC_AUTH, MountError, Mounted, Os};
+use crate::app_password;
+use crate::mount::{self, ALLOW_BASIC_AUTH, DavLogin, MountError, Mounted, Os};
+use crate::remember::KeptAppPassword;
 
-/// How long the Sign-in secret stays on the clipboard for Finder to be
+/// How long the App Password stays on the clipboard for Finder to be
 /// given it.
 pub(super) const TOKEN_ON_CLIPBOARD: Duration = Duration::from_secs(60);
 
 /// Why the last mount or unmount failed.
 pub(super) enum DriveProblem {
     Said(String),
-    /// Windows won't give a plain-HTTP Instance the Sign-in secret.
+    /// Windows won't give a plain-HTTP Instance the App Password.
     PlainHttpOnWindows,
 }
 
@@ -70,9 +72,9 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
         DriveState::Unmounted | DriveState::Mounting => {
             let mounting = matches!(main.drive, DriveState::Mounting);
             let mut bar = h_flex().gap_2();
-            if mounting && os.asks_for_the_token() {
+            if mounting && os.asks_for_the_app_password() {
                 bar = bar.child(muted(
-                    "Sign-in secret copied: paste it as the password when Finder asks",
+                    "App Password copied: paste it as the password when Finder asks",
                     cx,
                 ));
             }
@@ -136,7 +138,7 @@ pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyEl
                 "drive-problem",
                 Kind::Problem,
                 Some("Windows won't open a plain-HTTP drive".into()),
-                "It sends the Sign-in secret only over HTTPS. Put HTTPS in front of the \
+                "It sends the App Password only over HTTPS. Put HTTPS in front of the \
                  Instance, or, on a network you trust, run this in PowerShell as \
                  administrator, then try again:",
                 cx,
@@ -181,10 +183,15 @@ pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyEl
 
 impl ZenkumoApp {
     fn mount_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(instance), Some(token)) = (self.instance.clone(), self.remembered.tokens.get())
-        else {
+        let (Some(instance), Some(client)) = (self.instance.clone(), self.client.clone()) else {
             return;
         };
+        let kept = self
+            .remembered
+            .app_password
+            .get()
+            .as_deref()
+            .and_then(KeptAppPassword::read);
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
@@ -194,14 +201,49 @@ impl ZenkumoApp {
         main.drive = DriveState::Mounting;
         main.drive_problem = None;
         let os = self.os;
-        if os.asks_for_the_token() {
-            self.token_on_clipboard(token.clone(), cx);
-        }
         cx.notify();
         let run = self.runner.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let login = cx
+                .background_spawn(async move { app_password::for_the_file_manager(&client, kept) })
+                .await;
+            let login = match login {
+                Ok(login) => login,
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        if let Screen::Main(main) = &mut this.screen {
+                            main.drive = DriveState::Unmounted;
+                            main.drive_problem = Some(DriveProblem::Said(format!(
+                                "Couldn't make an App Password for the file manager: {e}"
+                            )));
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            this.update(cx, |this, cx| {
+                if login.made {
+                    // If it cannot be kept, the next mount makes another.
+                    let _ = this
+                        .remembered
+                        .app_password
+                        .set(&login.app_password.written());
+                }
+                if os.asks_for_the_app_password() {
+                    this.app_password_on_clipboard(login.app_password.secret.clone(), cx);
+                }
+            })
+            .ok();
             let result = cx
-                .background_spawn(async move { mount::mount(os, &instance.url, &token, &run) })
+                .background_spawn(async move {
+                    let dav = DavLogin {
+                        user: &login.user,
+                        app_password: &login.app_password.secret,
+                    };
+                    mount::mount(os, &instance.url, &dav, &run)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if let Screen::Main(main) = &mut this.screen {
@@ -228,9 +270,9 @@ impl ZenkumoApp {
         .detach();
     }
 
-    /// Puts the Sign-in secret on the clipboard, and takes it off again after
+    /// Puts the App Password on the clipboard, and takes it off again after
     /// a minute if it is still there.
-    fn token_on_clipboard(&self, token: String, cx: &mut Context<Self>) {
+    fn app_password_on_clipboard(&self, token: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));
         let after = self.token_on_clipboard_for;
         cx.spawn(async move |_, cx| {

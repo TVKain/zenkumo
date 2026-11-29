@@ -42,11 +42,12 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 token=$(make_owner "$url" docker logs "$name") || fail "making the Owner"
+app=$(app_password "$url" "$token" "WebDAV clients") || fail "making an App Password"
 env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
   HOME="$work" "$zenkumo" unlock >/dev/null || fail "unlock"
 
 step "rclone copies a tree in, lists it, syncs a change and copies it out"
-obscured=$(rclone obscure "$token")
+obscured=$(rclone obscure "$app")
 export RCLONE_CONFIG_ZK_TYPE=webdav RCLONE_CONFIG_ZK_URL=$url/dav/ RCLONE_CONFIG_ZK_VENDOR=other \
   RCLONE_CONFIG_ZK_USER=laptop RCLONE_CONFIG_ZK_PASS=$obscured RCLONE_CONFIG=/dev/null
 rc() { rclone -q "$@"; }
@@ -76,16 +77,16 @@ diff -r "$tree" "$out" || fail "copied out differs"
 
 step "an upload with chunked transfer encoding is stored whole"
 head -c 9M /dev/urandom > "$work/chunked"
-code=$(curl -sS -u "laptop:$token" -o /dev/null -w '%{http_code}' -H 'Transfer-Encoding: chunked' \
+code=$(curl -sS -u "$OWNER:$app" -o /dev/null -w '%{http_code}' -H 'Transfer-Encoding: chunked' \
   -T - "$url/dav/chunked.bin" < "$work/chunked")
 [ "$code" = 201 ] || fail "chunked PUT gave $code"
-curl -sS -u "laptop:$token" -o "$work/chunked.got" "$url/dav/chunked.bin"
+curl -sS -u "$OWNER:$app" -o "$work/chunked.got" "$url/dav/chunked.bin"
 cmp -s "$work/chunked" "$work/chunked.got" || fail "the chunked upload came back different"
 
 step "litmus"
 # litmus works in a collection of its own, which it creates.
 set +e
-(cd "$work" && litmus -k "$url/dav/" laptop "$token") > "$work/litmus.log" 2>&1
+(cd "$work" && litmus -k "$url/dav/" "$OWNER" "$app") > "$work/litmus.log" 2>&1
 set -e
 cat "$work/litmus.log"
 # Each failing test as "suite.name", e.g. "locks.notowner_modify".

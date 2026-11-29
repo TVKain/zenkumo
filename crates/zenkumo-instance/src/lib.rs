@@ -13,5 +13,5 @@ mod server;
 mod webdav;
 
 pub use api::{SignIn, SignIns, Status, Upkeep, UpkeepJob};
-pub use client::{Client, ClientError, SignInDetails, files};
+pub use client::{Client, ClientError, NewAppPassword, SignInDetails, files};
 pub use server::{Options, serve};

@@ -40,7 +40,7 @@ cp "$here/windows-webdav-test.ps1" "$work/oem/"
 cat >"$work/oem/install.bat" <<EOF
 @echo off
 rem Straight into the shared folder, so a test that hangs still shows how far it got.
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\\OEM\\windows-webdav-test.ps1 -Server $bridge -Port $port -Token $(cat "$work/token") > \\\\host.lan\\Data\\log.txt 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\\OEM\\windows-webdav-test.ps1 -Server $bridge -Port $port -User $(cat "$work/user") -AppPassword $(cat "$work/app-password") > \\\\host.lan\\Data\\log.txt 2>&1
 echo %ERRORLEVEL% > \\\\host.lan\\Data\\exit.txt
 EOF
 sed -i 's/$/\r/' "$work/oem/install.bat"
@@ -67,7 +67,7 @@ diagnose() {
   step "what the drive holds, as the Instance sees it"
   for dir in / /tree /tree/docs /tree/docs/deeper; do
     echo "$dir:"
-    curl -s -u "laptop:$(cat "$work/token")" -X PROPFIND -H 'Depth: 1' "http://$bridge:$port/dav$dir" |
+    curl -s -u "$(cat "$work/user"):$(cat "$work/app-password")" -X PROPFIND -H 'Depth: 1' "http://$bridge:$port/dav$dir" |
       grep -oE '<D:href>[^<]*</D:href>' || true
   done
 }
