@@ -6,7 +6,7 @@
 
 use gpui_kit::component::Theme;
 use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use zenkumo_desktop::assets::Assets;
+use zenkumo_desktop::assets::{APP_ID, Assets, window_icon};
 use zenkumo_desktop::remember::Remembered;
 use zenkumo_desktop::ui::ZenkumoApp;
 
@@ -24,6 +24,8 @@ fn main() {
                 title: Some("Zenkumo".into()),
                 ..TitlebarOptions::default()
             }),
+            app_id: Some(APP_ID.into()),
+            icon: Some(window_icon()),
             ..WindowOptions::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
