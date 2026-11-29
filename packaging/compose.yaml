@@ -1,0 +1,68 @@
+# Zenkumo: the Instance, with its Virtual Drive set up on first start.
+#
+#   1. Put the Passphrase in passphrase.txt, next to this file:
+#        printf '%s' 'your passphrase' > passphrase.txt && chmod 600 passphrase.txt
+#   2. docker compose up -d
+#   3. docker compose logs setup      # the first Device Token, shown only once
+#   4. In the desktop app, sign in to http://127.0.0.1:7878 with that token,
+#      unlock with the Passphrase, and add Storage Accounts: at least two,
+#      since each file is kept on two.
+#
+# The Instance starts locked after every restart: unlock it from the app.
+
+name: zenkumo
+
+services:
+  # Runs once: makes the Virtual Drive and its first Device, then exits.
+  # On later starts it finds the drive and changes nothing.
+  setup:
+    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.2.1}
+    # Root, to read the secret file whatever its owner; /data is handed
+    # back to the zenkumo user at the end.
+    user: root
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        if [ -f /data/catalog.db ]; then
+          echo "The Virtual Drive is already set up."
+        else
+          ZENKUMO_PASSPHRASE="$$(cat /run/secrets/passphrase)"
+          export ZENKUMO_PASSPHRASE
+          zenkumo init
+          zenkumo device add "$$FIRST_DEVICE"
+        fi
+        chown -R zenkumo:zenkumo /data
+    environment:
+      FIRST_DEVICE: desktop
+    secrets: [passphrase]
+    volumes: [data:/data]
+    restart: "no"
+
+  zenkumo:
+    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.2.1}
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    read_only: true
+    ports:
+      # This machine only. "7878:7878" opens it to every network the host
+      # is on, over plain HTTP, past firewalls such as ufw: do that only on
+      # a network you trust, or put a TLS reverse proxy in front.
+      - "127.0.0.1:${ZENKUMO_PORT:-7878}:7878"
+    volumes: [data:/data]
+    # To unlock by itself after a restart, uncomment the three lines below
+    # and let the Instance's user read the file:
+    #   sudo chown 10001 passphrase.txt
+    # Whoever takes this box can then read every file.
+    # environment:
+    #   ZENKUMO_PASSPHRASE_FILE: /run/secrets/passphrase
+    # secrets: [passphrase]
+
+secrets:
+  passphrase:
+    file: ./passphrase.txt
+
+volumes:
+  data:

@@ -46,6 +46,15 @@ jobs:
             echo "::error::The desktop app's Cargo.toml says $desktop, but the tag is $GITHUB_REF_NAME"
             exit 1
           fi
+          # The compose file runs the image this release publishes.
+          for image in $(sed -n 's/.*image: .*:-\(.*\)}$/\1/p' packaging/compose.yaml); do
+            if [ "$image" != "ghcr.io/tvkain/zenkumo:$version" ]; then
+              echo "::error::packaging/compose.yaml runs $image, not ghcr.io/tvkain/zenkumo:$version"
+              exit 1
+            fi
+          done
+          grep -q "zenkumo:$version}" packaging/compose.yaml ||
+            { echo "::error::packaging/compose.yaml names no image"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   ci:
@@ -148,6 +157,8 @@ jobs:
           tags: zenkumo:release
       - name: Image test
         run: .github/scripts/image-test.sh zenkumo:release "$BIN"
+      - name: The compose file
+        run: .github/scripts/compose-test.sh zenkumo:release "$BIN"
 
   others:
     name: end to end (${{ matrix.target }})
