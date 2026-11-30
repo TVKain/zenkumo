@@ -12,9 +12,9 @@ fn zenkumo_has_an_app_user_model_id_of_its_own() {
 /// Registers under a test ID, so the app's own registration is untouched.
 #[cfg(windows)]
 #[test]
-fn on_windows_the_id_is_registered_with_a_name_and_icon_and_given_to_the_process() {
+fn on_windows_the_id_is_registered_with_a_name_and_icon_and_notices_use_it() {
     use std::process::Command;
-    use zenkumo_desktop::toasts::{register_as, set_for_this_process, this_process_id, unregister};
+    use zenkumo_desktop::toasts::{register_as, unregister};
 
     const ID: &str = "Zenkumo.Desktop.Test";
     let dir = tempfile::tempdir().unwrap();
@@ -30,9 +30,6 @@ fn on_windows_the_id_is_registered_with_a_name_and_icon_and_given_to_the_process
         "{listed}"
     );
     assert!(listed.contains(&icon.display().to_string()), "{listed}");
-
-    set_for_this_process(ID).unwrap();
-    assert_eq!(this_process_id().as_deref(), Some(ID));
 
     // notify-rust keeps the ID to itself, but shows it.
     let notice = zenkumo_desktop::toasts::notice("Title", "Body");

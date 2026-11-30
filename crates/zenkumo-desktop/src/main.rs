@@ -37,8 +37,8 @@ fn main() {
     let hidden = args.iter().any(|a| a == HIDDEN);
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
-        // Before anything is shown, so the taskbar and the notifications
-        // name Zenkumo; without it they still show, as PowerShell's.
+        // Before any notification, so Windows names them Zenkumo; without
+        // it they still show, as PowerShell's.
         let _ = zenkumo_desktop::toasts::register();
         let tray = Tray::start().map(|t| Rc::new(RefCell::new(t)));
         if let Some(tray) = &tray {

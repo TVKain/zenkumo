@@ -2,9 +2,8 @@
 //!
 //! Windows names and draws a notification from its `AppUserModelID`. Without
 //! one of its own, notify-rust shows PowerShell's, so Zenkumo registers
-//! [`TOAST_ID`] for the user, with its name and icon, and gives it to the
-//! process and to each notification. macOS and Linux name the app on
-//! their own.
+//! [`TOAST_ID`] for the user, with its name and icon, and shows each
+//! notification under it. macOS and Linux name the app on their own.
 
 /// Zenkumo's `AppUserModelID` on Windows.
 pub const TOAST_ID: &str = "Zenkumo.Desktop";
@@ -32,13 +31,12 @@ pub fn register() -> Result<(), String> {
             .ok_or("This user has no local app data folder")?
             .join("zenkumo");
         windows::register_as(TOAST_ID, &dir)?;
-        windows::set_for_this_process(TOAST_ID)?;
     }
     Ok(())
 }
 
 #[cfg(windows)]
-pub use windows::{register_as, set_for_this_process, this_process_id, unregister};
+pub use windows::{register_as, unregister};
 
 /// The per-user registration under `HKCU\Software\Classes\AppUserModelId`,
 /// through `reg`, as autostart's Run value is: no admin rights needed.
@@ -99,47 +97,5 @@ mod windows {
     /// Why `reg` couldn't delete it.
     pub fn unregister(id: &str) -> Result<(), String> {
         reg(&["delete", &key(id), "/f"])
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    /// Gives this process `id`, so Windows files what it shows under it.
-    ///
-    /// # Errors
-    ///
-    /// Windows' refusal, as its HRESULT.
-    pub fn set_for_this_process(id: &str) -> Result<(), String> {
-        let id = wide(id);
-        // SAFETY: `id` is a NUL-terminated UTF-16 string that outlives the call.
-        let hr = unsafe {
-            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr())
-        };
-        if hr < 0 {
-            return Err(format!("Windows refused the AppUserModelID: {hr:#010x}"));
-        }
-        Ok(())
-    }
-
-    /// The `AppUserModelID` this process has been given, if any.
-    #[must_use]
-    pub fn this_process_id() -> Option<String> {
-        let mut id: windows_sys::core::PWSTR = std::ptr::null_mut();
-        // SAFETY: Windows writes a string it allocated into `id`, or fails.
-        let hr = unsafe {
-            windows_sys::Win32::UI::Shell::GetCurrentProcessExplicitAppUserModelID(&raw mut id)
-        };
-        if hr < 0 || id.is_null() {
-            return None;
-        }
-        // SAFETY: on success `id` is a NUL-terminated UTF-16 string, which
-        // is read up to its NUL and then freed as Windows asks.
-        unsafe {
-            let len = (0..).take_while(|&i| *id.add(i) != 0).count();
-            let read = String::from_utf16_lossy(std::slice::from_raw_parts(id, len));
-            windows_sys::Win32::System::Com::CoTaskMemFree(id.cast());
-            Some(read)
-        }
     }
 }

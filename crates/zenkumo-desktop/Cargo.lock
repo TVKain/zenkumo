@@ -10253,7 +10253,6 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "windows-native-keyring-store",
- "windows-sys 0.61.2",
  "winresource",
  "zbus-secret-service-keyring-store",
  "zenkumo-core",
