@@ -1293,6 +1293,11 @@ async fn a_cancelled_download_leaves_nothing_behind(cx: &mut TestAppContext) {
         l == "Transfers: 0 of 1 done"
     })
     .await;
+    // Nothing moves while the relay holds it, so there's no time left to say.
+    wait_for_label(cx, window, "transfer-0", |l| {
+        l.ends_with("Working out time left\u{2026}")
+    })
+    .await;
     click(cx, window, "cancel-transfer-0");
     relay.resume();
 
