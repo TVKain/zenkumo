@@ -1,5 +1,5 @@
 //! The Sign-ins page: the machines this User is signed in on, each signed
-//! out alone, or all at once.
+//! out alone, or all at once; and the App Passwords file managers use.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
@@ -8,12 +8,13 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, Role, SharedString, Styled,
     TestSupportExt, Window, div, prelude::*, px,
 };
-use zenkumo_instance::{ClientError, SignIn};
+use zenkumo_instance::{AppPassword, ClientError, SignIn};
 
 use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, muted, unreachable};
-use crate::sign_ins;
+use crate::remember::KeptAppPassword;
 use crate::words::ago;
+use crate::{sign_ins, users};
 
 /// Which Sign-ins a sign-out is for.
 #[derive(Clone)]
@@ -69,7 +70,122 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
     if main.unreachable.is_some() {
         table = table.opacity(0.6);
     }
-    page.child(table).into_any_element()
+    page = page.child(table);
+    if let Some(app_passwords) = &main.app_passwords {
+        page = page.child(app_passwords_section(app_passwords, main, cx));
+    }
+    page.into_any_element()
+}
+
+fn app_passwords_section(
+    app_passwords: &[AppPassword],
+    main: &Main,
+    cx: &mut Context<ZenkumoApp>,
+) -> AnyElement {
+    let kept = main.kept_app_password.as_deref();
+    let mut section = v_flex()
+        .gap_3()
+        .pt_4()
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("App Passwords"),
+        )
+        .child(muted(
+            "File managers open the drive with your name and an App Password. Revoking one shuts that file manager out at once.",
+            cx,
+        ));
+    if let Some(problem) = &main.app_password_problem {
+        section = section.child(notice(
+            "app-password-problem",
+            Kind::Problem,
+            problem.clone(),
+            cx,
+        ));
+    }
+    if app_passwords.is_empty() {
+        return section
+            .child(muted("You have no App Passwords.", cx))
+            .into_any_element();
+    }
+    let mut table = v_flex();
+    for app_password in app_passwords {
+        table = table.child(app_password_row(
+            app_password,
+            kept == Some(app_password.id.as_str()),
+            cx,
+        ));
+    }
+    section.child(table).into_any_element()
+}
+
+fn app_password_row(
+    app_password: &AppPassword,
+    this_drive: bool,
+    cx: &mut Context<ZenkumoApp>,
+) -> AnyElement {
+    let name = app_password.name.clone();
+    let made = ago(sign_ins::when(app_password.created_at));
+    let mut label = format!("{name}, made {made}");
+    if app_password.last_used > 0 {
+        let used = ago(sign_ins::when(app_password.last_used));
+        label = format!("{label}, last used {used}");
+    }
+    if this_drive {
+        label = format!("{label}, this computer's drive");
+    }
+    let mut what = h_flex().flex_1().min_w_0().gap_2().child(
+        div()
+            .font_weight(FontWeight::MEDIUM)
+            .overflow_hidden()
+            .text_ellipsis()
+            .child(name.clone()),
+    );
+    if this_drive {
+        what = what.child(Tag::secondary().child("This computer's drive"));
+    }
+    let revoke = Revoking {
+        id: app_password.id.clone(),
+        name: name.clone(),
+        this_drive,
+    };
+    h_flex()
+        .id(SharedString::from(format!(
+            "app-password-{}",
+            app_password.id
+        )))
+        .role(Role::ListItem)
+        .test_support()
+        .aria_label(SharedString::from(label))
+        .py_2()
+        .gap_3()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(what)
+        .child(muted(format!("Made {made}"), cx))
+        .child(
+            Button::new(SharedString::from(format!(
+                "revoke-app-password-{}",
+                app_password.id
+            )))
+            .ghost()
+            .label("Revoke\u{2026}")
+            .accessibility_label(SharedString::from(format!("Revoke {name}\u{2026}")))
+            .on_click(cx.listener(move |_, _, window, cx| {
+                ZenkumoApp::confirm_revoke(revoke.clone(), window, cx);
+            })),
+        )
+        .into_any_element()
+}
+
+/// An App Password about to be revoked.
+#[derive(Clone)]
+struct Revoking {
+    id: String,
+    name: String,
+    /// Whether this app mounts the drive with it.
+    this_drive: bool,
 }
 
 fn row(sign_in: &SignIn, this_one: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
@@ -123,16 +239,30 @@ impl ZenkumoApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let kept = self
+            .remembered
+            .app_password
+            .get()
+            .as_deref()
+            .and_then(KeptAppPassword::read)
+            .map(|kept| kept.id);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { sign_ins::list(&client) })
+                .background_spawn(async move {
+                    let sign_ins = sign_ins::list(&client)?;
+                    Ok::<_, ClientError>((sign_ins, users::app_passwords(&client)?))
+                })
                 .await;
             this.update_in(cx, |this, _, cx| {
                 let Screen::Main(main) = &mut this.screen else {
                     return;
                 };
+                main.kept_app_password = kept;
                 match result {
-                    Ok(listed) => main.sign_ins = Some(listed),
+                    Ok((listed, app_passwords)) => {
+                        main.sign_ins = Some(listed);
+                        main.app_passwords = Some(app_passwords);
+                    }
                     // The Overview's next look says what is wrong, and
                     // shows the sign-in form.
                     Err(ClientError::NotSignedIn(_)) => {}
@@ -204,6 +334,86 @@ impl ZenkumoApp {
                         ),
                 )
         });
+    }
+
+    fn confirm_revoke(revoking: Revoking, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        let name = &revoking.name;
+        let title = format!("Revoke {name}?");
+        let warning = if revoking.this_drive {
+            format!(
+                "{name} is the App Password this computer opens the drive with. The drive stops working here; mounting it again makes a new one."
+            )
+        } else {
+            format!("A file manager using {name} is shut out at once.")
+        };
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (app, revoking) = (app.clone(), revoking.clone());
+            dialog
+                .title(SharedString::from(title.clone()))
+                .w(px(480.))
+                .child(
+                    div()
+                        .id("revoke-warning")
+                        .test_support()
+                        .aria_label(SharedString::from(warning.clone()))
+                        .child(muted(warning.clone(), cx)),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-revoke")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("confirm-revoke")
+                                .danger()
+                                .label("Revoke")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    app.update(cx, |this, cx| {
+                                        this.revoke(revoking.clone(), window, cx);
+                                    })
+                                    .ok();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn revoke(&mut self, revoking: Revoking, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if let Screen::Main(main) = &mut self.screen {
+            main.app_password_problem = None;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let id = revoking.id.clone();
+            let result = cx
+                .background_spawn(async move { users::revoke_app_password(&client, &id) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) if revoking.this_drive => this.remembered.app_password.forget(),
+                    Ok(()) => {}
+                    Err(e) => {
+                        if let Screen::Main(main) = &mut this.screen {
+                            main.app_password_problem =
+                                Some(format!("Couldn't revoke {}: {e}", revoking.name));
+                        }
+                    }
+                }
+                this.load_sign_ins(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn sign_out_of(&mut self, out: Out, window: &mut Window, cx: &mut Context<Self>) {

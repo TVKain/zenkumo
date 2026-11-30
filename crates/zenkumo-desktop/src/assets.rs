@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Laptop]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Laptop, Users]);
 
 /// gpui-kit's component icons and this app's extras.
 pub struct Assets;

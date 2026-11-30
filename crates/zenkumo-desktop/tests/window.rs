@@ -611,7 +611,7 @@ async fn settings(cx: &mut TestAppContext, instance: &Instance) -> AnyWindowHand
     let window = open(cx, remembered(instance, true));
     on_overview(cx, window).await;
     cx.update_window(window, |_, window, cx| {
-        window.within("sidebar").click("0-4", cx);
+        window.within("sidebar").click("0-5", cx);
     })
     .unwrap();
     wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 1").await;
@@ -638,7 +638,7 @@ async fn lowering_the_replication_factor_asks_first(cx: &mut TestAppContext) {
     let window = open(cx, remembered(&instance, true));
     on_overview(cx, window).await;
     cx.update_window(window, |_, window, cx| {
-        window.within("sidebar").click("0-4", cx);
+        window.within("sidebar").click("0-5", cx);
     })
     .unwrap();
     wait_for_label(cx, window, "rf-value", |l| l == "Replication Factor: 2").await;
@@ -965,13 +965,15 @@ async fn every_page_is_reached_from_the_keyboard(cx: &mut TestAppContext) {
     let window = open(cx, remembered(&instance, true));
     wait_for_id(cx, window, "files").await;
 
-    let [files, overview, accounts, sign_ins, settings] = PAGE_KEYS;
+    let [files, overview, accounts, sign_ins, users, settings] = PAGE_KEYS;
     press(cx, window, overview);
     wait_for_id(cx, window, "replication-factor").await;
     press(cx, window, accounts);
     wait_for_id(cx, window, "add-account").await;
     press(cx, window, sign_ins);
     wait_for_id(cx, window, "sign-out-everywhere").await;
+    press(cx, window, users);
+    wait_for_id(cx, window, "add-user").await;
     press(cx, window, settings);
     wait_for_id(cx, window, "rf-lower").await;
     press(cx, window, files);
@@ -1849,4 +1851,152 @@ async fn a_running_scrub_shows_how_far_it_has_got_then_ends(cx: &mut TestAppCont
 
     wait_for_id(cx, window, "run-scrub").await;
     assert!(!exists(cx, window, "upkeep-progress"));
+}
+
+/// Remembers `instance`, signed in with `secret`.
+fn remembered_as(instance: &Instance, secret: &str) -> Remembered {
+    let r = remembered(instance, false);
+    r.settings.remember(&instance.address).unwrap();
+    r.tokens.set(secret).unwrap();
+    r
+}
+
+/// Adds the Admin Ana to `instance`; her Sign-in on "tablet", and its
+/// secret.
+fn ana(instance: &Instance) -> (zenkumo_instance::Client, String) {
+    instance.client().add_user("Ana", common::PASSWORD).unwrap();
+    let secret = zenkumo_instance::Client::sign_in(
+        &instance.address.url,
+        false,
+        &zenkumo_instance::SignInDetails {
+            user: "Ana",
+            password: common::PASSWORD,
+            machine: "tablet",
+        },
+    )
+    .unwrap();
+    let kept = secret.expose().to_owned();
+    (
+        zenkumo_instance::Client::new(&instance.address.url, secret, false).unwrap(),
+        kept,
+    )
+}
+
+/// The Users page, opened from `remembered`, once it lists the Owner.
+async fn users(cx: &mut TestAppContext, remembered: Remembered) -> AnyWindowHandle {
+    let window = open(cx, remembered);
+    on_overview(cx, window).await;
+    cx.update_window(window, |_, window, cx| {
+        window.within("sidebar").click("0-4", cx);
+    })
+    .unwrap();
+    wait_for_id(cx, window, "user-Khanh").await;
+    window
+}
+
+#[gpui_kit::test]
+async fn the_users_page_lists_each_user_with_their_role_and_adds_an_admin(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = users(cx, remembered(&instance, true)).await;
+    assert_eq!(label(cx, window, "user-Khanh"), "Khanh, the Owner, you");
+    assert!(!exists(cx, window, "remove-user-Khanh"));
+
+    click(cx, window, "add-user");
+    wait_for_id(cx, window, "new-user-name").await;
+    type_into(cx, window, "new-user-name", "Ana");
+    type_into(cx, window, "new-user-password", "short");
+    type_into(cx, window, "new-user-repeat", "short");
+    click(cx, window, "confirm-add-user");
+    wait_for_id(cx, window, "new-user-password-error").await;
+    type_into(cx, window, "new-user-password", " but longer now");
+    type_into(cx, window, "new-user-repeat", " but longer now");
+    click(cx, window, "confirm-add-user");
+
+    wait_for_label(cx, window, "user-Ana", |l| l == "Ana, an Admin").await;
+    assert!(!exists(cx, window, "new-user-name"));
+}
+
+#[gpui_kit::test]
+async fn an_admin_sees_nothing_to_change_on_the_owners_row(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let (_, ana) = ana(&instance);
+    instance.client().add_user("Bao", common::PASSWORD).unwrap();
+    let window = users(cx, remembered_as(&instance, &ana)).await;
+    wait_for_id(cx, window, "user-Bao").await;
+
+    assert!(!exists(cx, window, "remove-user-Khanh"));
+    assert!(!exists(cx, window, "reset-user-Khanh"));
+    assert!(exists(cx, window, "remove-user-Bao"));
+    assert!(!exists(cx, window, "hand-over-Bao"));
+}
+
+#[gpui_kit::test]
+async fn a_users_password_is_reset_and_a_user_removed_after_asking(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let (ana, _) = ana(&instance);
+    let window = users(cx, remembered(&instance, true)).await;
+    wait_for_id(cx, window, "user-Ana").await;
+
+    click(cx, window, "reset-user-Ana");
+    wait_for_id(cx, window, "reset-password-new").await;
+    type_into(cx, window, "reset-password-new", "reset by the Owner");
+    type_into(cx, window, "reset-password-repeat", "reset by the Owner");
+    click(cx, window, "confirm-reset-password");
+    wait_for_label(cx, window, "users-done", |l| l.contains("Ana")).await;
+    assert!(ana.sign_ins().is_err(), "Ana was signed out everywhere");
+
+    click(cx, window, "remove-user-Ana");
+    wait_for_label(cx, window, "remove-user-warning", |l| l.contains("Ana")).await;
+    click(cx, window, "confirm-remove-user");
+    wait_for_gone(cx, window, "user-Ana").await;
+}
+
+#[gpui_kit::test]
+async fn the_owner_hands_ownership_over_after_asking(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    ana(&instance);
+    let window = users(cx, remembered(&instance, true)).await;
+    wait_for_id(cx, window, "user-Ana").await;
+
+    click(cx, window, "hand-over-Ana");
+    wait_for_label(cx, window, "hand-over-warning", |l| l.contains("Admin")).await;
+    click(cx, window, "confirm-hand-over");
+
+    wait_for_label(cx, window, "user-Ana", |l| l == "Ana, the Owner").await;
+    wait_for_label(cx, window, "user-Khanh", |l| l == "Khanh, an Admin, you").await;
+    assert!(!exists(cx, window, "hand-over-Ana"));
+}
+
+#[gpui_kit::test]
+async fn your_password_is_changed_in_settings_and_your_other_computers_sign_out(
+    cx: &mut TestAppContext,
+) {
+    let instance = instance(true);
+    let phone = instance.elsewhere();
+    let window = settings(cx, &instance).await;
+
+    type_into(cx, window, "current-password", common::PASSWORD);
+    type_into(cx, window, "new-password", "a new password, long enough");
+    type_into(cx, window, "repeat-password", "a new password, long enough");
+    click(cx, window, "change-password");
+
+    wait_for_id(cx, window, "password-changed").await;
+    assert!(phone.sign_ins().is_err());
+    assert!(instance.client().sign_ins().is_ok());
+}
+
+#[gpui_kit::test]
+async fn an_app_password_is_revoked_from_the_sign_ins_page(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let made = instance.client().make_app_password("Finder").unwrap();
+    let (window, _) = sign_ins(cx, &instance).await;
+    let row = leak(format!("app-password-{}", made.id));
+    wait_for_label(cx, window, row, |l| l.starts_with("Finder, made ")).await;
+
+    click(cx, window, leak(format!("revoke-app-password-{}", made.id)));
+    wait_for_label(cx, window, "revoke-warning", |l| l.contains("Finder")).await;
+    click(cx, window, "confirm-revoke");
+
+    wait_for_gone(cx, window, row).await;
+    assert_eq!(instance.client().app_passwords().unwrap(), []);
 }

@@ -12,6 +12,6 @@ mod locks;
 mod server;
 mod webdav;
 
-pub use api::{SignIn, SignIns, Status, Upkeep, UpkeepJob};
+pub use api::{AppPassword, SignIn, SignIns, Status, Upkeep, UpkeepJob};
 pub use client::{Client, ClientError, NewAppPassword, SignInDetails, files};
 pub use server::{Options, serve};

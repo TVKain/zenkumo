@@ -17,4 +17,5 @@ pub mod transfers;
 pub mod tray;
 pub mod ui;
 pub mod upkeep;
+pub mod users;
 pub mod words;

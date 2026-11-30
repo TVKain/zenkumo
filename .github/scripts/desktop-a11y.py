@@ -268,6 +268,13 @@ expect(s, "Sign-ins", lambda n: ", this computer, last used " in (n.name or "")
        and n.getRoleName() == "list item", "which Sign-in is this computer isn't said")
 
 key("ctrl+5")
+find(named("Add User\u2026"), "")
+s = screen("Users")
+heading(s, "Users", "Users")
+expect(s, "Users", lambda n: (n.name or "") == f"{USER}, the Owner, you" and n.getRoleName() != "button",
+       "the Owner's row doesn't say who they are")
+
+key("ctrl+6")
 find(named("Change Passphrase"), "")
 s = screen("Settings")
 heading(s, "Settings", "Settings")

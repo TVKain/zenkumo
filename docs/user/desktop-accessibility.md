@@ -21,7 +21,7 @@ Every screen as read is uploaded as `desktop-a11y-tree`.
 ## Keyboard
 
 - Tab and Shift+Tab move between controls. Enter or Space presses the focused button.
-- Ctrl+1 to Ctrl+4 (⌘1 to ⌘4 on macOS) open Overview, Storage Accounts, Sign-ins and Settings. The sidebar's items can't take focus (#156).
+- Ctrl+1 to Ctrl+6 (⌘1 to ⌘6 on macOS) open Files, Overview, Storage Accounts, Sign-ins, Users and Settings. The sidebar's items can't take focus (#156).
 - Escape closes a dialog.
 
 ## Known gaps
@@ -38,12 +38,13 @@ To be filled in once, by hand: VoiceOver on macOS, Narrator on Windows, and Orca
 | The window is announced as Zenkumo | | | |
 | Sign in: each field is read with its label; a wrong Password is said | | | |
 | Unlock: a wrong Passphrase, and having to wait, is said | | | |
-| Ctrl+1 to Ctrl+4 (⌘ on macOS) change page, and the new page's heading is read | | | |
+| Ctrl+1 to Ctrl+6 (⌘ on macOS) change page, and the new page's heading is read | | | |
 | Overview: health and each figure are read; Needs attention is said | | | |
 | Run Scrub and Run Repair: the result is announced when done | | | |
 | Storage Accounts: each row and its Edit and ⋯ buttons are read with the account's name | | | |
 | Add Storage Account dialog: each field, its help text and its error are read | | | |
 | Sign-ins: each Sign-in, and which one is this computer, is read; Sign out names the computer | | | |
+| Users: each User and their Role is read, and which one is you; Reset Password and Remove name the User | | | |
 | Settings: the Replication Factor and its − and + buttons are read | | | |
 | Change Passphrase: each field and its error are read | | | |
 | Open in Finder / Explorer / Files: success or the problem is said | | | |
