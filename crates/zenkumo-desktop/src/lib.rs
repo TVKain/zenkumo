@@ -13,6 +13,7 @@ pub mod remember;
 pub mod settings;
 pub mod sign_in;
 pub mod sign_ins;
+pub mod theme;
 pub mod toasts;
 pub mod transfers;
 pub mod tray;

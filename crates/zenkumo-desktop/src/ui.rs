@@ -242,6 +242,7 @@ impl ZenkumoApp {
     /// asks for a name and Password.
     pub fn new(remembered: Remembered, window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_page_keys(cx);
+        crate::theme::start(remembered.settings.theme(), window, cx);
         let instance = remembered.settings.instance();
         let token = remembered.tokens.get();
         let mut app = ZenkumoApp {

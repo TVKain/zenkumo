@@ -8,6 +8,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::{
@@ -20,6 +21,7 @@ use super::notice::{Kind, notice};
 use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
 use crate::autostart::Autostart;
 use crate::settings::{self, PassphraseField, PassphraseForm};
+use crate::theme::ThemeChoice;
 use crate::users::{self, FormError, PasswordForm};
 
 /// How this computer starts the app at login. Set only where the app has a
@@ -113,6 +115,8 @@ pub(super) struct SettingsPage {
     password: YourPassword,
     /// Why starting at login could not be switched.
     launch_problem: Option<String>,
+    /// Why the theme chosen could not be remembered.
+    theme_problem: Option<String>,
 }
 
 impl SettingsPage {
@@ -160,6 +164,7 @@ impl SettingsPage {
             passphrase_changed: false,
             password,
             launch_problem: None,
+            theme_problem: None,
         }
     }
 
@@ -549,6 +554,35 @@ impl SettingsPage {
 }
 
 impl SettingsPage {
+    fn theme_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let chosen = app.read(cx).remembered.settings.theme();
+        let page = cx.entity().downgrade();
+        let mut body = v_flex().gap_3().child(
+            RadioGroup::horizontal("theme")
+                .children(ThemeChoice::ALL.map(ThemeChoice::label))
+                .selected_index(ThemeChoice::ALL.iter().position(|c| *c == chosen))
+                .on_click(move |index, window, cx| {
+                    let choice = ThemeChoice::ALL[*index];
+                    crate::theme::choose(choice, window, cx);
+                    let kept = app.read(cx).remembered.settings.choose_theme(choice);
+                    page.update(cx, |page, cx| {
+                        page.theme_problem = kept
+                            .err()
+                            .map(|e| format!("Couldn't remember the theme: {e}"));
+                        cx.notify();
+                    })
+                    .ok();
+                }),
+        );
+        if let Some(why) = &self.theme_problem {
+            body = body.child(notice("theme-problem", Kind::Problem, why.clone(), cx));
+        }
+        body.into_any_element()
+    }
+
     fn launch_at_login(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let on = cx.try_global::<LaunchAtLogin>()?.autostart.is_on();
         let page = cx.entity().downgrade();
@@ -605,6 +639,12 @@ impl Render for SettingsPage {
                 "Passphrase",
                 "Unlocks the drive. Changing it re-locks the Master Key; no file is re-encrypted. If it is forgotten, the drive can't be recovered.",
                 self.passphrase(cx),
+                cx,
+            ))
+            .child(section(
+                "Theme",
+                "System follows your computer's light or dark appearance, and changes with it.",
+                self.theme_choice(cx),
                 cx,
             ))
             .children(self.launch_at_login(cx))

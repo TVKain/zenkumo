@@ -6,7 +6,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::sign_in::InstanceAddress;
+use crate::theme::ThemeChoice;
 
 /// The keychain entries the secrets are kept under.
 const SERVICE: &str = "Zenkumo";
@@ -93,7 +96,18 @@ impl TokenStore for ForThisRun {
     }
 }
 
-/// The settings file, holding which Instance this app works with.
+/// What `desktop.json` holds. A file from 1.3 has no theme, and reads as
+/// System.
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    instance: Option<InstanceAddress>,
+    #[serde(default)]
+    theme: ThemeChoice,
+}
+
+/// The settings file, holding which Instance this app works with and the
+/// theme chosen.
 pub struct Settings {
     file: PathBuf,
 }
@@ -114,21 +128,53 @@ impl Settings {
     /// be read.
     #[must_use]
     pub fn instance(&self) -> Option<InstanceAddress> {
-        let text = fs::read_to_string(&self.file).ok()?;
-        serde_json::from_str(&text).ok()
+        self.read().instance
+    }
+
+    /// The theme chosen; System if none has been, or the file cannot be
+    /// read.
+    #[must_use]
+    pub fn theme(&self) -> ThemeChoice {
+        self.read().theme
     }
 
     pub fn remember(&self, instance: &InstanceAddress) -> io::Result<()> {
+        let mut kept = self.read();
+        kept.instance = Some(instance.clone());
+        self.write(&kept)
+    }
+
+    pub fn choose_theme(&self, theme: ThemeChoice) -> io::Result<()> {
+        let mut kept = self.read();
+        kept.theme = theme;
+        self.write(&kept)
+    }
+
+    /// Forgets the Instance; the theme chosen stays.
+    pub fn forget(&self) {
+        let kept = Kept {
+            instance: None,
+            ..self.read()
+        };
+        // Nothing kept is as good as forgotten.
+        if kept.theme == ThemeChoice::default() || self.write(&kept).is_err() {
+            let _ = fs::remove_file(&self.file);
+        }
+    }
+
+    fn read(&self) -> Kept {
+        fs::read_to_string(&self.file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, kept: &Kept) -> io::Result<()> {
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(instance).map_err(io::Error::other)?;
+        let text = serde_json::to_string_pretty(kept).map_err(io::Error::other)?;
         fs::write(&self.file, text)
-    }
-
-    pub fn forget(&self) {
-        // Nothing kept is as good as forgotten.
-        let _ = fs::remove_file(&self.file);
     }
 }
 

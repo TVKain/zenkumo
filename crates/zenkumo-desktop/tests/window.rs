@@ -15,6 +15,7 @@ use gpui_kit::{
 use zenkumo_desktop::autostart::Autostart;
 use zenkumo_desktop::mount::{ALLOW_BASIC_AUTH, Command, Os, Runner};
 use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
+use zenkumo_desktop::theme::ThemeChoice;
 use zenkumo_desktop::ui::{LaunchAtLogin, PAGE_KEYS, ZenkumoApp};
 
 /// Long enough for a real round trip to the Instance.
@@ -713,6 +714,89 @@ async fn starting_at_login_is_switched_on_and_off_in_settings(cx: &mut TestAppCo
     click(cx, window, "launch-at-login");
     cx.wait_for(window, PATIENCE, |_, _| !autostart.is_on())
         .await;
+}
+
+/// Picks `choice` in Settings' Theme, whose radios are numbered in order.
+fn choose_theme(cx: &mut TestAppContext, window: AnyWindowHandle, choice: ThemeChoice) {
+    let index = ThemeChoice::ALL.iter().position(|c| *c == choice).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window
+            .within("theme")
+            .click(gpui_kit::ElementId::Integer(index as u64), cx);
+    })
+    .unwrap();
+}
+
+fn is_dark(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| gpui_kit::component::Theme::global(cx).is_dark())
+}
+
+#[gpui_kit::test]
+async fn the_theme_is_chosen_in_settings_at_once_and_remembered(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = settings(cx, &instance).await;
+    let kept = Settings::at(instance.dir.path().join("desktop.json"));
+    assert_eq!(kept.theme(), ThemeChoice::System);
+    assert!(!is_dark(cx), "the test window's system appearance is light");
+    scroll_down(cx, window);
+
+    choose_theme(cx, window, ThemeChoice::Dark);
+    cx.run_until_parked();
+    assert!(is_dark(cx));
+    assert_eq!(kept.theme(), ThemeChoice::Dark);
+
+    choose_theme(cx, window, ThemeChoice::Light);
+    cx.run_until_parked();
+    assert!(!is_dark(cx));
+    assert_eq!(kept.theme(), ThemeChoice::Light);
+}
+
+#[gpui_kit::test]
+async fn the_remembered_theme_is_used_from_the_start(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let r = remembered(&instance, true);
+    r.settings.choose_theme(ThemeChoice::Dark).unwrap();
+
+    let window = open(cx, r);
+    on_overview(cx, window).await;
+
+    assert!(is_dark(cx));
+}
+
+#[gpui_kit::test]
+async fn with_system_chosen_the_app_follows_the_systems_appearance(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let r = remembered(&instance, true);
+    r.settings.choose_theme(ThemeChoice::Dark).unwrap();
+    let window = open(cx, r);
+    on_overview(cx, window).await;
+    // The test window always says it is light; a change of appearance
+    // reaches the app as this callback.
+    let system_changes = |cx: &mut TestAppContext| {
+        cx.simulate_window_decorations_change(window, gpui_kit::Decorations::Server);
+        cx.run_until_parked();
+    };
+
+    system_changes(cx);
+    assert!(is_dark(cx), "Dark chosen stays dark whatever the system is");
+
+    cx.update(|cx| {
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    cx.update_window(window, |_, window, cx| {
+        zenkumo_desktop::theme::choose(ThemeChoice::System, window, cx);
+    })
+    .unwrap();
+    assert!(
+        !is_dark(cx),
+        "System chosen takes the system's light at once"
+    );
+
+    cx.update(|cx| {
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    system_changes(cx);
+    assert!(!is_dark(cx), "and follows the system when it changes");
 }
 
 #[gpui_kit::test]
