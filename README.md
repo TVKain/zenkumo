@@ -48,6 +48,13 @@ Closing the window leaves the app in the tray, where it says how the Instance is
 
 ### Using Zenkumo
 
+- [docs/user/what-zenkumo-is.md](docs/user/what-zenkumo-is.md): the Virtual Drive, the Instance, Storage Accounts and Users, in one page.
+- [docs/user/storage-accounts.md](docs/user/storage-accounts.md): Providers, the Capacity Cap and Reserve, and how an account is doing.
+- [docs/user/keeping-files-safe.md](docs/user/keeping-files-safe.md): Chunks, Replicas, the Replication Factor, and the Passphrase.
+- [docs/user/upkeep.md](docs/user/upkeep.md): Scrub, Repair and Drain, and Under-replicated files.
+- [docs/user/signing-in.md](docs/user/signing-in.md): your Password, the Setup Code, Sign-ins and App Passwords.
+- [docs/user/desktop-app.md](docs/user/desktop-app.md): the desktop app's pages, the tray and notifications.
+- [docs/user/discord.md](docs/user/discord.md): setting up a Discord Storage Account.
 - [docs/user/webdav-clients.md](docs/user/webdav-clients.md): how Finder, Explorer and other WebDAV clients get on with the Instance.
 - [docs/user/desktop-accessibility.md](docs/user/desktop-accessibility.md): using the desktop app with a keyboard and a screen reader.
 
