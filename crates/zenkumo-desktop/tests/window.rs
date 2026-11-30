@@ -1096,6 +1096,32 @@ async fn a_header_sorts_the_folder_by_its_column(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn each_header_starts_where_its_column_starts(cx: &mut TestAppContext) {
+    let instance = with_files(true);
+    let window = open(cx, remembered(&instance, true));
+    wait_for_id(cx, window, "entry-notes.txt").await;
+    // The sorted column shows an arrow, which must not push its title along.
+    click(cx, window, "sort-size");
+
+    cx.update_window(window, |_, window, _| {
+        for (header, cell) in [
+            ("sort-name", "name"),
+            ("sort-size", "size"),
+            ("sort-modified", "modified"),
+        ] {
+            let header = window.find(header).bounds();
+            let cell = window.within("entry-notes.txt").find(cell).bounds();
+            assert_eq!(header.left(), cell.left(), "{cell:?}");
+            assert!(
+                header.size.width < cell.size.width,
+                "the header is as wide as its title, not its column"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 async fn the_files_page_says_when_the_instance_cannot_be_reached(cx: &mut TestAppContext) {
     let instance = with_files(true);
     let relay = Relay::to(&instance.address.url);
