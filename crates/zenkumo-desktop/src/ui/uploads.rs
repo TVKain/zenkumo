@@ -2,11 +2,12 @@
 //! buttons or dropped onto the Files page (#165), and the question asked
 //! when a name is already in the folder, which moves ask too (#167).
 
+use super::clickable::button;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::thread;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{WindowExt, h_flex, v_flex};
 use gpui_kit::{
@@ -253,6 +254,7 @@ impl ZenkumoApp {
                 let app = app.clone();
                 body = body.child(
                     Checkbox::new("conflict-apply-all")
+                        .cursor_pointer()
                         .label(SharedString::from(format!(
                             "Do this for the other {others} conflict{}",
                             if others == 1 { "" } else { "s" }
@@ -278,19 +280,19 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("skip")
+                            button("skip")
                                 .ghost()
                                 .label("Skip")
                                 .on_click(answer(Resolve::Skip)),
                         )
                         .child(
-                            Button::new("keep-both")
+                            button("keep-both")
                                 .outline()
                                 .label("Keep both")
                                 .on_click(answer(Resolve::KeepBoth)),
                         )
                         .child(
-                            Button::new("replace")
+                            button("replace")
                                 .primary()
                                 .label("Replace")
                                 .on_click(answer(Resolve::Replace)),

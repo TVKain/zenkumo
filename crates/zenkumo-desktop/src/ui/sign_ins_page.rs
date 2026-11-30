@@ -1,7 +1,8 @@
 //! The Sign-ins page: the machines this User is signed in on, each signed
 //! out alone, or all at once; and the App Passwords file managers use.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use super::clickable::button;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::{
@@ -41,7 +42,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
                 cx,
             )))
             .child(
-                Button::new("sign-out-everywhere")
+                button("sign-out-everywhere")
                     .outline()
                     .label("Sign out everywhere\u{2026}")
                     .on_click(cx.listener(|_, _, window, cx| {
@@ -165,7 +166,7 @@ fn app_password_row(
         .child(what)
         .child(muted(format!("Made {made}"), cx))
         .child(
-            Button::new(SharedString::from(format!(
+            button(SharedString::from(format!(
                 "revoke-app-password-{}",
                 app_password.id
             )))
@@ -223,7 +224,7 @@ fn row(sign_in: &SignIn, this_one: bool, cx: &mut Context<ZenkumoApp>) -> AnyEle
         .child(who)
         .child(muted(format!("Last used {used}"), cx))
         .child(
-            Button::new(SharedString::from(format!("sign-out-{}", sign_in.id)))
+            button(SharedString::from(format!("sign-out-{}", sign_in.id)))
                 .ghost()
                 .label("Sign out\u{2026}")
                 .accessibility_label(SharedString::from(format!("Sign out {machine}\u{2026}")))
@@ -315,13 +316,13 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("cancel-sign-out")
+                            button("cancel-sign-out")
                                 .ghost()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("confirm-sign-out")
+                            button("confirm-sign-out")
                                 .danger()
                                 .label("Sign out")
                                 .on_click(move |_, window, cx| {
@@ -364,23 +365,20 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("cancel-revoke")
+                            button("cancel-revoke")
                                 .ghost()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(
-                            Button::new("confirm-revoke")
-                                .danger()
-                                .label("Revoke")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    app.update(cx, |this, cx| {
-                                        this.revoke(revoking.clone(), window, cx);
-                                    })
-                                    .ok();
-                                }),
-                        ),
+                        .child(button("confirm-revoke").danger().label("Revoke").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                app.update(cx, |this, cx| {
+                                    this.revoke(revoking.clone(), window, cx);
+                                })
+                                .ok();
+                            },
+                        )),
                 )
         });
     }

@@ -1,6 +1,7 @@
 //! The downloads and uploads the Files page starts, and the panel at the
 //! bottom of the window that shows them (#164, #165).
 
+use super::clickable::button;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -8,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
@@ -280,13 +281,13 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("keep-open")
+                            button("keep-open")
                                 .ghost()
                                 .label("Keep transferring")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("cancel-and-close")
+                            button("cancel-and-close")
                                 .danger()
                                 .label("Cancel transfers and close")
                                 .on_click(move |_, window, cx| {
@@ -326,7 +327,7 @@ pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Opt
     let mut actions = h_flex().gap_1();
     if finished {
         actions = actions.child(
-            Button::new("clear-transfers")
+            button("clear-transfers")
                 .ghost()
                 .small()
                 .label("Clear finished")
@@ -337,7 +338,7 @@ pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Opt
         );
     }
     actions = actions.child(
-        Button::new("toggle-transfers")
+        button("toggle-transfers")
             .ghost()
             .small()
             .icon(if collapsed {
@@ -463,7 +464,7 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         );
     el = if t.state == State::Running {
         el.child(
-            Button::new(SharedString::from(format!("cancel-transfer-{id}")))
+            button(SharedString::from(format!("cancel-transfer-{id}")))
                 .ghost()
                 .small()
                 .icon(IconName::Close)

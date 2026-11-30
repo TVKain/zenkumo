@@ -2,8 +2,9 @@
 //! breadcrumb segment, or sent with Move to…, which picks the folder in a
 //! dialog.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, WindowExt, h_flex, v_flex};
+use super::clickable::{Clickable, button};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
     App, ClickEvent, Context, IntoElement, ParentElement, Render, Role, SharedString, Styled,
     TestSupportExt, WeakEntity, Window, div, prelude::*, px,
@@ -183,17 +184,17 @@ impl ZenkumoApp {
                 h_flex()
                     .gap_2()
                     .justify_end()
-                    .child(Button::new("cancel-move").ghost().label("Cancel").on_click(
+                    .child(button("cancel-move").ghost().label("Cancel").on_click(
                         move |_, window, cx| {
                             window.close_dialog(cx);
                             here.update(cx, |this, _| this.picking = None).ok();
                         },
                     ))
                     .child(
-                        Button::new("move-here")
+                        button("move-here")
                             .primary()
                             .label("Move here")
-                            .disabled(blocked)
+                            .off_when(blocked)
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 go.update(cx, |this, cx| {
@@ -281,7 +282,7 @@ fn picker(
             );
         }
         path = path.child(
-            Button::new(SharedString::from(format!("pick-crumb-{i}")))
+            button(SharedString::from(format!("pick-crumb-{i}")))
                 .ghost()
                 .label(SharedString::from(name))
                 .selected(i == end)

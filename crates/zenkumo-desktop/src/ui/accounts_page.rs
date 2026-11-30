@@ -1,17 +1,18 @@
 //! The Storage Accounts page: the table, the Add and Edit dialog, and the
 //! confirmations for removing one or marking it Lost.
 
+use super::clickable::{Busy, Clickable, button};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Selectable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
     ParentElement, Render, Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div,
@@ -106,7 +107,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
                 cx,
             )))
             .child(
-                Button::new("add-account")
+                button("add-account")
                     .primary()
                     .icon(IconName::Plus)
                     .label("Add Storage Account")
@@ -252,7 +253,7 @@ fn row(
             .gap_1()
             .justify_end()
             .child(
-                Button::new(SharedString::from(format!("edit-{name}")))
+                button(SharedString::from(format!("edit-{name}")))
                     .ghost()
                     .label("Edit")
                     .accessibility_label(SharedString::from(format!("Edit {name}")))
@@ -261,7 +262,7 @@ fn row(
                     })),
             )
             .child(
-                Button::new(SharedString::from(format!("more-{name}")))
+                button(SharedString::from(format!("more-{name}")))
                     .ghost()
                     .icon(IconName::Ellipsis)
                     .tooltip(format!("More for {name}"))
@@ -381,13 +382,13 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("cancel-remove")
+                            button("cancel-remove")
                                 .ghost()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("confirm-remove")
+                            button("confirm-remove")
                                 .primary()
                                 .label("Drain and remove")
                                 .on_click(move |_, window, cx| {
@@ -704,20 +705,20 @@ impl Render for AccountDialog {
                 .gap_2()
                 .justify_end()
                 .child(
-                    Button::new("cancel-account")
+                    button("cancel-account")
                         .ghost()
                         .label("Cancel")
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 )
                 .child(
-                    Button::new("save-account")
+                    button("save-account")
                         .primary()
                         .label(if self.editing.is_some() {
                             "Save"
                         } else {
                             "Add"
                         })
-                        .loading(self.busy)
+                        .busy_when(self.busy)
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 ),
         )
@@ -732,7 +733,7 @@ impl AccountDialog {
                 let mut choices = h_flex().gap_2();
                 for provider in Provider::ALL {
                     choices = choices.child(
-                        Button::new(SharedString::from(format!(
+                        button(SharedString::from(format!(
                             "provider-{}",
                             provider.title().to_lowercase()
                         )))
@@ -828,7 +829,7 @@ fn folder_shown(folder: &str, cx: &App) -> AnyElement {
                         .child(folder.to_owned()),
                 )
                 .child(
-                    Button::new("copy-account-folder")
+                    button("copy-account-folder")
                         .ghost()
                         .icon(IconName::Copy)
                         .tooltip("Copy the folder")
@@ -927,7 +928,7 @@ impl ConfirmByName {
 impl Render for ConfirmByName {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name = &self.name;
-        let (what, button) = match self.danger {
+        let (what, confirm) = match self.danger {
             Danger::MarkLost => (
                 format!(
                     "Do this only when {name} is gone for good. Its Replicas stop counting, so files with too few left become Under-replicated until a Repair copies them to the other Storage Accounts."
@@ -959,17 +960,17 @@ impl Render for ConfirmByName {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("cancel-by-name")
+                        button("cancel-by-name")
                             .ghost()
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("confirm-by-name")
+                        button("confirm-by-name")
                             .danger()
-                            .label(button)
-                            .disabled(!matched)
-                            .loading(self.busy)
+                            .label(confirm)
+                            .off_when(!matched)
+                            .busy_when(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),
             )

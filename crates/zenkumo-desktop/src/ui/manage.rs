@@ -1,6 +1,7 @@
 //! New folder, Rename and Delete on the Files page (#166).
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use super::clickable::button;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::{
@@ -124,7 +125,7 @@ impl ZenkumoApp {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("cancel-new-folder")
+                        button("cancel-new-folder")
                             .ghost()
                             .label("Cancel")
                             .on_click(move |_, window, cx| {
@@ -132,16 +133,13 @@ impl ZenkumoApp {
                                 cancel.update(cx, |this, _| this.naming = None).ok();
                             }),
                     )
-                    .child(
-                        Button::new("create-folder")
-                            .primary()
-                            .label("Create")
-                            .on_click(move |_, window, cx| {
-                                create
-                                    .update(cx, |this, cx| this.create_folder(window, cx))
-                                    .ok();
-                            }),
-                    ),
+                    .child(button("create-folder").primary().label("Create").on_click(
+                        move |_, window, cx| {
+                            create
+                                .update(cx, |this, cx| this.create_folder(window, cx))
+                                .ok();
+                        },
+                    )),
             )
         });
         // The dialog takes focus as it opens, so the field asks for it after.
@@ -327,22 +325,19 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("keep")
+                            button("keep")
                                 .ghost()
                                 .label("Keep")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(
-                            Button::new("confirm-delete")
-                                .danger()
-                                .label("Delete")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let paths = paths.clone();
-                                    app.update(cx, |this, cx| this.delete(paths, window, cx))
-                                        .ok();
-                                }),
-                        ),
+                        .child(button("confirm-delete").danger().label("Delete").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let paths = paths.clone();
+                                app.update(cx, |this, cx| this.delete(paths, window, cx))
+                                    .ok();
+                            },
+                        )),
                 )
         });
     }

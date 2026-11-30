@@ -1,14 +1,15 @@
 //! The Settings page: the Replication Factor, your Password, the
 //! Passphrase, starting at login, and signing out.
 
+use super::clickable::{Busy, Clickable, button};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Disableable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
@@ -207,13 +208,13 @@ impl SettingsPage {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("cancel-lower")
+                            button("cancel-lower")
                                 .ghost()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("confirm-lower")
+                            button("confirm-lower")
                                 .danger()
                                 .label(format!("Lower to {to}"))
                                 .on_click(move |_, window, cx| {
@@ -397,10 +398,10 @@ impl SettingsPage {
         }
         body.child(
             h_flex().child(
-                Button::new("change-password")
+                button("change-password")
                     .primary()
                     .label("Change Password")
-                    .loading(self.password.changing)
+                    .busy_when(self.password.changing)
                     .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx))),
             ),
         )
@@ -419,12 +420,12 @@ impl SettingsPage {
         let stepper = h_flex()
             .gap_2()
             .child(
-                Button::new("rf-lower")
+                button("rf-lower")
                     .outline()
                     .icon(IconName::Minus)
                     .tooltip("Lower the Replication Factor")
                     .accessibility_label("Lower the Replication Factor")
-                    .disabled(shown <= 1 || self.applying)
+                    .off_when(shown <= 1 || self.applying)
                     .on_click(cx.listener(move |this, _, _, cx| this.step(-1, now, cx))),
             )
             .child(
@@ -440,20 +441,20 @@ impl SettingsPage {
                     .child(shown.to_string()),
             )
             .child(
-                Button::new("rf-raise")
+                button("rf-raise")
                     .outline()
                     .icon(IconName::Plus)
                     .tooltip("Raise the Replication Factor")
                     .accessibility_label("Raise the Replication Factor")
-                    .disabled(self.applying)
+                    .off_when(self.applying)
                     .on_click(cx.listener(move |this, _, _, cx| this.step(1, now, cx))),
             )
             .child(
-                Button::new("rf-apply")
+                button("rf-apply")
                     .primary()
                     .label("Apply")
-                    .loading(self.applying)
-                    .disabled(self.pending.is_none())
+                    .busy_when(self.applying)
+                    .off_when(self.pending.is_none())
                     .on_click(cx.listener(move |this, _, window, cx| this.apply(now, window, cx))),
             );
         let mut body = v_flex().gap_3().child(stepper);
@@ -534,10 +535,10 @@ impl SettingsPage {
         }
         body.child(
             h_flex().child(
-                Button::new("change-passphrase")
+                button("change-passphrase")
                     .primary()
                     .label("Change Passphrase")
-                    .loading(self.changing)
+                    .busy_when(self.changing)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.change_passphrase(window, cx)),
                     ),
@@ -554,6 +555,7 @@ impl SettingsPage {
         let mut body = v_flex().gap_3().child(
             h_flex().child(
                 Switch::new("launch-at-login")
+                    .cursor_pointer()
                     .checked(on)
                     .label("Start Zenkumo at login")
                     .on_click(move |on, _, cx| {
@@ -610,7 +612,7 @@ impl Render for SettingsPage {
                 "Sign out",
                 "Signs this computer out, and forgets this Instance's address on it.",
                 h_flex().child(
-                    Button::new("settings-sign-out")
+                    button("settings-sign-out")
                         .outline()
                         .icon(IconName::LogOut)
                         .label("Sign out")
