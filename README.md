@@ -53,4 +53,5 @@ Closing the window leaves the app in the tray, where it says how the Instance is
 
 ### Running an Instance
 
+- [docs/operation/users.md](docs/operation/users.md): the Owner and Admins, Sign-ins, App Passwords, and a forgotten Password.
 - [docs/operation/benchmarks.md](docs/operation/benchmarks.md): how fast it is.
