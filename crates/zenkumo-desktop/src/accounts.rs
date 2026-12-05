@@ -95,6 +95,21 @@ impl AccountForm {
         }
     }
 
+    /// The Add or Edit form's fields, in order.
+    pub const FIELDS: [Field; 4] = [Field::Name, Field::BotToken, Field::Channel, Field::Cap];
+
+    /// What is wrong with `field` as typed, before asking the Instance
+    /// (#247).
+    #[must_use]
+    pub fn check(&self, field: Field) -> Option<String> {
+        let wrong = match field {
+            Field::Name => self.name().err(),
+            Field::Cap => self.cap().err(),
+            Field::BotToken | Field::Channel => self.login().err(),
+        };
+        wrong.filter(|e| e.field == Some(field)).map(|e| e.message)
+    }
+
     fn name(&self) -> Result<String, FormError> {
         let name = self.name.trim();
         if name.is_empty() {

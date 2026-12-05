@@ -3,7 +3,7 @@
 use super::clickable::button;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{WindowExt, h_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, ParentElement, SharedString, Styled, TestSupportExt, Window,
     div, prelude::*, px,
@@ -11,7 +11,7 @@ use gpui_kit::{
 use zenkumo_instance::ClientError;
 use zenkumo_instance::files::Kind as EntryKind;
 
-use super::{InstanceView, Screen, muted};
+use super::{InstanceView, Screen, field, muted};
 use crate::files::{child, kept_both};
 
 /// The row being renamed, and the field its new name is typed in.
@@ -85,10 +85,16 @@ impl InstanceView {
             n += 1;
         }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.create_folder(window, cx);
+        cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.create_folder(window, cx),
+            InputEvent::Change => {
+                if let Some(naming) = &mut this.naming
+                    && naming.error.take().is_some()
+                {
+                    cx.notify();
+                }
             }
+            _ => {}
         })
         .detach();
         self.naming = Some(NewFolder {
@@ -103,22 +109,15 @@ impl InstanceView {
             }) else {
                 return dialog;
             };
-            let mut body = v_flex().gap_2().child(
+            let body = field(
+                "Folder name",
                 Input::new(&input)
                     .id("new-folder-name")
                     .aria_label("Folder name"),
+                error,
+                "new-folder-error",
+                cx,
             );
-            if let Some(error) = error {
-                body = body.child(
-                    div()
-                        .id("new-folder-error")
-                        .test_support()
-                        .aria_label(SharedString::from(error.clone()))
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error),
-                );
-            }
             let (cancel, create) = (app.clone(), app.clone());
             dialog.title("New folder").w(px(420.)).child(body).footer(
                 h_flex()

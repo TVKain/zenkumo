@@ -2,7 +2,9 @@
 //! gives, checked against the Instance itself (ADR 0013).
 
 use serde::{Deserialize, Serialize};
-use zenkumo_core::SignInSecret;
+use zenkumo_core::{MIN_PASSWORD_CHARS, SignInSecret};
+
+use crate::form::first_wrong;
 use zenkumo_instance::{Client, ClientError, SignInDetails};
 
 /// Which Instance this app works with, as remembered between launches. The
@@ -87,17 +89,11 @@ pub fn sign_in(
     address: &InstanceAddress,
     given: &Given,
 ) -> Result<(Client, Reached, SignInSecret), FieldError> {
+    if let Some((field, why)) = first_wrong(&FIELDS, |f| check(f, address, given)) {
+        return Err(FieldError::on(field, why));
+    }
     let url = address_of(address)?;
     let user = given.user.trim();
-    if user.is_empty() {
-        return Err(FieldError::on(
-            Field::User,
-            "Give your name on this Instance",
-        ));
-    }
-    if given.password.is_empty() {
-        return Err(FieldError::on(Field::Password, "Give your Password"));
-    }
     let machine = this_computers_name();
     let details = SignInDetails {
         user,
@@ -118,12 +114,63 @@ pub fn sign_in(
             Field::SetupCode,
             "That is not this Instance's Setup Code. It is in the Instance's log, or `docker compose logs zenkumo`",
         ),
-        ClientError::Refused(why) if !code.is_empty() => FieldError::on(Field::SetupCode, why),
-        ClientError::Refused(why) => FieldError::on(Field::Password, why),
+        ClientError::Refused(why) => FieldError::on(refused_field(&why, !code.is_empty()), why),
         e => on_address(url, &e),
     })?;
     let (client, reached) = resume(address, secret.expose())?;
     Ok((client, reached, secret))
+}
+
+/// The sign-in form's fields, in order.
+pub const FIELDS: [Field; 4] = [
+    Field::Address,
+    Field::User,
+    Field::Password,
+    Field::SetupCode,
+];
+
+/// What is wrong with `field` as typed, before asking the Instance (#247).
+#[must_use]
+pub fn check(field: Field, address: &InstanceAddress, given: &Given) -> Option<String> {
+    match field {
+        Field::Address => {
+            address.url.trim().is_empty().then(|| {
+                "Give the Instance's address, such as https://zenkumo.example.com".to_owned()
+            })
+        }
+        Field::User => given
+            .user
+            .trim()
+            .is_empty()
+            .then(|| "Give your name on this Instance".to_owned()),
+        Field::Password if given.password.is_empty() => Some("Give your Password".to_owned()),
+        // A new Owner's Password is held to the rule; a User's own was
+        // when it was made.
+        Field::Password
+            if !given.setup_code.trim().is_empty()
+                && given.password.chars().count() < MIN_PASSWORD_CHARS =>
+        {
+            Some(format!(
+                "A Password needs at least {MIN_PASSWORD_CHARS} characters"
+            ))
+        }
+        Field::Password | Field::SetupCode => None,
+    }
+}
+
+/// Which field a refusal is about, from what the Instance said: a
+/// Password or a name, or else the Setup Code when making the Owner.
+fn refused_field(why: &str, making_owner: bool) -> Field {
+    let why = why.to_lowercase();
+    if why.contains("password") {
+        Field::Password
+    } else if why.contains("name") {
+        Field::User
+    } else if making_owner {
+        Field::SetupCode
+    } else {
+        Field::Password
+    }
 }
 
 fn address_of(address: &InstanceAddress) -> Result<&str, FieldError> {

@@ -102,19 +102,39 @@ fn whole(e: &ClientError) -> FormError {
     }
 }
 
-/// The new Password, if it is long enough and given twice alike.
-fn new_password(form: &PasswordForm) -> Result<&str, FormError> {
-    if form.new.chars().count() < SHORTEST {
-        return Err(on(
-            Field::New,
-            format!("A Password needs at least {SHORTEST} characters"),
-        ));
+/// What is wrong with `field` as typed, before asking the Instance (#247):
+/// `name` is the new User's.
+#[must_use]
+pub fn check(field: Field, name: &str, form: &PasswordForm) -> Option<String> {
+    match field {
+        Field::Name => name
+            .trim()
+            .is_empty()
+            .then(|| "Give the User a name".to_owned()),
+        Field::Current => form
+            .current
+            .is_empty()
+            .then(|| "Give the Password you have now".to_owned()),
+        Field::New => (form.new.chars().count() < SHORTEST)
+            .then(|| format!("A Password needs at least {SHORTEST} characters")),
+        Field::Repeat => (form.repeat != form.new).then(|| "The two Passwords differ".to_owned()),
     }
-    if form.repeat != form.new {
-        return Err(on(Field::Repeat, "The two Passwords differ"));
-    }
-    Ok(&form.new)
 }
+
+/// The first of `fields` that is wrong as typed.
+fn first_wrong(fields: &[Field], name: &str, form: &PasswordForm) -> Result<(), FormError> {
+    match crate::form::first_wrong(fields, |f| check(f, name, form)) {
+        Some((field, why)) => Err(on(field, why)),
+        None => Ok(()),
+    }
+}
+
+/// The fields of the Add User form, in order.
+pub const ADD: [Field; 3] = [Field::Name, Field::New, Field::Repeat];
+/// The fields of the Reset Password form, in order.
+pub const RESET: [Field; 2] = [Field::New, Field::Repeat];
+/// The fields of the Change Password form, in order.
+pub const CHANGE: [Field; 3] = [Field::Current, Field::New, Field::Repeat];
 
 /// Adds the User `name`, an Admin, with the form's new Password.
 ///
@@ -122,12 +142,8 @@ fn new_password(form: &PasswordForm) -> Result<&str, FormError> {
 ///
 /// What is wrong, next to its field, or what the Instance said.
 pub fn add_user(client: &Client, name: &str, form: &PasswordForm) -> Result<(), FormError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(on(Field::Name, "Give the User a name"));
-    }
-    let password = new_password(form)?;
-    match client.add_user(name, password) {
+    first_wrong(&ADD, name, form)?;
+    match client.add_user(name.trim(), &form.new) {
         Ok(()) => Ok(()),
         // The Password was checked above, so the Instance refused the name.
         Err(ClientError::Refused(why) | ClientError::AlreadyThere(why)) => {
@@ -144,9 +160,9 @@ pub fn add_user(client: &Client, name: &str, form: &PasswordForm) -> Result<(), 
 ///
 /// What is wrong, next to its field, or what the Instance said.
 pub fn reset_password(client: &Client, name: &str, form: &PasswordForm) -> Result<(), FormError> {
-    let password = new_password(form)?;
+    first_wrong(&RESET, name, form)?;
     client
-        .reset_password_of(name, password)
+        .reset_password_of(name, &form.new)
         .map_err(|e| whole(&e))
 }
 
@@ -157,11 +173,8 @@ pub fn reset_password(client: &Client, name: &str, form: &PasswordForm) -> Resul
 ///
 /// What is wrong, next to its field, or what the Instance said.
 pub fn change_password(client: &Client, form: &PasswordForm) -> Result<(), FormError> {
-    if form.current.is_empty() {
-        return Err(on(Field::Current, "Give the Password you have now"));
-    }
-    let password = new_password(form)?;
-    match client.change_password(&form.current, password) {
+    first_wrong(&CHANGE, "", form)?;
+    match client.change_password(&form.current, &form.new) {
         Ok(()) => Ok(()),
         Err(ClientError::WrongPassword(_)) => Err(on(Field::Current, "That isn't your Password")),
         Err(e) => Err(whole(&e)),

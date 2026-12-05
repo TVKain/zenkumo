@@ -42,6 +42,31 @@ pub struct PassphraseForm {
     pub repeat: String,
 }
 
+/// The Change Passphrase form's fields, in order.
+pub const PASSPHRASE_FIELDS: [PassphraseField; 3] = [
+    PassphraseField::Current,
+    PassphraseField::New,
+    PassphraseField::Repeat,
+];
+
+/// What is wrong with `field` as typed, before asking the Instance (#247).
+#[must_use]
+pub fn check_passphrase(field: PassphraseField, form: &PassphraseForm) -> Option<String> {
+    match field {
+        PassphraseField::Current => form
+            .current
+            .is_empty()
+            .then(|| "Give the Passphrase you have now".to_owned()),
+        PassphraseField::New => form
+            .new
+            .is_empty()
+            .then(|| "Choose a new Passphrase".to_owned()),
+        PassphraseField::Repeat => {
+            (form.repeat != form.new).then(|| "The two new Passphrases differ".to_owned())
+        }
+    }
+}
+
 /// Changes the drive's Passphrase, if the form gives the current one and
 /// the new one twice alike.
 ///
@@ -49,24 +74,13 @@ pub struct PassphraseForm {
 ///
 /// What is wrong, next to its field, or what the Instance said.
 pub fn change_passphrase(client: &Client, form: &PassphraseForm) -> Result<(), PassphraseError> {
-    let on = |field, message: &str| PassphraseError {
-        field: Some(field),
-        message: message.to_owned(),
-    };
-    if form.current.is_empty() {
-        return Err(on(
-            PassphraseField::Current,
-            "Give the Passphrase you have now",
-        ));
-    }
-    if form.new.is_empty() {
-        return Err(on(PassphraseField::New, "Choose a new Passphrase"));
-    }
-    if form.repeat != form.new {
-        return Err(on(
-            PassphraseField::Repeat,
-            "The two new Passphrases differ",
-        ));
+    if let Some((field, message)) =
+        crate::form::first_wrong(&PASSPHRASE_FIELDS, |f| check_passphrase(f, form))
+    {
+        return Err(PassphraseError {
+            field: Some(field),
+            message,
+        });
     }
     let admin = Admin::ChangePassphrase {
         current: form.current.clone(),
@@ -74,10 +88,10 @@ pub fn change_passphrase(client: &Client, form: &PassphraseForm) -> Result<(), P
     };
     match client.admin(&admin) {
         Ok(_) => Ok(()),
-        Err(ClientError::WrongPassphrase(_)) => Err(on(
-            PassphraseField::Current,
-            "That isn't the drive's Passphrase",
-        )),
+        Err(ClientError::WrongPassphrase(_)) => Err(PassphraseError {
+            field: Some(PassphraseField::Current),
+            message: "That isn't the drive's Passphrase".to_owned(),
+        }),
         Err(e) => Err(PassphraseError {
             field: None,
             message: e.to_string(),

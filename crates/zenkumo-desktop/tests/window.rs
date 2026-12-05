@@ -242,6 +242,57 @@ async fn the_owner_is_made_with_the_instances_setup_code(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+async fn a_new_owners_short_password_is_said_under_the_password_until_it_is_long_enough(
+    cx: &mut TestAppContext,
+) {
+    let (instance, code) = common::new_instance();
+    let window = open(cx, remembered(&instance, false));
+
+    wait_for_id(cx, window, "address").await;
+    type_into(cx, window, "address", &instance.address.url);
+    type_into(cx, window, "user", common::OWNER);
+    type_into(cx, window, "setup-code", &code);
+    type_into(cx, window, "password", "short");
+    click(cx, window, "sign-in");
+
+    assert!(label(cx, window, "password-error").contains("at least 12 characters"));
+    assert!(!exists(cx, window, "setup-code-error"));
+
+    // Checked as it is typed from now on: fixed, it clears.
+    type_into(cx, window, "password", " but long enough now");
+    assert!(!exists(cx, window, "password-error"));
+    click(cx, window, "sign-in");
+    wait_for_id(cx, window, "passphrase").await;
+}
+
+#[gpui_kit::test]
+async fn a_field_says_its_problem_once_it_is_left_and_clears_when_fixed(cx: &mut TestAppContext) {
+    let instance = instance(true);
+    let window = open(cx, remembered(&instance, false));
+
+    wait_for_id(cx, window, "address").await;
+    // GPUI says a field was left only in an active window.
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    click(cx, window, "user");
+    cx.run_until_parked();
+    assert!(
+        !exists(cx, window, "user-error"),
+        "not while first typed in"
+    );
+
+    click(cx, window, "password");
+    cx.run_until_parked();
+    assert!(exists(cx, window, "user-error"), "said once left");
+    assert!(label(cx, window, "user-error").contains("Give your name"));
+    assert!(!exists(cx, window, "password-error"), "not left yet");
+
+    type_into(cx, window, "user", common::OWNER);
+    assert!(!exists(cx, window, "user-error"));
+}
+
+#[gpui_kit::test]
 async fn a_wrong_password_is_said_next_to_the_password_and_the_name_stays(cx: &mut TestAppContext) {
     let instance = instance(true);
     let window = open(cx, remembered(&instance, false));

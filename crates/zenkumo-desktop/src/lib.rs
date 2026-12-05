@@ -7,6 +7,7 @@ pub mod assets;
 pub mod autostart;
 pub mod background;
 pub mod files;
+pub mod form;
 pub mod mount;
 pub mod overview;
 pub mod remember;

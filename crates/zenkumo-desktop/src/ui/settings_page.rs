@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
@@ -18,11 +18,12 @@ use gpui_kit::{
 use zenkumo_instance::Client;
 
 use super::notice::{Kind, notice};
-use super::{InstanceView, Main, Screen, field, muted, unreachable};
+use super::{InstanceView, Main, Screen, field, muted, unreachable, watch};
 use crate::autostart::Autostart;
-use crate::settings::{self, PassphraseField, PassphraseForm};
+use crate::form::{Checks, first_wrong};
+use crate::settings::{self, PASSPHRASE_FIELDS, PassphraseField, PassphraseForm, check_passphrase};
 use crate::theme::ThemeChoice;
-use crate::users::{self, FormError, PasswordForm};
+use crate::users::{self, PasswordForm};
 
 /// How this computer starts the app at login. Set only where the app has a
 /// tray to start into; without it, Settings has no switch for it.
@@ -94,7 +95,7 @@ struct YourPassword {
     /// The one you have now, the new one, and it again.
     inputs: [Entity<InputState>; 3],
     changing: bool,
-    error: Option<FormError>,
+    checks: Checks<users::Field>,
     changed: bool,
 }
 
@@ -110,7 +111,7 @@ pub(super) struct SettingsPage {
     new: Entity<InputState>,
     repeat: Entity<InputState>,
     changing: bool,
-    passphrase_error: Option<settings::PassphraseError>,
+    passphrase_checks: Checks<PassphraseField>,
     passphrase_changed: bool,
     password: YourPassword,
     /// Why starting at login could not be switched.
@@ -119,36 +120,67 @@ pub(super) struct SettingsPage {
     theme_problem: Option<String>,
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "watch takes one shape of finder; some forms close"
+)]
+fn password_checks(page: &mut SettingsPage) -> Option<&mut Checks<users::Field>> {
+    Some(&mut page.password.checks)
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "watch takes one shape of finder; some forms close"
+)]
+fn passphrase_checks(page: &mut SettingsPage) -> Option<&mut Checks<PassphraseField>> {
+    Some(&mut page.passphrase_checks)
+}
+
 impl SettingsPage {
+    fn password_typed(&self, cx: &App) -> PasswordForm {
+        let [current, new, repeat] = &self.password.inputs;
+        PasswordForm {
+            current: current.read(cx).value().to_string(),
+            new: new.read(cx).value().to_string(),
+            repeat: repeat.read(cx).value().to_string(),
+        }
+    }
+
+    fn passphrase_typed(&self, cx: &App) -> PassphraseForm {
+        PassphraseForm {
+            current: self.current.read(cx).value().to_string(),
+            new: self.new.read(cx).value().to_string(),
+            repeat: self.repeat.read(cx).value().to_string(),
+        }
+    }
+
     fn new(
         app: WeakEntity<InstanceView>,
         client: Arc<Client>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut masked = |on_enter: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            let input = cx.new(|cx| InputState::new(window, cx).masked(true));
-            cx.subscribe_in(
-                &input,
-                window,
-                move |this: &mut Self, _, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        on_enter(this, window, cx);
-                    }
-                },
-            )
-            .detach();
-            input
-        };
-        let passphrase = Self::change_passphrase;
-        let (current, new, repeat) = (masked(passphrase), masked(passphrase), masked(passphrase));
-        let password = Self::change_password;
+        let mut masked = || cx.new(|cx| InputState::new(window, cx).masked(true));
+        let (current, new, repeat) = (masked(), masked(), masked());
         let password = YourPassword {
-            inputs: [masked(password), masked(password), masked(password)],
+            inputs: [masked(), masked(), masked()],
             changing: false,
-            error: None,
+            checks: Checks::default(),
             changed: false,
         };
+        for (input, f) in [&current, &new, &repeat].into_iter().zip(PASSPHRASE_FIELDS) {
+            watch(
+                input,
+                f,
+                passphrase_checks,
+                Self::change_passphrase,
+                window,
+                cx,
+            );
+        }
+        for (input, f) in password.inputs.iter().zip(users::CHANGE) {
+            watch(input, f, password_checks, Self::change_password, window, cx);
+        }
         SettingsPage {
             app,
             client,
@@ -160,7 +192,7 @@ impl SettingsPage {
             new,
             repeat,
             changing: false,
-            passphrase_error: None,
+            passphrase_checks: Checks::default(),
             passphrase_changed: false,
             password,
             launch_problem: None,
@@ -266,16 +298,22 @@ impl SettingsPage {
         if self.changing {
             return;
         }
-        let form = PassphraseForm {
-            current: self.current.read(cx).value().to_string(),
-            new: self.new.read(cx).value().to_string(),
-            repeat: self.repeat.read(cx).value().to_string(),
-        };
-        let client = self.client.clone();
-        self.changing = true;
-        self.passphrase_error = None;
+        let form = self.passphrase_typed(cx);
+        self.passphrase_checks.submitted();
         self.passphrase_changed = false;
         cx.notify();
+        if let Some((f, _)) = first_wrong(&PASSPHRASE_FIELDS, |f| check_passphrase(f, &form)) {
+            let input = match f {
+                PassphraseField::Current => &self.current,
+                PassphraseField::New => &self.new,
+                PassphraseField::Repeat => &self.repeat,
+            }
+            .clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let client = self.client.clone();
+        self.changing = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move { settings::change_passphrase(&client, &form) })
@@ -293,8 +331,11 @@ impl SettingsPage {
                     input.update(cx, |input, cx| input.set_value("", window, cx));
                 }
                 match result {
-                    Ok(()) => this.passphrase_changed = true,
-                    Err(e) => this.passphrase_error = Some(e),
+                    Ok(()) => {
+                        this.passphrase_changed = true;
+                        this.passphrase_checks = Checks::default();
+                    }
+                    Err(e) => this.passphrase_checks.refused(e.field, e.message),
                 }
                 cx.notify();
             })
@@ -308,16 +349,22 @@ impl SettingsPage {
             return;
         }
         let [current, new, repeat] = self.password.inputs.clone();
-        let form = PasswordForm {
-            current: current.read(cx).value().to_string(),
-            new: new.read(cx).value().to_string(),
-            repeat: repeat.read(cx).value().to_string(),
-        };
-        let client = self.client.clone();
-        self.password.changing = true;
-        self.password.error = None;
+        let form = self.password_typed(cx);
+        self.password.checks.submitted();
         self.password.changed = false;
         cx.notify();
+        if let Some((f, _)) = first_wrong(&users::CHANGE, |f| users::check(f, "", &form)) {
+            let input = match f {
+                users::Field::Current => &current,
+                users::Field::Name | users::Field::New => &new,
+                users::Field::Repeat => &repeat,
+            }
+            .clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let client = self.client.clone();
+        self.password.changing = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move { users::change_password(&client, &form) })
@@ -333,8 +380,11 @@ impl SettingsPage {
                     input.update(cx, |input, cx| input.set_value("", window, cx));
                 }
                 match result {
-                    Ok(()) => this.password.changed = true,
-                    Err(e) => this.password.error = Some(e),
+                    Ok(()) => {
+                        this.password.changed = true;
+                        this.password.checks = Checks::default();
+                    }
+                    Err(e) => this.password.checks.refused(e.field, e.message),
                 }
                 cx.notify();
             })
@@ -344,12 +394,11 @@ impl SettingsPage {
     }
 
     fn your_password(&self, cx: &mut Context<Self>) -> AnyElement {
+        let typed = self.password_typed(cx);
         let error_on = |field| {
             self.password
-                .error
-                .as_ref()
-                .filter(|e| e.field == Some(field))
-                .map(|e| e.message.clone())
+                .checks
+                .error_on(field, || users::check(field, "", &typed))
         };
         let [current, new, repeat] = &self.password.inputs;
         let mut body = v_flex()
@@ -385,11 +434,11 @@ impl SettingsPage {
                 "repeat-password-error",
                 cx,
             ));
-        if let Some(e) = self.password.error.as_ref().filter(|e| e.field.is_none()) {
+        if let Some(why) = self.password.checks.whole() {
             body = body.child(notice(
                 "password-problem",
                 Kind::Problem,
-                e.message.clone(),
+                why.to_owned(),
                 cx,
             ));
         }
@@ -483,11 +532,10 @@ impl SettingsPage {
     }
 
     fn passphrase(&self, cx: &mut Context<Self>) -> AnyElement {
+        let typed = self.passphrase_typed(cx);
         let error_on = |field| {
-            self.passphrase_error
-                .as_ref()
-                .filter(|e| e.field == Some(field))
-                .map(|e| e.message.clone())
+            self.passphrase_checks
+                .error_on(field, || check_passphrase(field, &typed))
         };
         let mut body = v_flex()
             .gap_3()
@@ -522,11 +570,11 @@ impl SettingsPage {
                 "repeat-passphrase-error",
                 cx,
             ));
-        if let Some(e) = self.passphrase_error.as_ref().filter(|e| e.field.is_none()) {
+        if let Some(why) = self.passphrase_checks.whole() {
             body = body.child(notice(
                 "passphrase-problem",
                 Kind::Problem,
-                e.message.clone(),
+                why.to_owned(),
                 cx,
             ));
         }

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
@@ -18,17 +18,23 @@ use gpui_kit::{
 };
 use zenkumo_instance::{Client, ClientError, SignIns};
 
+use crate::form::{Checks, first_wrong};
 use crate::mount::{self, Os, Runner};
 use crate::overview::{self, Loaded, Overview, Room, attention};
 use crate::remember::{KeptInstance, Remembered};
-use crate::sign_in::{Field, FieldError, Given, InstanceAddress, Reached, resume, sign_in};
+use crate::sign_in::{
+    FIELDS, Field, FieldError, Given, InstanceAddress, Reached, check, resume, sign_in,
+};
 use crate::words::{ago, size};
 use notice::{Kind, notice, titled};
+use zenkumo_core::MIN_PASSWORD_CHARS;
 
 mod accounts_page;
 pub mod clickable;
 mod drive_mount;
+mod field;
 pub use drive_mount::{kept_drive, kept_drives};
+use field::{field, hinted, watch};
 mod files_page;
 mod instances;
 pub use instances::ZenkumoApp;
@@ -142,14 +148,63 @@ struct SignInForm {
     /// Given only on a new Instance, to make its Owner.
     setup_code: Entity<InputState>,
     allow_plain_http: bool,
-    error: Option<FieldError>,
+    checks: Checks<Field>,
     busy: bool,
+}
+
+impl SignInForm {
+    /// The address and what is typed, as they stand.
+    fn typed(&self, cx: &App) -> (InstanceAddress, Given) {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        (
+            InstanceAddress {
+                url: text(&self.address).trim().to_owned(),
+                allow_plain_http: self.allow_plain_http,
+            },
+            Given {
+                user: text(&self.user).trim().to_owned(),
+                password: text(&self.password),
+                setup_code: text(&self.setup_code).trim().to_owned(),
+            },
+        )
+    }
+
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        match field {
+            Field::Address => &self.address,
+            Field::User => &self.user,
+            Field::Password => &self.password,
+            Field::SetupCode => &self.setup_code,
+        }
+    }
 }
 
 struct UnlockForm {
     passphrase: Entity<InputState>,
-    error: Option<String>,
+    /// Its one field is `()`.
+    checks: Checks<()>,
     busy: bool,
+}
+
+fn sign_in_checks(view: &mut InstanceView) -> Option<&mut Checks<Field>> {
+    match &mut view.screen {
+        Screen::SignIn(form) => Some(&mut form.checks),
+        _ => None,
+    }
+}
+
+fn unlock_checks(view: &mut InstanceView) -> Option<&mut Checks<()>> {
+    match &mut view.screen {
+        Screen::Unlock(form) => Some(&mut form.checks),
+        _ => None,
+    }
+}
+
+/// What the Passphrase field finds wrong before asking the Instance.
+fn check_passphrase(typed: &str) -> Option<String> {
+    typed
+        .is_empty()
+        .then(|| "Give the drive's Passphrase".to_owned())
 }
 
 struct Main {
@@ -353,13 +408,11 @@ impl InstanceView {
                 .placeholder("Only for a new Instance")
                 .masked(true)
         });
-        for input in [&address, &user, &password, &setup_code] {
-            cx.subscribe_in(input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_sign_in(window, cx);
-                }
-            })
-            .detach();
+        for (input, f) in [&address, &user, &password, &setup_code]
+            .into_iter()
+            .zip(FIELDS)
+        {
+            watch(input, f, sign_in_checks, Self::submit_sign_in, window, cx);
         }
         let focus = match error.as_ref().map(|e| e.field) {
             Some(Field::User) => &user,
@@ -375,6 +428,10 @@ impl InstanceView {
             _ => &address,
         };
         focus.update(cx, |input, cx| input.focus(window, cx));
+        let mut checks = Checks::default();
+        if let Some(e) = error {
+            checks.refused(Some(e.field), e.message);
+        }
         self.polling = None;
         self.screen = Screen::SignIn(SignInForm {
             address,
@@ -382,7 +439,7 @@ impl InstanceView {
             password,
             setup_code,
             allow_plain_http: self.instance.as_ref().is_some_and(|i| i.allow_plain_http),
-            error,
+            checks,
             busy: false,
         });
         cx.notify();
@@ -395,18 +452,16 @@ impl InstanceView {
         if form.busy {
             return;
         }
-        let instance = InstanceAddress {
-            url: form.address.read(cx).value().trim().to_owned(),
-            allow_plain_http: form.allow_plain_http,
-        };
-        let credential = Credential::Typed(Given {
-            user: form.user.read(cx).value().trim().to_owned(),
-            password: form.password.read(cx).value().to_string(),
-            setup_code: form.setup_code.read(cx).value().trim().to_owned(),
-        });
-        form.busy = true;
-        form.error = None;
+        let (instance, given) = form.typed(cx);
+        form.checks.submitted();
         cx.notify();
+        if let Some((field, _)) = first_wrong(&FIELDS, |f| check(f, &instance, &given)) {
+            let input = form.input(field).clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let credential = Credential::Typed(given);
+        form.busy = true;
         Self::reach(instance, credential, window, cx);
     }
 
@@ -475,23 +530,36 @@ impl InstanceView {
         .detach();
     }
 
-    fn show_unlock(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks for the Passphrase; `error` is what the Instance said, about
+    /// the Passphrase (`Some(())`) or about nothing typed.
+    fn show_unlock(
+        &mut self,
+        error: Option<(Option<()>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let passphrase = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Passphrase")
                 .masked(true)
         });
-        cx.subscribe_in(&passphrase, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_unlock(window, cx);
-            }
-        })
-        .detach();
+        watch(
+            &passphrase,
+            (),
+            unlock_checks,
+            Self::submit_unlock,
+            window,
+            cx,
+        );
         passphrase.update(cx, |input, cx| input.focus(window, cx));
+        let mut checks = Checks::default();
+        if let Some((field, why)) = error {
+            checks.refused(field, why);
+        }
         self.polling = None;
         self.screen = Screen::Unlock(UnlockForm {
             passphrase,
-            error,
+            checks,
             busy: false,
         });
         cx.notify();
@@ -505,14 +573,12 @@ impl InstanceView {
             return;
         }
         let passphrase = form.passphrase.read(cx).value().to_string();
-        if passphrase.is_empty() {
-            form.error = Some("Give the drive's Passphrase".into());
-            cx.notify();
+        form.checks.submitted();
+        cx.notify();
+        if check_passphrase(&passphrase).is_some() {
             return;
         }
         form.busy = true;
-        form.error = None;
-        cx.notify();
         let client = client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -521,11 +587,11 @@ impl InstanceView {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => this.show_main(window, cx),
                 Err(ClientError::WrongPassphrase(_)) => this.show_unlock(
-                    Some("That is not this drive's Passphrase".into()),
+                    Some((Some(()), "That is not this drive's Passphrase".into())),
                     window,
                     cx,
                 ),
-                Err(e) => this.show_unlock(Some(e.to_string()), window, cx),
+                Err(e) => this.show_unlock(Some((None, e.to_string())), window, cx),
             })
             .ok();
         })
@@ -707,12 +773,14 @@ impl InstanceView {
     }
 
     fn render_sign_in(&self, form: &SignInForm, cx: &mut Context<Self>) -> AnyElement {
+        let (address, given) = form.typed(cx);
         let error_on = |field| {
-            form.error
-                .as_ref()
-                .filter(|e| e.field == field)
-                .map(|e| e.message.clone())
+            form.checks
+                .error_on(field, || check(field, &address, &given))
         };
+        // Only a new Owner's Password is held to the rule here.
+        let password_hint = (!given.setup_code.is_empty())
+            .then(|| SharedString::from(format!("At least {MIN_PASSWORD_CHARS} characters")));
         let mut card = v_flex()
             .w(px(440.))
             .gap_4()
@@ -735,12 +803,13 @@ impl InstanceView {
                 "user-error",
                 cx,
             ))
-            .child(field(
+            .child(hinted(
                 "Password",
                 Input::new(&form.password)
                     .id("password")
                     .aria_label("Password")
                     .mask_toggle(),
+                password_hint,
                 error_on(Field::Password),
                 "password-error",
                 cx,
@@ -794,7 +863,7 @@ impl InstanceView {
 
     fn render_unlock(&self, form: &UnlockForm, cx: &mut Context<Self>) -> AnyElement {
         let address = self.instance.as_ref().map_or_default(|i| i.url.clone());
-        let card = v_flex()
+        let mut card = v_flex()
             .w(px(400.))
             .gap_4()
             .child(heading("unlock-heading", "The drive is locked"))
@@ -808,27 +877,36 @@ impl InstanceView {
                     .id("passphrase")
                     .aria_label("Passphrase")
                     .mask_toggle(),
-                form.error.clone(),
+                form.checks.error_on((), || {
+                    check_passphrase(&form.passphrase.read(cx).value())
+                }),
                 "passphrase-error",
                 cx,
-            ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        button("unlock")
-                            .primary()
-                            .label("Unlock")
-                            .busy_when(form.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.submit_unlock(window, cx))),
-                    )
-                    .child(
-                        button("sign-out")
-                            .ghost()
-                            .label("Sign out")
-                            .on_click(cx.listener(|this, _, window, cx| this.sign_out(window, cx))),
-                    ),
-            );
+            ));
+        // Not about the Passphrase, such as the Instance out of reach: by
+        // the button.
+        if let Some(why) = form.checks.whole() {
+            card = card.child(notice("unlock-problem", Kind::Problem, why.to_owned(), cx));
+        }
+        card = card.child(
+            h_flex()
+                .gap_2()
+                .child(
+                    button("unlock")
+                        .primary()
+                        .label("Unlock")
+                        .busy_when(form.busy)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.submit_unlock(window, cx)),
+                        ),
+                )
+                .child(
+                    button("sign-out")
+                        .ghost()
+                        .label("Sign out")
+                        .on_click(cx.listener(|this, _, window, cx| this.sign_out(window, cx))),
+                ),
+        );
         centered(card, cx)
     }
 
@@ -1109,37 +1187,6 @@ fn status_text(id: &'static str, text: &'static str, cx: &App) -> impl IntoEleme
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text)
-}
-
-fn field(
-    label: impl Into<SharedString>,
-    input: Input,
-    error: Option<String>,
-    error_id: &'static str,
-    cx: &App,
-) -> impl IntoElement {
-    let mut column = v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(label.into()),
-        )
-        .child(input);
-    if let Some(error) = error {
-        column = column.child(
-            div()
-                .id(error_id)
-                .role(Role::Alert)
-                .test_support()
-                .aria_label(SharedString::from(error.clone()))
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(error),
-        );
-    }
-    column
 }
 
 /// A screen's title, which a screen reader can jump to.
