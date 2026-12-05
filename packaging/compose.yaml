@@ -19,7 +19,7 @@ services:
   # Runs once: makes the Virtual Drive, then exits.
   # On later starts it finds the drive and changes nothing.
   setup:
-    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.3.0}
+    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.4.0}
     # Root, to read the secret file whatever its owner; /data is handed
     # back to the zenkumo user at the end.
     user: root
@@ -40,7 +40,7 @@ services:
     restart: "no"
 
   zenkumo:
-    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.3.0}
+    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.4.0}
     depends_on:
       setup:
         condition: service_completed_successfully
