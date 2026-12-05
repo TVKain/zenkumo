@@ -65,10 +65,10 @@ app=$(app_password "$url" "$token" curl) || fail "making an App Password"
 signed_in account add disk local-dir --path $home/blobs >/dev/null || fail "adding a Storage Account"
 
 step "restarted, it is locked; the Owner unlocks it, and puts and gets a file over WebDAV"
-restarted=$(date '+%Y-%m-%d %H:%M:%S')
 systemctl restart zenkumo
+# Waits on the port: the earlier "Listening on" is often logged in the same second.
 for _ in $(seq 50); do
-  journalctl -u zenkumo --since "$restarted" --no-pager | grep -q "Listening on" && break
+  [ "$(dav "$url/dav/" 2>/dev/null)" = 423 ] && break
   sleep 0.2
 done
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked after a restart"
