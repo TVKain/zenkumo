@@ -190,6 +190,7 @@ if find(lambda n: "don't match" in (n.name or "") + (n.description or ""), "") i
         if n.name == "Show password" and n.getRoleName() == "button":
             n.queryAction().doAction(0)
     screen("Sign in, wrong Password not said, fields shown")
+    subprocess.run(["import", "-window", "root", "desktop-a11y-sign-in.png"], check=False)
 screen("Sign in, wrong Password")
 # A wrong Password holds Sign in back for a moment.
 time.sleep(2.5)

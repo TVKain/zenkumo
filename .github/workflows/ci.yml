@@ -234,6 +234,7 @@ jobs:
             crates/zenkumo-desktop/desktop-a11y.log
             crates/zenkumo-desktop/desktop-a11y-serve.log
             crates/zenkumo-desktop/desktop-a11y-overview.png
+            crates/zenkumo-desktop/desktop-a11y-sign-in.png
             crates/zenkumo-desktop/desktop-a11y-files.png
           if-no-files-found: ignore
 
