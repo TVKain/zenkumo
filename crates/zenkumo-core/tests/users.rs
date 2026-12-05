@@ -2,7 +2,7 @@
 //! Code, and anyone signs in from any machine with their name and Password.
 
 use common::Fixture;
-use zenkumo_core::{Error, LockedDrive, Role, SetupCode};
+use zenkumo_core::{Error, LockedDrive, Role, SetupCode, Weakness};
 
 mod common;
 
@@ -149,13 +149,22 @@ fn a_password_needs_twelve_characters_and_a_name_needs_some() {
     let (_f, mut locked) = locked();
 
     assert!(matches!(
+        locked.make_owner("Khanh", "passwordpassword", "laptop"),
+        Err(Error::WeakPassword(Weakness::Repeated))
+    ));
+    assert!(matches!(
+        locked.make_owner("Khanh", "1qaz2wsx3edc", "laptop"),
+        Err(Error::WeakPassword(Weakness::Common))
+    ));
+
+    assert!(matches!(
         locked.make_owner("Khanh", "elevenchars", "laptop"),
-        Err(Error::PasswordTooShort)
+        Err(Error::WeakPassword(Weakness::TooShort { .. }))
     ));
     // Counted in characters, not bytes.
     assert!(matches!(
         locked.make_owner("Khanh", "ééééééééééé", "laptop"),
-        Err(Error::PasswordTooShort)
+        Err(Error::WeakPassword(Weakness::TooShort { .. }))
     ));
     assert!(matches!(
         locked.make_owner("  ", PASSWORD, "laptop"),
@@ -166,7 +175,7 @@ fn a_password_needs_twelve_characters_and_a_name_needs_some() {
         Err(Error::InvalidName(_))
     ));
     locked
-        .make_owner("Khanh", "éééééééééééé", "laptop")
+        .make_owner("Khanh", "ééééééééééé1", "laptop")
         .unwrap();
 }
 

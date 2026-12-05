@@ -2,7 +2,7 @@
 //! re-encrypted.
 
 use common::Fixture;
-use zenkumo_core::{Drive, Error};
+use zenkumo_core::{Drive, Error, Weakness};
 
 mod common;
 
@@ -119,7 +119,10 @@ fn an_empty_passphrase_is_refused_and_the_old_one_still_works() {
 
     let changed = f.drive.change_passphrase(OLD, "");
 
-    assert!(matches!(changed, Err(Error::EmptyPassphrase)));
+    assert!(matches!(
+        changed,
+        Err(Error::WeakPassphrase(Weakness::TooShort { chars: 0 }))
+    ));
     let (_tmp, home) = close(f);
     Drive::open(&home, OLD).unwrap();
 }
@@ -162,4 +165,20 @@ fn the_old_passphrase_cannot_restore_through_an_account_that_missed_the_change()
         matches!(restored, Err(Error::PassphraseChanged)),
         "the stale snapshot led to the newer one without its Passphrase"
     );
+}
+
+#[test]
+fn a_weak_new_passphrase_is_refused_and_the_old_one_still_opens() {
+    let mut f = Fixture::new(1);
+
+    assert!(matches!(
+        f.drive.change_passphrase(OLD, "short"),
+        Err(Error::WeakPassphrase(Weakness::TooShort { chars: 5 }))
+    ));
+    assert!(matches!(
+        f.drive.change_passphrase(OLD, "aaaaaaaaaaaa"),
+        Err(Error::WeakPassphrase(Weakness::Repeated))
+    ));
+    let (_tmp, home) = close(f);
+    Drive::open(&home, OLD).unwrap();
 }

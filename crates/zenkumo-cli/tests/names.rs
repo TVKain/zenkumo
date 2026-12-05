@@ -285,7 +285,7 @@ fn unlocked_instance(tmp: &TempDir) -> (Instance, String) {
     );
     let app = app_password(tmp);
     let instance = Instance::start(tmp);
-    signed_in(tmp, &instance.url, &token, "pw")
+    signed_in(tmp, &instance.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
@@ -332,7 +332,7 @@ fn a_name_from_the_cli_shows_up_the_same_over_webdav_and_the_other_way_round() {
 
     let app = app_password(&tmp);
     let instance = Instance::start(&tmp);
-    signed_in(&tmp, &instance.url, &token, "pw")
+    signed_in(&tmp, &instance.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();

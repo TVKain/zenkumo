@@ -102,7 +102,7 @@ await() {
 }
 
 # Drives here use a real Passphrase cost, as a user's would.
-export ZENKUMO_PASSPHRASE=pw
+export ZENKUMO_PASSPHRASE=pw-for-the-ci-run
 on() {
   local home=$1
   shift
@@ -116,7 +116,7 @@ new_drive() {
 # its Owner for curl.
 serve() {
   local home=$1 token app
-  printf 'pw\n' > "$work/passphrase"
+  printf 'pw-for-the-ci-run\n' > "$work/passphrase"
   ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE_FILE=$work/passphrase \
     "$zenkumo" serve --listen "127.0.0.1:$port" > "$work/serve.log" 2>&1 &
   instance=$!

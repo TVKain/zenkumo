@@ -17,7 +17,7 @@ port=$3
 host=${4:-127.0.0.1}
 [ "$host" = 127.0.0.1 ] || export ZENKUMO_ALLOW_PLAIN_HTTP=true
 mkdir -p "$work"
-export ZENKUMO_HOME="$work/home" ZENKUMO_PASSPHRASE=pw
+export ZENKUMO_HOME="$work/home" ZENKUMO_PASSPHRASE=pw-for-the-ci-run
 
 "$bin" init --replication-factor 1 >/dev/null
 "$bin" account add disk local-dir --path "$work/blobs" >/dev/null

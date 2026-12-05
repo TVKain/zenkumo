@@ -14,7 +14,7 @@ use zenkumo_core::{Role as UserRole, User};
 use zenkumo_instance::ClientError;
 
 use super::notice::{Kind, notice};
-use super::{InstanceView, Main, Screen, field, muted, unreachable, watch};
+use super::{InstanceView, Main, Screen, field, hinted, muted, unreachable, watch};
 use crate::form::{Checks, first_wrong};
 use crate::users::{self, Field, PasswordForm, RowActions};
 
@@ -494,12 +494,13 @@ fn form_body(form: &UserForm, ids: FormIds, cx: &App) -> AnyElement {
         }
     }
     body = body
-        .child(field(
+        .child(hinted(
             "Password",
             Input::new(&form.new)
                 .id(ids.new)
                 .aria_label("Password")
                 .mask_toggle(),
+            Some((crate::form::secret_hint(&typed.new), ids.new_hint)),
             error_on(Field::New),
             ids.new_error,
             cx,
@@ -531,6 +532,7 @@ struct FormIds {
     name: &'static str,
     new: &'static str,
     new_error: &'static str,
+    new_hint: &'static str,
     repeat: &'static str,
     repeat_error: &'static str,
     confirm: &'static str,
@@ -542,6 +544,7 @@ impl FormIds {
         name: "new-user-name",
         new: "new-user-password",
         new_error: "new-user-password-error",
+        new_hint: "new-user-password-hint",
         repeat: "new-user-repeat",
         repeat_error: "new-user-repeat-error",
         confirm: "confirm-add-user",
@@ -551,6 +554,7 @@ impl FormIds {
         name: "reset-password-name",
         new: "reset-password-new",
         new_error: "reset-password-new-error",
+        new_hint: "reset-password-new-hint",
         repeat: "reset-password-repeat",
         repeat_error: "reset-password-repeat-error",
         confirm: "confirm-reset-password",

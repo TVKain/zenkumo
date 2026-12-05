@@ -1214,14 +1214,18 @@ fn ask_plainly(prompt: &str, what: &str, flag: &str) -> Result<String> {
 /// Asks for a Passphrase twice, unless the environment variable `env`
 /// gives it.
 fn new_passphrase(env: &str) -> Result<String> {
+    let strong = |p: String| match zenkumo_core::weakness(&p) {
+        Some(weakness) => Err(zenkumo_core::Error::WeakPassphrase(weakness).into()),
+        None => Ok(p),
+    };
     if let Ok(p) = std::env::var(env) {
-        return Ok(p);
+        return strong(p);
     }
-    eprintln!("Choose a Passphrase. If you forget it, the drive cannot be recovered.");
-    let first = ask("New Passphrase: ", "a new Passphrase", env)?;
-    if first.is_empty() {
-        bail!("the Passphrase cannot be empty");
-    }
+    eprintln!(
+        "Choose a Passphrase of at least {} characters. If you forget it, the drive cannot be recovered.",
+        zenkumo_core::MIN_SECRET_CHARS
+    );
+    let first = strong(ask("New Passphrase: ", "a new Passphrase", env)?)?;
     if ask("Repeat Passphrase: ", "a new Passphrase", env)? != first {
         bail!("the Passphrases do not match");
     }
@@ -1235,6 +1239,9 @@ fn new_password(env: &str) -> Result<String> {
         return Ok(p);
     }
     let first = ask("New Password: ", "a new Password", env)?;
+    if let Some(weakness) = zenkumo_core::weakness(&first) {
+        return Err(zenkumo_core::Error::WeakPassword(weakness).into());
+    }
     if ask("Repeat Password: ", "a new Password", env)? != first {
         bail!("the Passwords do not match");
     }

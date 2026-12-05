@@ -12,6 +12,7 @@ mod home_lock;
 mod owner_marker;
 mod path;
 pub mod provider;
+mod secret;
 mod size;
 mod snapshot;
 #[cfg(feature = "test-providers")]
@@ -27,8 +28,8 @@ pub use drive::pinned::PinnedFile;
 pub use drive::put::PutInProgress;
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
 pub use drive::users::{
-    Act, AppPassword, AppPasswordSecret, AppPasswordUser, LockedDrive, MIN_PASSWORD_CHARS,
-    NewAppPassword, Role, SetupCode, SignIn, SignInSecret, SignedIn, User,
+    Act, AppPassword, AppPasswordSecret, AppPasswordUser, LockedDrive, NewAppPassword, Role,
+    SetupCode, SignIn, SignInSecret, SignedIn, User,
 };
 pub use drive::{
     CHUNK_SIZE, Drive, Entry, InitOptions, InvalidReplicationFactor, LastScrub, Removal,
@@ -39,4 +40,5 @@ pub use home_lock::{LocalWriteLock, ServingLock};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;
 pub use provider::{BotToken, Login};
+pub use secret::{MIN_SECRET_CHARS, Weakness, weakness};
 pub use size::parse_size;

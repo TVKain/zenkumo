@@ -27,7 +27,6 @@ use crate::sign_in::{
 };
 use crate::words::{ago, size};
 use notice::{Kind, notice, titled};
-use zenkumo_core::MIN_PASSWORD_CHARS;
 
 mod accounts_page;
 pub mod clickable;
@@ -787,7 +786,7 @@ impl InstanceView {
         };
         // Only a new Owner's Password is held to the rule here.
         let password_hint = (!given.setup_code.is_empty())
-            .then(|| SharedString::from(format!("At least {MIN_PASSWORD_CHARS} characters")));
+            .then(|| (crate::form::secret_hint(&given.password), "password-hint"));
         let mut card = v_flex()
             .w(px(440.))
             .gap_4()

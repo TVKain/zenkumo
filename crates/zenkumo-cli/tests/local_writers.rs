@@ -15,7 +15,7 @@ const BIG: usize = 20 * 1024 * 1024;
 fn on_the_box(tmp: &TempDir, discord: &FakeDiscord) -> Process {
     let mut cmd = Process::new(common::zenkumo_bin());
     cmd.env("ZENKUMO_HOME", tmp.path().join("home"))
-        .env("ZENKUMO_PASSPHRASE", "pw")
+        .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .env("ZENKUMO_DISCORD_TOKEN", TOKEN)
         .env("ZENKUMO_DISCORD_API", discord.api())
         .current_dir(tmp.path());

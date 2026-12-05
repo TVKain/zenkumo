@@ -5,9 +5,6 @@
 use zenkumo_core::{Role, User};
 use zenkumo_instance::{AppPassword, Client, ClientError};
 
-/// How short a Password the Instance refuses.
-const SHORTEST: usize = 12;
-
 /// Every User, and the name of the one signed in here.
 #[derive(Debug, Clone)]
 pub struct Users {
@@ -115,8 +112,7 @@ pub fn check(field: Field, name: &str, form: &PasswordForm) -> Option<String> {
             .current
             .is_empty()
             .then(|| "Give the Password you have now".to_owned()),
-        Field::New => (form.new.chars().count() < SHORTEST)
-            .then(|| format!("A Password needs at least {SHORTEST} characters")),
+        Field::New => crate::form::new_secret(&form.new, "Choose a Password"),
         Field::Repeat => (form.repeat != form.new).then(|| "The two Passwords differ".to_owned()),
     }
 }

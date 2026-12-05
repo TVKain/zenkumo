@@ -16,19 +16,19 @@ fn a_locked_instance_serves_nothing_until_a_user_unlocks_it() {
     let instance = Instance::start(&tmp);
     let device = |passphrase| signed_in(&tmp, &instance.url, &token, passphrase);
 
-    device("pw")
+    device("pw for the tests")
         .arg("status")
         .assert()
         .failure()
         .stderr(contains("the Instance is locked"));
 
-    device("pw")
+    device("pw for the tests")
         .arg("unlock")
         .assert()
         .success()
         .stdout(contains("Unlocked"));
 
-    device("pw")
+    device("pw for the tests")
         .arg("status")
         .assert()
         .success()
@@ -49,12 +49,12 @@ fn unlocking_needs_the_right_passphrase_and_repeated_guesses_are_slowed() {
         .failure()
         .stderr(contains("wrong Passphrase"));
     // Even the right Passphrase must wait out the delay a wrong guess earned.
-    device("pw")
+    device("pw for the tests")
         .arg("unlock")
         .assert()
         .failure()
         .stderr(contains("too many unlock attempts"));
-    device("pw")
+    device("pw for the tests")
         .arg("status")
         .assert()
         .failure()
@@ -67,7 +67,7 @@ fn a_machine_that_never_signed_in_is_refused_even_with_the_passphrase() {
     let _token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
     let stranger = |cmd: &str| {
-        signed_in(&tmp, &instance.url, "made-up", "pw")
+        signed_in(&tmp, &instance.url, "made-up", "pw for the tests")
             .arg(cmd)
             .assert()
             .failure()
@@ -83,14 +83,14 @@ fn a_restarted_instance_is_locked_again() {
     let tmp = TempDir::new().unwrap();
     let token = drive_with_an_owner(&tmp);
     let first = Instance::start(&tmp);
-    signed_in(&tmp, &first.url, &token, "pw")
+    signed_in(&tmp, &first.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
     drop(first);
 
     let second = Instance::start(&tmp);
-    signed_in(&tmp, &second.url, &token, "pw")
+    signed_in(&tmp, &second.url, &token, "pw for the tests")
         .arg("status")
         .assert()
         .failure()
@@ -124,7 +124,7 @@ fn a_password_reset_on_the_box_signs_the_user_out_everywhere() {
         .stderr(contains("at least 12 characters"));
 
     let instance = Instance::start(&tmp);
-    signed_in(&tmp, &instance.url, &laptop, "pw")
+    signed_in(&tmp, &instance.url, &laptop, "pw for the tests")
         .arg("unlock")
         .assert()
         .failure()
@@ -139,7 +139,7 @@ fn a_password_reset_on_the_box_signs_the_user_out_everywhere() {
         },
     )
     .unwrap();
-    signed_in(&tmp, &instance.url, fresh.expose(), "pw")
+    signed_in(&tmp, &instance.url, fresh.expose(), "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
@@ -191,10 +191,15 @@ fn the_instance_serves_plain_http_beyond_localhost_only_when_told_to() {
 
     let instance = Instance::start_with(&tmp, &["--listen", "0.0.0.0:0", "--allow-plain-http"]);
     let port = instance.url.rsplit(':').next().unwrap();
-    signed_in(&tmp, &format!("http://127.0.0.1:{port}"), &token, "pw")
-        .arg("unlock")
-        .assert()
-        .success();
+    signed_in(
+        &tmp,
+        &format!("http://127.0.0.1:{port}"),
+        &token,
+        "pw for the tests",
+    )
+    .arg("unlock")
+    .assert()
+    .success();
 }
 
 #[test]
@@ -224,7 +229,7 @@ fn plain_http_is_allowed_from_the_environment_as_a_yes_or_no_is_usually_written(
 fn with_a_passphrase_file_the_instance_starts_unlocked_and_warns() {
     let tmp = TempDir::new().unwrap();
     let token = drive_with_an_owner(&tmp);
-    std::fs::write(tmp.path().join("passphrase"), "pw\n").unwrap();
+    std::fs::write(tmp.path().join("passphrase"), "pw for the tests\n").unwrap();
     let instance = Instance::start_with(
         &tmp,
         &["--listen", "127.0.0.1:0", "--passphrase-file", "passphrase"],

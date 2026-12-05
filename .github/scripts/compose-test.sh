@@ -25,7 +25,7 @@ project=zenkumo-compose-test-$RANDOM
 cp "$compose" "$work/compose.yaml"
 cd "$work"
 # Step 1 of the file's own instructions.
-printf '%s' 'pw' > passphrase.txt && chmod 600 passphrase.txt
+printf '%s' 'pw-for-the-ci-run' > passphrase.txt && chmod 600 passphrase.txt
 
 dc() { ZENKUMO_IMAGE=$image ZENKUMO_PORT=$port docker compose -p "$project" "$@"; }
 cleanup() {
@@ -38,7 +38,7 @@ step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; dc logs >&2 || true; exit 1; }
 # The CLI on the Owner's machine; --print-token keeps the keychain out of it.
 cli() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_PASSPHRASE=pw \
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_PASSPHRASE=pw-for-the-ci-run \
     HOME="$(mktemp -d)" "$zenkumo" "$@"
 }
 signed_in() { ZENKUMO_TOKEN="$token" cli "$@"; }

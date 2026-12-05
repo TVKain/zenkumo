@@ -17,7 +17,12 @@ fn zenkumo(tmp: &TempDir, passphrase: &str) -> Command {
 fn init_put_ls_get_mv_rm_end_to_end() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello from disk").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
 
     ok(&["init", "--replication-factor", "1"]);
     ok(&["account", "add", "disk", "local-dir", "--path", "blobs"]);
@@ -39,7 +44,12 @@ fn init_put_ls_get_mv_rm_end_to_end() {
 fn a_folder_account_given_no_path_is_kept_in_the_instances_home() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
 
     ok(&["init", "--replication-factor", "1"]);
     ok(&["account", "add", "disk", "local-dir"]);
@@ -54,7 +64,7 @@ fn a_folder_account_given_no_path_is_kept_in_the_instances_home() {
 #[test]
 fn wrong_passphrase_fails_with_a_clear_message() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "right")
+    zenkumo(&tmp, "the right passphrase")
         .args(["init", "--replication-factor", "1"])
         .assert()
         .success();
@@ -69,12 +79,12 @@ fn wrong_passphrase_fails_with_a_clear_message() {
 #[test]
 fn getting_a_missing_file_fails_without_creating_the_output() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "pw")
+    zenkumo(&tmp, "pw for the tests")
         .args(["init", "--replication-factor", "1"])
         .assert()
         .success();
 
-    zenkumo(&tmp, "pw")
+    zenkumo(&tmp, "pw for the tests")
         .args(["get", "/nope", "out.txt"])
         .assert()
         .failure()
@@ -86,8 +96,18 @@ fn getting_a_missing_file_fails_without_creating_the_output() {
 fn storage_accounts_can_be_added_listed_edited_and_removed() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
-    let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
+    let fails = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .failure()
+    };
 
     ok(&["init", "--replication-factor", "1"]);
     fails(&["put", "hello.txt", "/hello.txt"])
@@ -159,7 +179,7 @@ fn storage_accounts_can_be_added_listed_edited_and_removed() {
 fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
     let tmp = TempDir::new().unwrap();
     let as_home = |home: &str| {
-        let mut cmd = zenkumo(&tmp, "pw");
+        let mut cmd = zenkumo(&tmp, "pw for the tests");
         cmd.env("ZENKUMO_HOME", tmp.path().join(home));
         cmd
     };
@@ -196,8 +216,18 @@ fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
 fn the_replication_factor_defaults_to_two_and_can_be_changed() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("f.txt"), "replicated").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
-    let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
+    let fails = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .failure()
+    };
 
     ok(&["init"]);
     ok(&["config", "replication-factor"]).stdout("2\n");
@@ -215,7 +245,12 @@ fn the_replication_factor_defaults_to_two_and_can_be_changed() {
 fn a_full_account_shows_as_full_and_gets_no_new_replicas() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
 
     ok(&["init", "--replication-factor", "1"]);
     // A cap smaller than one Chunk: Full from the start.
@@ -241,8 +276,18 @@ fn a_full_account_shows_as_full_and_gets_no_new_replicas() {
 fn lost_accounts_scrub_and_repair_report_under_replicated_files() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
-    let fails = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().failure();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
+    let fails = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .failure()
+    };
 
     ok(&["init"]);
     for name in ["a", "b", "c"] {
@@ -276,7 +321,12 @@ fn lost_accounts_scrub_and_repair_report_under_replicated_files() {
 fn removing_an_account_drains_it_unless_forced() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
 
     ok(&["init"]);
     for name in ["a", "b", "c"] {
@@ -295,7 +345,12 @@ fn removing_an_account_drains_it_unless_forced() {
 fn a_lost_catalog_is_restored_from_one_storage_account() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "pw").args(args).assert().success();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .args(args)
+            .assert()
+            .success()
+    };
 
     ok(&["init", "--replication-factor", "1"]);
     ok(&["account", "add", "a", "local-dir", "--path", "a"]);
@@ -323,30 +378,35 @@ fn a_lost_catalog_is_restored_from_one_storage_account() {
 fn passphrase_change_relocks_the_drive_and_its_snapshots() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
-    let ok = |args: &[&str]| zenkumo(&tmp, "old").args(args).assert().success();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "the old passphrase")
+            .args(args)
+            .assert()
+            .success()
+    };
     ok(&["init", "--replication-factor", "1"]);
     ok(&["account", "add", "a", "local-dir", "--path", "a"]);
     ok(&["put", "hello.txt", "/hello.txt"]);
 
-    zenkumo(&tmp, "old")
-        .env("ZENKUMO_NEW_PASSPHRASE", "new")
+    zenkumo(&tmp, "the old passphrase")
+        .env("ZENKUMO_NEW_PASSPHRASE", "the new passphrase")
         .args(["passphrase", "change"])
         .assert()
         .success()
         .stdout(contains("Changed the Passphrase"));
 
-    zenkumo(&tmp, "old")
+    zenkumo(&tmp, "the old passphrase")
         .args(["ls", "/"])
         .assert()
         .failure()
         .stderr(contains("wrong Passphrase"));
-    zenkumo(&tmp, "new")
+    zenkumo(&tmp, "the new passphrase")
         .args(["get", "/hello.txt", "-"])
         .assert()
         .success()
         .stdout("hello");
     std::fs::remove_dir_all(tmp.path().join("home")).unwrap();
-    zenkumo(&tmp, "new")
+    zenkumo(&tmp, "the new passphrase")
         .args(["restore", "local-dir", "--path", "a"])
         .assert()
         .success();
@@ -364,7 +424,7 @@ fn a_discord_storage_account_stores_files_and_restores_the_drive() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
     let ok = |args: &[&str]| {
-        zenkumo(&tmp, "pw")
+        zenkumo(&tmp, "pw for the tests")
             .env("ZENKUMO_DISCORD_TOKEN", TOKEN)
             .env("ZENKUMO_DISCORD_API", discord.api())
             .args(args)
@@ -386,12 +446,32 @@ fn a_discord_storage_account_stores_files_and_restores_the_drive() {
 #[test]
 fn a_discord_account_needs_a_channel() {
     let tmp = TempDir::new().unwrap();
-    zenkumo(&tmp, "pw").args(["init"]).assert().success();
+    zenkumo(&tmp, "pw for the tests")
+        .args(["init"])
+        .assert()
+        .success();
 
-    zenkumo(&tmp, "pw")
+    zenkumo(&tmp, "pw for the tests")
         .env("ZENKUMO_DISCORD_TOKEN", "t")
         .args(["account", "add", "d", "discord"])
         .assert()
         .failure()
         .stderr(contains("discord needs --channel"));
+}
+
+#[test]
+fn a_weak_passphrase_is_refused_before_a_drive_is_made() {
+    let tmp = TempDir::new().unwrap();
+    for (passphrase, said) in [
+        ("short", "at least 12 characters"),
+        ("passwordpassword", "repeats itself"),
+        ("1qaz2wsx3edc", "too common"),
+    ] {
+        zenkumo(&tmp, passphrase)
+            .args(["init", "--replication-factor", "1"])
+            .assert()
+            .failure()
+            .stderr(contains(said));
+    }
+    assert!(!tmp.path().join("home").exists(), "no drive was made");
 }

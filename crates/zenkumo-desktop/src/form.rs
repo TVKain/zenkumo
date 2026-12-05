@@ -78,6 +78,27 @@ impl<F: Copy + PartialEq> Checks<F> {
     }
 }
 
+/// What is wrong with a new Password or Passphrase as typed (#240): what
+/// to give when it is `empty`, or else its hint while it won't be
+/// accepted. The Instance holds it to the same rule.
+#[must_use]
+pub fn new_secret(secret: &str, empty: &str) -> Option<String> {
+    if secret.is_empty() {
+        return Some(empty.to_owned());
+    }
+    zenkumo_core::weakness(secret).map(zenkumo_core::Weakness::hint)
+}
+
+/// The hint under a new Password or Passphrase as it is typed (#240):
+/// "7 of 12 characters", until it will be accepted.
+#[must_use]
+pub fn secret_hint(secret: &str) -> String {
+    zenkumo_core::weakness(secret).map_or_else(
+        || "Will be accepted".to_owned(),
+        zenkumo_core::Weakness::hint,
+    )
+}
+
 /// The first of `fields`, in order, that `check` finds wrong, with why.
 pub fn first_wrong<F: Copy>(
     fields: &[F],
@@ -142,6 +163,22 @@ mod tests {
         assert_eq!(checks.error_on(F::A, || None), None);
         checks.submitted();
         assert_eq!(checks.whole(), None);
+    }
+
+    #[test]
+    fn a_new_secret_says_how_far_it_is_from_being_accepted() {
+        assert_eq!(new_secret("", "Choose one"), Some("Choose one".into()));
+        assert_eq!(
+            new_secret("short", "Choose one"),
+            Some("5 of 12 characters".into())
+        );
+        assert_eq!(
+            new_secret("passwordpassword", "Choose one"),
+            Some("Repeats itself: pick something else".into())
+        );
+        assert_eq!(new_secret("correct horse battery", "Choose one"), None);
+        assert_eq!(secret_hint(""), "0 of 12 characters");
+        assert_eq!(secret_hint("correct horse battery"), "Will be accepted");
     }
 
     #[test]

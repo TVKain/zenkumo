@@ -31,7 +31,7 @@ trap cleanup EXIT
 
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; [ -n "$(docker ps -aq -f name="^$name$")" ] && docker logs "$name" 2>&1 | tail -40 >&2; exit 1; }
-on_the_box() { docker run --rm -e ZENKUMO_PASSPHRASE=pw -v "$volume:/data" "$image" "$@"; }
+on_the_box() { docker run --rm -e ZENKUMO_PASSPHRASE=pw-for-the-ci-run -v "$volume:/data" "$image" "$@"; }
 
 step "an unlocked Instance with its Owner signed in"
 on_the_box init --replication-factor 1 >/dev/null
@@ -43,7 +43,7 @@ for _ in $(seq 50); do
 done
 token=$(make_owner "$url" docker logs "$name") || fail "making the Owner"
 app=$(app_password "$url" "$token" "WebDAV clients") || fail "making an App Password"
-env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw-for-the-ci-run \
   HOME="$work" "$zenkumo" unlock >/dev/null || fail "unlock"
 
 step "rclone copies a tree in, lists it, syncs a change and copies it out"

@@ -35,14 +35,19 @@ fn an_instance_that_is_not_running_is_reported_at_once() {
         .local_addr()
         .unwrap()
         .port();
-    signed_in(&tmp, &format!("http://127.0.0.1:{port}"), "token", "pw")
-        .arg("status")
-        .timeout(Duration::from_secs(20))
-        .assert()
-        .failure()
-        .stderr(contains(
-            "nothing is listening there; is the Instance running?",
-        ));
+    signed_in(
+        &tmp,
+        &format!("http://127.0.0.1:{port}"),
+        "token",
+        "pw for the tests",
+    )
+    .arg("status")
+    .timeout(Duration::from_secs(20))
+    .assert()
+    .failure()
+    .stderr(contains(
+        "nothing is listening there; is the Instance running?",
+    ));
 }
 
 #[test]
@@ -65,7 +70,7 @@ fn a_server_that_is_not_an_instance_is_reported_as_the_wrong_url() {
             .unwrap();
         }
     });
-    signed_in(&tmp, &url, "token", "pw")
+    signed_in(&tmp, &url, "token", "pw for the tests")
         .arg("status")
         .timeout(Duration::from_secs(20))
         .assert()
