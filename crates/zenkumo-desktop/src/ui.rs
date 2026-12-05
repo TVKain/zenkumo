@@ -10,7 +10,7 @@ use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyBinding,
     ParentElement, Render, Role, SharedString, Styled, Task, TestSupportExt, WeakEntity, Window,
@@ -74,7 +74,10 @@ gpui_kit::actions!(
         /// Show the Users page.
         GoToUsers,
         /// Show the Settings page.
-        GoToSettings
+        GoToSettings,
+        /// Stop adding an Instance and go back to the one it was added
+        /// from.
+        BackFromAdding
     ]
 );
 
@@ -89,9 +92,13 @@ fn bind_page_keys(cx: &mut App) {
         KeyBinding::new(four, GoToSignIns, None),
         KeyBinding::new(five, GoToUsers, None),
         KeyBinding::new(six, GoToSettings, None),
+        KeyBinding::new("escape", BackFromAdding, Some(ADDING)),
     ]);
     files_page::bind_keys(cx);
 }
+
+/// The key context of the sign-in form for an Instance being added.
+const ADDING: &str = "AddingInstance";
 
 /// The keys to the six pages, in sidebar order.
 pub const PAGE_KEYS: [&str; 6] = if cfg!(target_os = "macos") {
@@ -842,9 +849,6 @@ impl InstanceView {
                 cx,
             ));
         }
-        if let Some(others) = instances::others_on_sign_in(self, cx) {
-            card = card.child(others);
-        }
         if let Some(why) = &self.remembered.no_keychain {
             card = card.child(muted(
                 format!("This computer has no keychain to keep its Sign-in in ({why}), so you will sign in again at each launch."),
@@ -858,7 +862,25 @@ impl InstanceView {
                 .busy_when(form.busy)
                 .on_click(cx.listener(|this, _, window, cx| this.submit_sign_in(window, cx))),
         );
-        centered(card, cx)
+        let Some(back_to) = instances::back_from_adding(self, cx) else {
+            return centered(card, cx);
+        };
+        div()
+            .size_full()
+            .relative()
+            .child(centered(card, cx))
+            .child(
+                div().absolute().top_4().left_4().child(
+                    button("back-from-adding")
+                        .ghost()
+                        .small()
+                        .label(format!("\u{2190} Back to {back_to}"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            instances::go_back_from_adding(this, window, cx);
+                        })),
+                ),
+            )
+            .into_any_element()
     }
 
     fn render_unlock(&self, form: &UnlockForm, cx: &mut Context<Self>) -> AnyElement {
@@ -1022,9 +1044,17 @@ impl Render for InstanceView {
             Screen::Unlock(form) => self.render_unlock(form, cx),
             Screen::Main(main) => self.render_main(main, cx),
         };
+        let adding = matches!(self.screen, Screen::SignIn(_)) && self.kept().is_none();
         div()
             .size_full()
             .track_focus(&self.focus)
+            .when(adding, |root| {
+                root.key_context(ADDING).on_action(cx.listener(
+                    |this, _: &BackFromAdding, window, cx| {
+                        instances::go_back_from_adding(this, window, cx);
+                    },
+                ))
+            })
             .on_action(cx.listener(|this, _: &GoToFiles, window, cx| {
                 this.go_to(Page::Files, window, cx);
             }))

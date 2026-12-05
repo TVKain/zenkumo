@@ -9,8 +9,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{ActiveTheme, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, AppContext, Context, Entity, EntityId, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
 };
 
 use super::clickable::button;
@@ -25,6 +25,8 @@ pub struct ZenkumoApp {
     remembered: Rc<Remembered>,
     views: Vec<Entity<InstanceView>>,
     active: usize,
+    /// The view "Add an Instance" was chosen from, to go back to.
+    came_from: Option<EntityId>,
     config: ViewConfig,
     /// Set once the window is to close when the transfers have stopped.
     closing: bool,
@@ -55,6 +57,7 @@ impl ZenkumoApp {
             remembered,
             views: Vec::new(),
             active: 0,
+            came_from: None,
             config: ViewConfig::default(),
             closing: false,
             observing: Vec::new(),
@@ -155,23 +158,38 @@ impl ZenkumoApp {
     pub(super) fn add_instance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // One sign-in form for a new Instance is enough.
         let unsaved = self.views.iter().position(|v| v.read(cx).kept().is_none());
+        let from = self.views.get(self.active).map(Entity::entity_id);
         let index = unsaved.unwrap_or_else(|| self.add_view(None, window, cx));
+        if from != self.views.get(index).map(Entity::entity_id) {
+            self.came_from = from;
+        }
         self.switch_to(index, window, cx);
     }
 
-    /// Drops the new Instance's sign-in form at `index`, back to the
-    /// others.
-    pub(super) fn cancel_adding(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.views.len() < 2 || self.views.get(index).is_none() {
+    /// Where going back from the view `from` leads: the view it was added
+    /// from, or else the first other.
+    fn back_to(&self, from: EntityId) -> Option<usize> {
+        let others = |v: &&Entity<InstanceView>| v.entity_id() != from;
+        self.came_from
+            .and_then(|id| self.views.iter().position(|v| v.entity_id() == id))
+            .filter(|&i| self.views[i].entity_id() != from)
+            .or_else(|| self.views.iter().position(|v| others(&v)))
+    }
+
+    /// Drops the new Instance's sign-in form `from` and shows the one it
+    /// was added from.
+    fn go_back_from(&mut self, from: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(mine), Some(to)) = (
+            self.views.iter().position(|v| v.entity_id() == from),
+            self.back_to(from),
+        ) else {
             return;
+        };
+        let to = self.views[to].clone();
+        self.remove(mine);
+        if let Some(index) = self.views.iter().position(|v| *v == to) {
+            self.switch_to(index, window, cx);
         }
-        self.remove(index);
-        self.switch_to(self.active.min(self.views.len() - 1), window, cx);
     }
 
     fn remove(&mut self, index: usize) {
@@ -426,56 +444,30 @@ pub(super) fn switcher(me: &InstanceView, cx: &mut Context<InstanceView>) -> Any
     .into_any_element()
 }
 
-/// On the sign-in form, while other Instances are signed in to: the way
-/// back to them.
-pub(super) fn others_on_sign_in(
-    me: &InstanceView,
-    cx: &mut Context<InstanceView>,
-) -> Option<AnyElement> {
-    let (shell, _, labels) = listed(me, cx)?;
-    if labels.len() < 2 {
+/// While adding an Instance, with another to go back to: that one's
+/// name, the one "Add an Instance" was chosen from if still there.
+pub(super) fn back_from_adding(me: &InstanceView, cx: &Context<InstanceView>) -> Option<String> {
+    if me.kept().is_some() {
         return None;
     }
-    let mine = shell
-        .upgrade()?
-        .read(cx)
-        .views
-        .iter()
-        .position(|v| v.entity_id() == cx.entity_id())?;
-    let mut others = h_flex()
-        .gap_2()
-        .flex_wrap()
-        .child(muted("Or go back to", cx));
-    for (index, label) in labels.into_iter().enumerate().filter(|(i, _)| *i != mine) {
-        let shell = shell.clone();
-        others = others.child(
-            button(SharedString::from(format!("back-to-instance-{index}")))
-                .outline()
-                .small()
-                .label(label)
-                .on_click(move |_, window, cx| {
-                    shell
-                        .update(cx, |shell, cx| {
-                            if me_unsaved(shell, mine, cx) {
-                                shell.cancel_adding(mine, window, cx);
-                                // The list closed up behind the one dropped.
-                                let to = if index > mine { index - 1 } else { index };
-                                shell.switch_to(to, window, cx);
-                            } else {
-                                shell.switch_to(index, window, cx);
-                            }
-                        })
-                        .ok();
-                }),
-        );
-    }
-    Some(others.into_any_element())
+    let shell = me.shell.upgrade()?;
+    let shell = shell.read(cx);
+    let to = shell.back_to(cx.entity_id())?;
+    Some(shell.views[to].read(cx).label())
 }
 
-/// Whether the view at `index` is a new Instance not yet signed in to.
-fn me_unsaved(shell: &ZenkumoApp, index: usize, cx: &Context<ZenkumoApp>) -> bool {
-    shell
-        .views
-        .get(index)
-        .is_some_and(|v| v.read(cx).kept().is_none())
+/// Drops `me`, the new Instance's sign-in form, and shows the one it was
+/// added from.
+pub(super) fn go_back_from_adding(
+    me: &InstanceView,
+    window: &mut Window,
+    cx: &mut Context<InstanceView>,
+) {
+    if me.kept().is_some() {
+        return;
+    }
+    let mine = cx.entity_id();
+    me.shell
+        .update(cx, |shell, cx| shell.go_back_from(mine, window, cx))
+        .ok();
 }

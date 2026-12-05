@@ -2220,12 +2220,36 @@ async fn adding_an_instance_can_go_back_to_the_others(cx: &mut TestAppContext) {
     wait_for_id(cx, window, "files").await;
 
     click(cx, window, "add-instance");
-    wait_for_id(cx, window, "back-to-instance-0").await;
-    click(cx, window, "back-to-instance-0");
+    wait_for_id(cx, window, "back-from-adding").await;
+    assert!(label(cx, window, "back-from-adding").starts_with("\u{2190} Back to "));
+    click(cx, window, "back-from-adding");
 
     wait_for_id(cx, window, "files").await;
     assert!(exists(cx, window, "instance-0"));
     assert!(!exists(cx, window, "instance-1"), "the new one was dropped");
+}
+
+#[gpui_kit::test]
+async fn escape_goes_back_from_adding_an_instance(cx: &mut TestAppContext) {
+    let home = instance(true);
+    let window = open(cx, remembered(&home, true));
+    wait_for_id(cx, window, "files").await;
+
+    click(cx, window, "add-instance");
+    wait_for_id(cx, window, "address").await;
+    type_into(cx, window, "address", "https://example.org");
+    press(cx, window, "escape");
+
+    wait_for_id(cx, window, "files").await;
+    assert!(!exists(cx, window, "instance-1"), "the new one was dropped");
+}
+
+#[gpui_kit::test]
+async fn the_first_sign_in_has_nothing_to_go_back_to(cx: &mut TestAppContext) {
+    let home = instance(true);
+    let window = open(cx, remembered(&home, false));
+    wait_for_id(cx, window, "address").await;
+    assert!(!exists(cx, window, "back-from-adding"));
 }
 
 #[gpui_kit::test]
