@@ -23,10 +23,9 @@ use zenkumo_instance::admin::Account;
 use zenkumo_instance::{Client, Upkeep, UpkeepJob};
 
 use super::notice::{Kind, notice};
-use super::{InstanceView, Main, field, muted, unreachable};
-use crate::accounts::{
-    self, AccountForm, Field, FormError, Provider, force_remove, mark_lost, names_match,
-};
+use super::{InstanceView, Main, field, muted, unreachable, watch};
+use crate::accounts::{self, AccountForm, Field, Provider, force_remove, mark_lost, names_match};
+use crate::form::{Checks, first_wrong};
 use crate::upkeep::how_far;
 use crate::words::size;
 
@@ -500,8 +499,16 @@ struct AccountDialog {
     bot_token: Entity<InputState>,
     channel: Entity<InputState>,
     cap: Entity<InputState>,
-    error: Option<FormError>,
+    checks: Checks<Field>,
     busy: bool,
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "watch takes one shape of finder; some forms close"
+)]
+fn account_checks(dialog: &mut AccountDialog) -> Option<&mut Checks<Field>> {
+    Some(&mut dialog.checks)
 }
 
 impl AccountDialog {
@@ -515,19 +522,12 @@ impl AccountDialog {
         let start = editing.as_ref().map_or_default(AccountForm::editing);
         let mut input = |value: &str, placeholder: &str, masked: bool| {
             let (value, placeholder) = (value.to_owned(), placeholder.to_owned());
-            let input = cx.new(|cx| {
+            cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(placeholder)
                     .masked(masked)
                     .default_value(value)
-            });
-            cx.subscribe_in(&input, window, |this: &mut Self, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.save(window, cx);
-                }
             })
-            .detach();
-            input
         };
         let dialog = AccountDialog {
             name: input(&start.name, "e.g. backup-disk", false),
@@ -538,9 +538,12 @@ impl AccountDialog {
             app,
             client,
             editing,
-            error: None,
+            checks: Checks::default(),
             busy: false,
         };
+        for f in AccountForm::FIELDS {
+            watch(dialog.input(f), f, account_checks, Self::save, window, cx);
+        }
         dialog.name.update(cx, |input, cx| input.focus(window, cx));
         dialog
     }
@@ -561,13 +564,18 @@ impl AccountDialog {
             return;
         }
         let form = self.form(cx);
+        self.checks.submitted();
+        cx.notify();
+        if let Some((f, _)) = first_wrong(&AccountForm::FIELDS, |f| form.check(f)) {
+            let input = self.input(f).clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
         let (client, current) = (
             self.client.clone(),
             self.editing.as_ref().map(|a| a.name.clone()),
         );
         self.busy = true;
-        self.error = None;
-        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -586,7 +594,7 @@ impl AccountDialog {
                             .update(cx, |app, cx| app.load_overview(window, cx))
                             .ok();
                     }
-                    Err(e) => this.error = Some(e),
+                    Err(e) => this.checks.refused(e.field, e.message),
                 }
                 cx.notify();
             })
@@ -595,11 +603,18 @@ impl AccountDialog {
         .detach();
     }
 
-    fn error_on(&self, field: Field) -> Option<String> {
-        self.error
-            .as_ref()
-            .filter(|e| e.field == Some(field))
-            .map(|e| e.message.clone())
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        match field {
+            Field::Name => &self.name,
+            Field::BotToken => &self.bot_token,
+            Field::Channel => &self.channel,
+            Field::Cap => &self.cap,
+        }
+    }
+
+    fn error_on(&self, field: Field, cx: &App) -> Option<String> {
+        let form = self.form(cx);
+        self.checks.error_on(field, || form.check(field))
     }
 
     /// The fields for the Provider's login.
@@ -635,7 +650,7 @@ impl AccountDialog {
                                 .id("account-bot-token")
                                 .aria_label("Bot token")
                                 .mask_toggle(),
-                            self.error_on(Field::BotToken),
+                            self.error_on(Field::BotToken, cx),
                             "account-bot-token-error",
                             cx,
                         ))
@@ -652,7 +667,7 @@ impl AccountDialog {
                             Input::new(&self.channel)
                                 .id("account-channel")
                                 .aria_label("Channel ID"),
-                            self.error_on(Field::Channel),
+                            self.error_on(Field::Channel, cx),
                             "account-channel-error",
                             cx,
                         ))
@@ -675,7 +690,7 @@ impl Render for AccountDialog {
             .child(field(
                 "Name",
                 Input::new(&self.name).id("account-name").aria_label("Name"),
-                self.error_on(Field::Name),
+                self.error_on(Field::Name, cx),
                 "account-name-error",
                 cx,
             ));
@@ -692,11 +707,11 @@ impl Render for AccountDialog {
             ))
         };
         form = form.child(self.limits(cx));
-        if let Some(e) = self.error.as_ref().filter(|e| e.field.is_none()) {
+        if let Some(why) = self.checks.whole() {
             form = form.child(notice(
                 "account-form-error",
                 Kind::Problem,
-                e.message.clone(),
+                why.to_owned(),
                 cx,
             ));
         }
@@ -742,7 +757,7 @@ impl AccountDialog {
                         .selected(self.provider == provider)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.provider = provider;
-                            this.error = None;
+                            this.checks = Checks::default();
                             cx.notify();
                         })),
                     );
@@ -779,7 +794,7 @@ impl AccountDialog {
                         Input::new(&self.cap)
                             .id("account-cap")
                             .aria_label("Capacity Cap"),
-                        self.error_on(Field::Cap),
+                        self.error_on(Field::Cap, cx),
                         "account-cap-error",
                         cx,
                     ))
@@ -868,6 +883,11 @@ impl ConfirmByName {
             window,
             |this: &mut Self, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                InputEvent::Change => {
+                    // What the Instance said was about the name as it was.
+                    this.error = None;
+                    cx.notify();
+                }
                 _ => cx.notify(),
             },
         )

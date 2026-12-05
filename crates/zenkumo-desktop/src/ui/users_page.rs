@@ -3,7 +3,7 @@
 
 use super::clickable::{Busy, button};
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::{
@@ -14,8 +14,9 @@ use zenkumo_core::{Role as UserRole, User};
 use zenkumo_instance::ClientError;
 
 use super::notice::{Kind, notice};
-use super::{InstanceView, Main, Screen, field, muted, unreachable};
-use crate::users::{self, Field, FormError, PasswordForm, RowActions};
+use super::{InstanceView, Main, Screen, field, muted, unreachable, watch};
+use crate::form::{Checks, first_wrong};
+use crate::users::{self, Field, PasswordForm, RowActions};
 
 /// What the open form does.
 #[derive(Clone)]
@@ -30,8 +31,41 @@ pub(super) struct UserForm {
     name: Entity<InputState>,
     new: Entity<InputState>,
     repeat: Entity<InputState>,
-    error: Option<FormError>,
+    checks: Checks<Field>,
     busy: bool,
+}
+
+impl UserForm {
+    fn typed(&self, cx: &App) -> (String, PasswordForm) {
+        (
+            self.name.read(cx).value().trim().to_owned(),
+            PasswordForm {
+                current: String::new(),
+                new: self.new.read(cx).value().to_string(),
+                repeat: self.repeat.read(cx).value().to_string(),
+            },
+        )
+    }
+
+    /// Its fields, in order.
+    fn fields(&self) -> &'static [Field] {
+        match self.purpose {
+            Purpose::Add => &users::ADD,
+            Purpose::Reset(_) => &users::RESET,
+        }
+    }
+
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        match field {
+            Field::Name => &self.name,
+            Field::New | Field::Current => &self.new,
+            Field::Repeat => &self.repeat,
+        }
+    }
+}
+
+fn user_form_checks(view: &mut InstanceView) -> Option<&mut Checks<Field>> {
+    view.user_form.as_mut().map(|form| &mut form.checks)
 }
 
 /// A change to a User that is asked about first.
@@ -197,17 +231,18 @@ impl InstanceView {
     }
 
     fn open_user_form(&mut self, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
-        let mut input = |masked: bool| {
-            let input = cx.new(|cx| InputState::new(window, cx).masked(masked));
-            cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_user_form(window, cx);
-                }
-            })
-            .detach();
-            input
-        };
+        let mut input = |masked: bool| cx.new(|cx| InputState::new(window, cx).masked(masked));
         let (name, new, repeat) = (input(false), input(true), input(true));
+        for (input, f) in [&name, &new, &repeat].into_iter().zip(users::ADD) {
+            watch(
+                input,
+                f,
+                user_form_checks,
+                Self::submit_user_form,
+                window,
+                cx,
+            );
+        }
         let (title, ids, first) = match &purpose {
             Purpose::Add => ("Add a User".to_owned(), FormIds::ADD, name.clone()),
             Purpose::Reset(name) => (
@@ -221,7 +256,7 @@ impl InstanceView {
             name,
             new,
             repeat,
-            error: None,
+            checks: Checks::default(),
             busy: false,
         });
         let app = cx.entity().downgrade();
@@ -274,15 +309,15 @@ impl InstanceView {
             return;
         }
         let purpose = form.purpose.clone();
-        let name = form.name.read(cx).value().trim().to_owned();
-        let typed = PasswordForm {
-            current: String::new(),
-            new: form.new.read(cx).value().to_string(),
-            repeat: form.repeat.read(cx).value().to_string(),
-        };
-        form.busy = true;
-        form.error = None;
+        let (name, typed) = form.typed(cx);
+        form.checks.submitted();
         cx.notify();
+        if let Some((f, _)) = first_wrong(form.fields(), |f| users::check(f, &name, &typed)) {
+            let input = form.input(f).clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        form.busy = true;
         cx.spawn_in(window, async move |this, cx| {
             let doing = purpose.clone();
             let named = name.clone();
@@ -315,7 +350,7 @@ impl InstanceView {
                     Err(e) => {
                         if let Some(form) = &mut this.user_form {
                             form.busy = false;
-                            form.error = Some(e);
+                            form.checks.refused(e.field, e.message);
                         }
                     }
                 }
@@ -428,11 +463,10 @@ impl InstanceView {
 
 /// The Add User or Reset Password form's fields, each with its error.
 fn form_body(form: &UserForm, ids: FormIds, cx: &App) -> AnyElement {
+    let (name, typed) = form.typed(cx);
     let error_on = |field| {
-        form.error
-            .as_ref()
-            .filter(|e| e.field == Some(field))
-            .map(|e| e.message.clone())
+        form.checks
+            .error_on(field, || users::check(field, &name, &typed))
     };
     let mut body = v_flex().gap_3();
     match &form.purpose {
@@ -480,11 +514,11 @@ fn form_body(form: &UserForm, ids: FormIds, cx: &App) -> AnyElement {
             ids.repeat_error,
             cx,
         ));
-    if let Some(e) = form.error.as_ref().filter(|e| e.field.is_none()) {
+    if let Some(why) = form.checks.whole() {
         body = body.child(notice(
             "user-form-problem",
             Kind::Problem,
-            e.message.clone(),
+            why.to_owned(),
             cx,
         ));
     }
