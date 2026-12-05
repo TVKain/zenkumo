@@ -55,6 +55,13 @@ def describe(node):
     said = f"{role} {name!r}"
     if node.description:
         said += f" ({node.description})"
+    if role in ("entry", "password text"):
+        try:
+            text = node.queryText()
+            typed = text.getText(0, text.characterCount)
+            said += f" holds {typed!r}" if role == "entry" else f" holds {len(typed)} characters"
+        except Exception:
+            pass
     try:
         value = node.queryValue().currentValue
         said += f" value={value:g}"
@@ -175,14 +182,23 @@ heading(s, "Sign in", "Sign in to your Instance")
 type_into("Instance address", URL)
 type_into("Name", USER)
 type_into("Password", "not the password")
-press("Sign in")
+# Enter in the Password field signs in. Without a keychain, as on CI, the
+# form runs past the window's bottom, and GPUI doesn't act on a screen
+# reader's press of a button scrolled out of view.
+key("Return")
 if find(lambda n: "don't match" in (n.name or "") + (n.description or ""), "") is None:
     problems.append("Sign in: a wrong Password isn't said")
+    # For the CI log: what the masked fields hold, shown.
+    for _, n in everything():
+        if n.name == "Show password" and n.getRoleName() == "button":
+            n.queryAction().doAction(0)
+    screen("Sign in, wrong Password not said, fields shown")
+    subprocess.run(["import", "-window", "root", "desktop-a11y-sign-in.png"], check=False)
 screen("Sign in, wrong Password")
 # A wrong Password holds Sign in back for a moment.
 time.sleep(2.5)
 type_into("Password", PASSWORD)
-press("Sign in")
+key("Return")
 
 # Unlock, first with a wrong Passphrase.
 if find(named("Passphrase"), "") is None:

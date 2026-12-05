@@ -20,6 +20,8 @@ use zenkumo_instance::admin::Admin;
 use zenkumo_instance::{Client, Options, serve};
 
 pub const PASSPHRASE: &str = "pw";
+/// What a new Instance's Owner chooses: held to the rule, unlike [`PASSPHRASE`].
+pub const NEW_PASSPHRASE: &str = "a passphrase for the drive";
 pub const OWNER: &str = "Khanh";
 pub const PASSWORD: &str = "correct horse battery";
 
@@ -77,20 +79,11 @@ pub fn slow_instance(read: Duration) -> Instance {
     }
 }
 
-/// A new Instance, locked, with no Owner yet; and the Setup Code it
-/// logged to make one with. Its `token` is empty.
+/// A new Instance, with no drive and no Owner yet; and the Setup Code it
+/// logged to make one with (ADR 0014). Its `token` is empty.
 pub fn new_instance() -> (Instance, String) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    Drive::init(
-        &home,
-        &InitOptions {
-            passphrase: PASSPHRASE.into(),
-            kdf: KdfCost::Testing,
-            replication_factor: ReplicationFactor::new(1).unwrap(),
-        },
-    )
-    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let logged = Arc::new(Mutex::new(None));
@@ -98,6 +91,7 @@ pub fn new_instance() -> (Instance, String) {
     let (ready, started) = mpsc::channel();
     thread::spawn(move || {
         let options = Options {
+            kdf: KdfCost::Testing,
             setup_code: Box::new(move |code: &str| *log.lock().unwrap() = Some(code.to_owned())),
             ..Options::default()
         };
@@ -196,13 +190,13 @@ fn init(dir: &TempDir) -> (PathBuf, String) {
 fn serve_at(home: PathBuf, unlocked: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    if unlocked {
+        let drive = Drive::open(&home, PASSPHRASE).unwrap();
+        drive.unlock_itself(Some(PASSPHRASE)).unwrap();
+    }
     let (ready, started) = mpsc::channel();
     thread::spawn(move || {
-        let options = Options {
-            passphrase: unlocked.then(|| PASSPHRASE.to_owned()),
-            ..Options::default()
-        };
-        serve(&home, listener, &options, move || {
+        serve(&home, listener, &Options::default(), move || {
             let _ = ready.send(());
             Ok(())
         })

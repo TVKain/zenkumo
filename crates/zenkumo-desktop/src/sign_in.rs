@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zenkumo_core::SignInSecret;
 
 use crate::form::first_wrong;
-use zenkumo_instance::{Client, ClientError, SignInDetails};
+use zenkumo_instance::{Client, ClientError, SetupDetails, SignInDetails};
 
 /// Which Instance this app works with, as remembered between launches. The
 /// Sign-in's secret is kept apart, in the OS keychain.
@@ -26,6 +26,9 @@ pub enum Field {
     Password,
     /// A new Instance's Setup Code, given only to make its Owner.
     SetupCode,
+    /// The Passphrase the Owner chooses for the new drive (ADR 0014).
+    Passphrase,
+    RepeatPassphrase,
 }
 
 /// Why signing in failed, said next to the field it is about.
@@ -59,6 +62,13 @@ pub struct Given {
     pub password: String,
     /// Empty but on a new Instance, whose Owner it makes.
     pub setup_code: String,
+    /// With the Setup Code: the Passphrase that creates the drive, or
+    /// unlocks one made before (ADR 0014).
+    pub passphrase: String,
+    pub repeat_passphrase: String,
+    /// With the Setup Code: keep the Passphrase so the Instance unlocks
+    /// itself at every start.
+    pub unlock_itself: bool,
 }
 
 /// Reaches the Instance at `address` with a Sign-in kept from before, so
@@ -104,7 +114,12 @@ pub fn sign_in(
     let secret = if code.is_empty() {
         Client::sign_in(url, address.allow_plain_http, &details)
     } else {
-        Client::make_owner(url, address.allow_plain_http, code, &details)
+        let setup = SetupDetails {
+            code,
+            passphrase: &given.passphrase,
+            unlock_itself: given.unlock_itself,
+        };
+        Client::make_owner(url, address.allow_plain_http, &setup, &details)
     }
     .map_err(|e| match e {
         ClientError::WrongPassword(_) => {
@@ -114,6 +129,10 @@ pub fn sign_in(
             Field::SetupCode,
             "That is not this Instance's Setup Code. It is in the Instance's log, or `docker compose logs zenkumo`",
         ),
+        ClientError::WrongPassphrase(_) => FieldError::on(
+            Field::Passphrase,
+            "This Instance already has a drive, and that is not its Passphrase",
+        ),
         ClientError::Refused(why) => FieldError::on(refused_field(&why, !code.is_empty()), why),
         e => on_address(url, &e),
     })?;
@@ -122,11 +141,13 @@ pub fn sign_in(
 }
 
 /// The sign-in form's fields, in order.
-pub const FIELDS: [Field; 4] = [
+pub const FIELDS: [Field; 6] = [
     Field::Address,
     Field::User,
     Field::Password,
     Field::SetupCode,
+    Field::Passphrase,
+    Field::RepeatPassphrase,
 ];
 
 /// What is wrong with `field` as typed, before asking the Instance (#247).
@@ -149,6 +170,13 @@ pub fn check(field: Field, address: &InstanceAddress, given: &Given) -> Option<S
         Field::Password if !given.setup_code.trim().is_empty() => {
             crate::form::new_secret(&given.password, "Give your Password")
         }
+        // The Passphrase is asked for only with a Setup Code.
+        _ if given.setup_code.trim().is_empty() => None,
+        Field::Passphrase => {
+            crate::form::new_secret(&given.passphrase, "Choose the drive's Passphrase")
+        }
+        Field::RepeatPassphrase => (given.repeat_passphrase != given.passphrase)
+            .then(|| "The two Passphrases differ".to_owned()),
         Field::Password | Field::SetupCode => None,
     }
 }
@@ -157,7 +185,9 @@ pub fn check(field: Field, address: &InstanceAddress, given: &Given) -> Option<S
 /// Password or a name, or else the Setup Code when making the Owner.
 fn refused_field(why: &str, making_owner: bool) -> Field {
     let why = why.to_lowercase();
-    if why.contains("password") {
+    if why.contains("passphrase") {
+        Field::Passphrase
+    } else if why.contains("password") {
         Field::Password
     } else if why.contains("name") {
         Field::User

@@ -3,7 +3,9 @@
 
 mod common;
 
-use common::{Instance, OWNER, drive_with_an_owner, on_the_box, signed_in};
+use common::{
+    Instance, OWNER, OWNER_PASSWORD, drive_with_an_owner, not_signed_in, on_the_box, signed_in,
+};
 use std::path::Path;
 
 use predicates::str::contains;
@@ -226,33 +228,44 @@ fn plain_http_is_allowed_from_the_environment_as_a_yes_or_no_is_usually_written(
 }
 
 #[test]
-fn with_a_passphrase_file_the_instance_starts_unlocked_and_warns() {
+fn an_instance_set_up_to_unlock_itself_does_so_at_every_start_until_told_not_to() {
     let tmp = TempDir::new().unwrap();
-    let token = drive_with_an_owner(&tmp);
-    std::fs::write(tmp.path().join("passphrase"), "pw for the tests\n").unwrap();
-    let instance = Instance::start_with(
-        &tmp,
-        &["--listen", "127.0.0.1:0", "--passphrase-file", "passphrase"],
-    );
-    signed_in(&tmp, &instance.url, &token, "unused")
+    let (first, code) = Instance::start_new(&tmp);
+    let made = not_signed_in(&tmp, &first.url)
+        .args([
+            "setup",
+            "--user",
+            OWNER,
+            "--unlock-automatically",
+            "--print-token",
+        ])
+        .env("ZENKUMO_SETUP_CODE", &code)
+        .env("ZENKUMO_NEW_PASSWORD", OWNER_PASSWORD)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let token = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    drop(first);
+
+    let second = Instance::start(&tmp);
+    let device = |url: &str| signed_in(&tmp, url, &token, "unused");
+    device(&second.url)
         .arg("status")
         .assert()
-        .success();
-    drop(instance);
+        .success()
+        .stdout(contains("Unlocks itself at every start: yes"));
+    device(&second.url)
+        .args(["passphrase", "unlock-automatically", "off"])
+        .assert()
+        .success()
+        .stdout(contains("starts locked"));
+    assert!(!tmp.path().join("home/unlock-passphrase").exists());
+    drop(second);
 
-    // The warning, and a wrong Passphrase stopping it at startup.
-    std::fs::write(tmp.path().join("wrong"), "nope").unwrap();
-    on_the_box(&tmp)
-        .args([
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--passphrase-file",
-            "wrong",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
+    let third = Instance::start(&tmp);
+    device(&third.url)
+        .arg("status")
         .assert()
         .failure()
-        .stderr(contains("whoever steals this box"))
-        .stderr(contains("wrong Passphrase"));
+        .stderr(contains("the Instance is locked"));
 }

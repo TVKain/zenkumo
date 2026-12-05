@@ -46,6 +46,8 @@ fn slow_instance() -> (tempfile::TempDir, impl Fn() -> Client) {
     for name in ["/one", "/two", "/three"] {
         drive.put(name, name.as_bytes()).unwrap();
     }
+    // Served unlocked from the start.
+    drive.unlock_itself(Some("pw")).unwrap();
     drop(drive);
     let mut delay = account.into_os_string();
     delay.push(".read-delay");
@@ -55,10 +57,7 @@ fn slow_instance() -> (tempfile::TempDir, impl Fn() -> Client) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (ready, started) = mpsc::channel();
     thread::spawn(move || {
-        let options = Options {
-            passphrase: Some("pw".into()),
-            ..Options::default()
-        };
+        let options = Options::default();
         serve(&home, listener, &options, move || {
             let _ = ready.send(());
             Ok(())

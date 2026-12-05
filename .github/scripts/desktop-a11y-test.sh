@@ -26,6 +26,21 @@ pids=$!
 # The Owner, signed in on this computer and on a phone.
 make_owner http://127.0.0.1:7979 cat "$work/serve.log" > /dev/null
 sign_in_as_owner http://127.0.0.1:7979 phone > /dev/null
+# That unlocked it; restarted, it is locked, for the Unlock screen.
+kill "$pids" && wait "$pids" || true
+"$zenkumo" serve --listen 127.0.0.1:7979 > "$work/serve.log" 2>&1 &
+pids=$!
+for _ in $(seq 300); do curl -s -o /dev/null http://127.0.0.1:7979/ && break; sleep 0.1; done
+curl -s -o /dev/null http://127.0.0.1:7979/ || {
+  echo "the restarted Instance doesn't answer:" >&2
+  cat "$work/serve.log" >&2
+  exit 1
+}
+# For the CI log: how the restarted Instance answers a sign-in.
+curl -sS -o /dev/null -w 'a sign-in on the restarted Instance: HTTP %{http_code} in %{time_total}s\n' \
+  -X POST -H 'Content-Type: application/json' \
+  -d "{\"user\":\"$OWNER\",\"password\":\"$OWNER_PASSWORD\",\"machine\":\"probe\"}" \
+  http://127.0.0.1:7979/api/sign-in >&2 || true
 
 Xvfb :97 -screen 0 1280x800x24 2> /dev/null &
 pids="$pids $!"
@@ -37,7 +52,7 @@ pids="$pids $!"
 # The bus a screen reader listens on, marked as having one, as Orca does.
 /usr/libexec/at-spi-bus-launcher --launch-immediately &
 pids="$pids $!"
-trap 'kill $pids 2> /dev/null || true' EXIT
+trap 'kill $pids 2> /dev/null || true; cp "$work/serve.log" desktop-a11y-serve.log' EXIT
 sleep 1.5
 for property in IsEnabled ScreenReaderEnabled; do
   busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status "$property" b true

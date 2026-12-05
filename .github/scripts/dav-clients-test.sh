@@ -41,7 +41,7 @@ for _ in $(seq 50); do
   docker logs "$name" 2>&1 | grep -q "Listening on" && break
   sleep 0.2
 done
-token=$(make_owner "$url" docker logs "$name") || fail "making the Owner"
+token=$(ZENKUMO_PASSPHRASE=pw-for-the-ci-run make_owner "$url" docker logs "$name") || fail "making the Owner"
 app=$(app_password "$url" "$token" "WebDAV clients") || fail "making an App Password"
 env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw-for-the-ci-run \
   HOME="$work" "$zenkumo" unlock >/dev/null || fail "unlock"

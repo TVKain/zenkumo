@@ -153,6 +153,10 @@ struct SignInForm {
     password: Entity<InputState>,
     /// Given only on a new Instance, to make its Owner.
     setup_code: Entity<InputState>,
+    /// With the Setup Code: the drive's Passphrase, twice (ADR 0014).
+    passphrase: Entity<InputState>,
+    repeat_passphrase: Entity<InputState>,
+    unlock_itself: bool,
     allow_plain_http: bool,
     checks: Checks<Field>,
     busy: bool,
@@ -171,6 +175,9 @@ impl SignInForm {
                 user: text(&self.user).trim().to_owned(),
                 password: text(&self.password),
                 setup_code: text(&self.setup_code).trim().to_owned(),
+                passphrase: text(&self.passphrase),
+                repeat_passphrase: text(&self.repeat_passphrase),
+                unlock_itself: self.unlock_itself,
             },
         )
     }
@@ -181,6 +188,8 @@ impl SignInForm {
             Field::User => &self.user,
             Field::Password => &self.password,
             Field::SetupCode => &self.setup_code,
+            Field::Passphrase => &self.passphrase,
+            Field::RepeatPassphrase => &self.repeat_passphrase,
         }
     }
 }
@@ -414,9 +423,18 @@ impl InstanceView {
                 .placeholder("Only for a new Instance")
                 .masked(true)
         });
-        for (input, f) in [&address, &user, &password, &setup_code]
-            .into_iter()
-            .zip(FIELDS)
+        let passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let repeat_passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
+        for (input, f) in [
+            &address,
+            &user,
+            &password,
+            &setup_code,
+            &passphrase,
+            &repeat_passphrase,
+        ]
+        .into_iter()
+        .zip(FIELDS)
         {
             watch(input, f, sign_in_checks, Self::submit_sign_in, window, cx);
         }
@@ -424,6 +442,8 @@ impl InstanceView {
             Some(Field::User) => &user,
             Some(Field::Password) => &password,
             Some(Field::SetupCode) => &setup_code,
+            Some(Field::Passphrase) => &passphrase,
+            Some(Field::RepeatPassphrase) => &repeat_passphrase,
             _ if self
                 .instance
                 .as_ref()
@@ -444,6 +464,9 @@ impl InstanceView {
             user,
             password,
             setup_code,
+            passphrase,
+            repeat_passphrase,
+            unlock_itself: false,
             allow_plain_http: self.instance.as_ref().is_some_and(|i| i.allow_plain_http),
             checks,
             busy: false,
@@ -778,6 +801,85 @@ impl InstanceView {
         }
     }
 
+    /// A new Instance's Passphrase, chosen at its Owner's first sign-in,
+    /// and whether the Instance unlocks itself with it (ADR 0014).
+    fn choose_passphrase(
+        form: &SignInForm,
+        given: &Given,
+        error_on: &dyn Fn(Field) -> Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut fields = v_flex()
+            .gap_4()
+            .child(muted(
+                "The Passphrase locks the drive: every file is encrypted with it. Choose one you will not forget; nobody can get the files back without it.",
+                cx,
+            ))
+            .child(hinted(
+                "Passphrase",
+                Input::new(&form.passphrase)
+                    .id("drive-passphrase")
+                    .aria_label("Passphrase")
+                    .mask_toggle(),
+                Some((crate::form::secret_hint(&given.passphrase), "drive-passphrase-hint")),
+                error_on(Field::Passphrase),
+                "drive-passphrase-error",
+                cx,
+            ))
+            .child(field(
+                "Repeat the Passphrase",
+                Input::new(&form.repeat_passphrase)
+                    .id("drive-passphrase-repeat")
+                    .aria_label("Repeat the Passphrase")
+                    .mask_toggle(),
+                error_on(Field::RepeatPassphrase),
+                "drive-passphrase-repeat-error",
+                cx,
+            ))
+            .child(
+                Checkbox::new("unlock-itself")
+                    .cursor_pointer()
+                    .label("Unlock automatically when the Instance starts")
+                    .checked(form.unlock_itself)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        if let Screen::SignIn(form) = &mut this.screen {
+                            form.unlock_itself = *checked;
+                            cx.notify();
+                        }
+                    })),
+            );
+        if form.unlock_itself {
+            fields = fields.child(warning(
+                "The Instance keeps the Passphrase on the computer it runs on. Anyone who takes that computer gets every file.",
+                cx,
+            ));
+        }
+        fields.into_any_element()
+    }
+
+    /// Whether to allow plain HTTP beyond this machine (ADR 0011).
+    fn plain_http_choice(form: &SignInForm, cx: &mut Context<Self>) -> AnyElement {
+        let mut choice = v_flex().gap_4().child(
+            Checkbox::new("allow-plain-http")
+                .cursor_pointer()
+                .label("Allow plain HTTP (private network such as Tailscale)")
+                .checked(form.allow_plain_http)
+                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    if let Screen::SignIn(form) = &mut this.screen {
+                        form.allow_plain_http = *checked;
+                        cx.notify();
+                    }
+                })),
+        );
+        if form.allow_plain_http {
+            choice = choice.child(warning(
+                "Over plain HTTP your Password and Passphrase cross the network unprotected. Tick this only on a private network such as Tailscale.",
+                cx,
+            ));
+        }
+        choice.into_any_element()
+    }
+
     fn render_sign_in(&self, form: &SignInForm, cx: &mut Context<Self>) -> AnyElement {
         let (address, given) = form.typed(cx);
         let error_on = |field| {
@@ -830,24 +932,10 @@ impl InstanceView {
                 "setup-code-error",
                 cx,
             ));
-        card = card.child(
-            Checkbox::new("allow-plain-http")
-                .cursor_pointer()
-                .label("Allow plain HTTP (private network such as Tailscale)")
-                .checked(form.allow_plain_http)
-                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                    if let Screen::SignIn(form) = &mut this.screen {
-                        form.allow_plain_http = *checked;
-                        cx.notify();
-                    }
-                })),
-        );
-        if form.allow_plain_http {
-            card = card.child(warning(
-                "Over plain HTTP your Password and Passphrase cross the network unprotected. Tick this only on a private network such as Tailscale.",
-                cx,
-            ));
+        if !given.setup_code.is_empty() {
+            card = card.child(Self::choose_passphrase(form, &given, &error_on, cx));
         }
+        card = card.child(Self::plain_http_choice(form, cx));
         if let Some(why) = &self.remembered.no_keychain {
             card = card.child(muted(
                 format!("This computer has no keychain to keep its Sign-in in ({why}), so you will sign in again at each launch."),
@@ -1254,11 +1342,21 @@ fn warning(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
 }
 
 fn centered(content: impl IntoElement, _cx: &App) -> AnyElement {
+    // Scrolls when the window is shorter than the form, such as a new
+    // Instance's first sign-in.
     div()
+        .id("page")
+        .test_support()
         .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(content)
+        .overflow_y_scroll()
+        .child(
+            div()
+                .min_h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py_8()
+                .child(content),
+        )
         .into_any_element()
 }

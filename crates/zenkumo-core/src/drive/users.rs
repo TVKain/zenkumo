@@ -842,8 +842,35 @@ impl LockedDrive {
     pub fn unlock(&self, passphrase: &str) -> Result<Drive> {
         Drive::open(&self.home, passphrase)
     }
+
+    pub(super) fn home(&self) -> &Path {
+        &self.home
+    }
 }
 
 impl Drive {
     user_methods!(snapshot_after_change);
+
+    /// Creates the drive in `home` with its Owner, signed in on `machine`:
+    /// a new Instance's first sign-in (ADR 0014). Everything is checked
+    /// before anything is written, so a refusal leaves no drive behind.
+    pub fn create_with_owner(
+        home: &Path,
+        options: &super::InitOptions,
+        user: &str,
+        password: &str,
+        machine: &str,
+    ) -> Result<(Drive, SignInSecret)> {
+        if let Some(weakness) = crate::secret::weakness(&options.passphrase) {
+            return Err(Error::WeakPassphrase(weakness));
+        }
+        checked_name(user, "a User")?;
+        checked_name(machine, "this machine")?;
+        if let Some(weakness) = crate::secret::weakness(password) {
+            return Err(Error::WeakPassword(weakness));
+        }
+        let mut drive = Drive::init(home, options)?;
+        let secret = drive.make_owner(user, password, machine)?;
+        Ok((drive, secret))
+    }
 }

@@ -12,7 +12,7 @@ use zenkumo_core::{
     ReplicationFactor, RestoreOptions, SignInSecret, StorageAccountState,
 };
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
-use zenkumo_instance::{Client, SignInDetails, Status, Upkeep, UpkeepJob};
+use zenkumo_instance::{Client, SetupDetails, SignInDetails, Status, Upkeep, UpkeepJob};
 
 mod keychain;
 
@@ -95,15 +95,13 @@ enum Command {
     /// remove extras. Exits with an error while files stay Under-replicated.
     Repair,
     /// Run this Zenkumo Instance as a service that signed-in machines reach
-    /// over the network. It starts locked: unlock it with `zenkumo unlock`.
+    /// over the network. A new one has no drive until its Owner is made
+    /// with `zenkumo setup`. It starts locked, unlocked with `zenkumo
+    /// unlock`, unless its Owner chose to have it unlock itself.
     Serve {
         /// Address to listen on.
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: SocketAddr,
-        /// Unlock at startup with the Passphrase in this file, with no
-        /// one signed in needed. Whoever takes the box then has every file.
-        #[arg(long, env = "ZENKUMO_PASSPHRASE_FILE")]
-        passphrase_file: Option<PathBuf>,
         /// How often to Scrub while unlocked, like 7d or 12h.
         #[arg(long, value_parser = parse_duration, default_value = "7d")]
         scrub_every: Duration,
@@ -115,8 +113,9 @@ enum Command {
     /// Unlock the Instance with the Passphrase, from a signed-in machine.
     Unlock,
     /// Make a new Instance's Owner with the one-time Setup Code it logged,
-    /// choosing a name and Password, and sign in on this machine.
-    Setup(SignInArgs),
+    /// choosing a name, a Password and the Passphrase that creates the
+    /// drive, and sign in on this machine.
+    Setup(SetupArgs),
     /// Sign in to the Instance with your name and Password, keeping the
     /// Sign-in in this machine's keychain.
     Login(SignInArgs),
@@ -135,6 +134,16 @@ enum Command {
     /// with, alongside the User's name.
     #[command(subcommand)]
     AppPassword(AppPasswordCommand),
+}
+
+#[derive(Args)]
+struct SetupArgs {
+    #[command(flatten)]
+    sign_in: SignInArgs,
+    /// Keep the Passphrase on the Instance so it unlocks itself at every
+    /// start. Anyone who takes the computer it runs on gets every file.
+    #[arg(long)]
+    unlock_automatically: bool,
 }
 
 #[derive(Args)]
@@ -173,6 +182,12 @@ enum UserCommand {
 enum PasswordCommand {
     /// Change your Password, signing out your other Sign-ins.
     Change,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Turn {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -220,6 +235,13 @@ enum PassphraseCommand {
     /// Lock the drive under a new Passphrase. Nothing stored is re-uploaded;
     /// the old Passphrase stops working, including on Catalog Snapshots.
     Change,
+    /// Have the Instance keep the Passphrase and unlock itself at every
+    /// start, or stop it. Anyone who takes the computer it runs on then
+    /// gets every file.
+    UnlockAutomatically {
+        #[arg(value_enum)]
+        turn: Turn,
+    },
 }
 
 #[derive(Subcommand)]
@@ -360,24 +382,16 @@ fn run(cli: Cli) -> Result<()> {
     let home = home(cli.home)?;
     if let Command::Serve {
         listen,
-        passphrase_file,
         scrub_every,
         check_every,
     } = cli.command
     {
         let options = zenkumo_instance::Options {
-            passphrase: None,
             scrub_every,
             check_every,
             ..zenkumo_instance::Options::default()
         };
-        return serve(
-            &home,
-            listen,
-            cli.allow_plain_http,
-            passphrase_file.as_deref(),
-            options,
-        );
+        return serve(&home, listen, cli.allow_plain_http, &options);
     }
     if on_an_instance_only(&cli.command) {
         bail!("this command works on an Instance: pass --instance or set ZENKUMO_INSTANCE");
@@ -484,8 +498,8 @@ fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<(
     // A wrong URL fails before anything is asked for.
     Client::check_url(url, allow_plain_http)?;
     match command {
-        Command::Setup(args) => return sign_in(url, allow_plain_http, args, true),
-        Command::Login(args) => return sign_in(url, allow_plain_http, args, false),
+        Command::Setup(args) => return sign_in(url, allow_plain_http, &args.sign_in, Some(args)),
+        Command::Login(args) => return sign_in(url, allow_plain_http, args, None),
         _ => {}
     }
     let Some(token) = std::env::var(TOKEN_ENV)
@@ -538,31 +552,19 @@ fn serve(
     home: &Path,
     listen: SocketAddr,
     allow_plain_http: bool,
-    passphrase_file: Option<&Path>,
-    mut options: zenkumo_instance::Options,
+    options: &zenkumo_instance::Options,
 ) -> Result<()> {
     if !listen.ip().is_loopback() && !allow_plain_http {
         bail!(
             "{listen} is reachable beyond this machine, and the Instance serves plain HTTP; put TLS in front of it (a reverse proxy, or a private network such as Tailscale) and pass --allow-plain-http, or listen on 127.0.0.1"
         );
     }
-    options.passphrase = passphrase_file
-        .map(|file| {
-            eprintln!(
-                "zenkumo: warning: unlocking unattended from {}; whoever steals this box can read every file",
-                file.display()
-            );
-            let text = std::fs::read_to_string(file)
-                .with_context(|| format!("cannot read the Passphrase from {}", file.display()))?;
-            anyhow::Ok(text.trim_end_matches(['\n', '\r']).to_owned())
-        })
-        .transpose()?;
     let listener =
         TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
     let addr = listener.local_addr()?;
     // Only once the home is claimed, so whoever waits for this line finds
     // it served (#93).
-    zenkumo_instance::serve(home, listener, &options, || {
+    zenkumo_instance::serve(home, listener, options, || {
         println!("Listening on http://{addr}");
         io::stdout().flush()
     })?;
@@ -648,38 +650,51 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             under_replicated_files: drive.under_replicated_files()?,
             last_scrub: drive.last_scrub()?,
             upkeep: None,
+            unlocks_itself: drive.unlocks_itself(),
         }),
     }
     Ok(())
 }
 
 /// Signs in to the Instance at `url` with a name and Password, making
-/// its Owner first with the Setup Code if `setup`, then keeps the Sign-in
-/// in the keychain, or prints it.
-fn sign_in(url: &str, allow_plain_http: bool, args: &SignInArgs, setup: bool) -> Result<()> {
-    let code = if setup {
-        Some(secret("Setup Code", SETUP_CODE_ENV)?)
-    } else {
-        None
-    };
+/// its Owner first with the Setup Code and the Passphrase if `setup`,
+/// then keeps the Sign-in in the keychain, or prints it.
+fn sign_in(
+    url: &str,
+    allow_plain_http: bool,
+    args: &SignInArgs,
+    setup: Option<&SetupArgs>,
+) -> Result<()> {
+    let code = setup
+        .map(|_| secret("Setup Code", SETUP_CODE_ENV))
+        .transpose()?;
     let user = match &args.user {
         Some(user) => user.clone(),
         None => ask_plainly("Name: ", "your name", "--user")?,
     };
-    let password = if setup {
+    let password = if setup.is_some() {
         new_password(NEW_PASSWORD_ENV)?
     } else {
         secret("Password", PASSWORD_ENV)?
     };
+    // The drive's: a new one, unless it was made with `zenkumo init`.
+    let passphrase = setup.map(|_| new_passphrase(PASSPHRASE_ENV)).transpose()?;
     let machine = args.machine.clone().unwrap_or_else(this_machines_name);
     let details = SignInDetails {
         user: &user,
         password: &password,
         machine: &machine,
     };
-    let secret = match &code {
-        Some(code) => Client::make_owner(url, allow_plain_http, code, &details)?,
-        None => Client::sign_in(url, allow_plain_http, &details)?,
+    let secret = match (&code, &passphrase, setup) {
+        (Some(code), Some(passphrase), Some(setup)) => {
+            let setup = SetupDetails {
+                code,
+                passphrase,
+                unlock_itself: setup.unlock_automatically,
+            };
+            Client::make_owner(url, allow_plain_http, &setup, &details)?
+        }
+        _ => Client::sign_in(url, allow_plain_http, &details)?,
     };
     if args.print_token {
         println!("{}", secret.expose());
@@ -695,7 +710,7 @@ fn sign_in(url: &str, allow_plain_http: bool, args: &SignInArgs, setup: bool) ->
             "this machine has no keychain to keep the Sign-in in ({why}); sign in with --print-token and give the secret in {TOKEN_ENV}"
         );
     }
-    let made = if setup {
+    let made = if setup.is_some() {
         "Made the Owner, and signed"
     } else {
         "Signed"
@@ -901,6 +916,14 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             current: passphrase("Current Passphrase: ")?,
             passphrase: new_passphrase(NEW_PASSPHRASE_ENV)?,
         },
+        Command::Passphrase(PassphraseCommand::UnlockAutomatically { turn }) => {
+            Admin::UnlockItself {
+                passphrase: match turn {
+                    Turn::On => Some(passphrase("Passphrase: ")?),
+                    Turn::Off => None,
+                },
+            }
+        }
         Command::Account(AccountCommand::Add {
             name,
             provider,
@@ -957,6 +980,14 @@ fn print_done(done: Done) -> Result<()> {
         Done::Changed => {}
         Done::Snapshot => println!("Stored a Catalog Snapshot on every Storage Account."),
         Done::PassphraseChanged => println!("Changed the Passphrase."),
+        Done::UnlocksItself {
+            unlocks_itself: true,
+        } => println!(
+            "The Instance keeps the Passphrase and unlocks itself at every start. Anyone who takes the computer it runs on gets every file."
+        ),
+        Done::UnlocksItself {
+            unlocks_itself: false,
+        } => println!("The Instance forgot the Passphrase; it starts locked from now on."),
         Done::ReplicationFactor { factor } => println!("{factor}"),
         Done::Accounts { accounts } => {
             let mut out = io::stdout().lock();
@@ -1032,6 +1063,9 @@ fn print_done(done: Done) -> Result<()> {
 fn print_status(status: &Status) {
     println!("Replication Factor: {}", status.replication_factor);
     println!("Under-replicated files: {}", status.under_replicated_files);
+    if status.unlocks_itself {
+        println!("Unlocks itself at every start: yes");
+    }
     match &status.last_scrub {
         None => println!("Last Scrub: never"),
         Some(last) => {

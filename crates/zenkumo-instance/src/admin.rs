@@ -28,6 +28,11 @@ pub enum Admin {
         current: String,
         passphrase: String,
     },
+    /// Keeps the Passphrase, which must be the drive's, so the Instance
+    /// unlocks itself at every start; `None` stops that (ADR 0014).
+    UnlockItself {
+        passphrase: Option<String>,
+    },
     AddAccount {
         name: String,
         /// `None`: a folder the Instance picks, in its own home (#185).
@@ -74,6 +79,10 @@ pub enum Done {
     Changed,
     Snapshot,
     PassphraseChanged,
+    /// Whether the Instance now unlocks itself at every start.
+    UnlocksItself {
+        unlocks_itself: bool,
+    },
     ReplicationFactor {
         factor: ReplicationFactor,
     },
@@ -279,6 +288,12 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
         } => drive
             .change_passphrase(&current, &passphrase)
             .map(|()| Done::PassphraseChanged)?,
+        Admin::UnlockItself { passphrase } => {
+            drive.unlock_itself(passphrase.as_deref())?;
+            Done::UnlocksItself {
+                unlocks_itself: drive.unlocks_itself(),
+            }
+        }
         Admin::AddAccount {
             name,
             login,

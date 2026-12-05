@@ -11,6 +11,7 @@ fn given(user: &str, password: &str) -> Given {
         user: user.into(),
         password: password.into(),
         setup_code: String::new(),
+        ..Default::default()
     }
 }
 

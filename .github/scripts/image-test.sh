@@ -3,9 +3,9 @@
 # on a signed-in machine, and checks what a user relies on (#45):
 #
 #   - init and a Storage Account in the volume, as uid 10001;
-#   - it starts locked, makes its Owner with the Setup Code it logs, and
-#     refuses a machine that never signed in;
-#   - the Owner unlocks it, and puts and gets a file over WebDAV;
+#   - it starts locked, makes its Owner with the Setup Code it logs, which
+#     unlocks it, and refuses a machine that never signed in;
+#   - the Owner puts and gets a file over WebDAV;
 #   - an upload of several Chunks is kept in the volume while it arrives,
 #     since the container's own disk is read-only;
 #   - restarted, it is locked again, and still has the file once unlocked;
@@ -62,14 +62,12 @@ on_the_box account add disk local-dir --path /data/blobs >/dev/null
 
 step "it starts locked, as uid 10001, makes its Owner, and refuses a stranger"
 start
-token=$(make_owner "$url" docker logs "$name") || fail "making the Owner"
+token=$(ZENKUMO_PASSPHRASE=pw-for-the-ci-run make_owner "$url" docker logs "$name") || fail "making the Owner"
 app=$(app_password "$url" "$token" curl) || fail "making an App Password"
 [ "$(docker exec "$name" id -u)" = 10001 ] || fail "not running as uid 10001"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$url/api/status")" = 401 ] || fail "a stranger was served"
-[ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
 
-step "the Owner unlocks it, and puts and gets a file over WebDAV"
-signed_in unlock >/dev/null
+step "the Owner's first sign-in unlocked it: they put and get a file over WebDAV"
 [ "$(dav -T - "$url/dav/notes.txt" <<< "remember the milk")" = 201 ] || fail "PUT"
 got=$(curl -sS -u "$OWNER:$app" "$url/dav/notes.txt")
 [ "$got" = "remember the milk" ] || fail "GET gave: $got"

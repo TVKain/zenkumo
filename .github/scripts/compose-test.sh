@@ -2,13 +2,14 @@
 # Follows packaging/compose.yaml's own steps, with IMAGE in place of the
 # published one and the zenkumo binary on the Owner's machine:
 #
-#   - the first `up` makes the Virtual Drive, and the Instance logs a
-#     Setup Code that `zenkumo setup` makes its Owner with;
-#   - the Instance runs read-only, as uid 10001, and starts locked;
-#   - signed in as the Owner, it unlocks, takes two folder Storage Accounts the
+#   - the first `up` starts the Instance, which logs a Setup Code that
+#     `zenkumo setup` makes its Owner with, choosing the Passphrase that
+#     creates the Virtual Drive (ADR 0014);
+#   - the Instance runs read-only, as uid 10001, unlocked by that;
+#   - signed in as the Owner, it takes two folder Storage Accounts the
 #     Instance keeps in its own volume, and puts and gets a file;
-#   - a second `up` changes nothing, and a restart locks it again with the
-#     file still there.
+#   - a second `up` changes nothing, and a restart locks it with the file
+#     still there.
 #
 # Usage: compose-test.sh IMAGE ZENKUMO_BINARY
 set -euo pipefail
@@ -24,8 +25,6 @@ project=zenkumo-compose-test-$RANDOM
 
 cp "$compose" "$work/compose.yaml"
 cd "$work"
-# Step 1 of the file's own instructions.
-printf '%s' 'pw-for-the-ci-run' > passphrase.txt && chmod 600 passphrase.txt
 
 dc() { ZENKUMO_IMAGE=$image ZENKUMO_PORT=$port docker compose -p "$project" "$@"; }
 cleanup() {
@@ -51,7 +50,7 @@ serving() {
   fail "the Instance did not start"
 }
 
-step "the first up sets up the drive, and the Instance logs a Setup Code"
+step "the first up starts the Instance, and it logs a Setup Code"
 dc up -d --quiet-pull >/dev/null 2>&1 || fail "docker compose up"
 token=
 app=
@@ -59,19 +58,18 @@ serving
 code=$(dc logs --no-log-prefix zenkumo | sed -n 's/.*Setup Code: //p' | tail -1)
 [ -n "$code" ] || fail "no Setup Code in the Instance's log"
 
-step "zenkumo setup makes the Owner with it, and an App Password for curl"
+step "zenkumo setup makes the Owner and the drive with it, and an App Password for curl"
 token=$(ZENKUMO_SETUP_CODE=$code ZENKUMO_NEW_PASSWORD=$OWNER_PASSWORD \
   cli setup --user "$OWNER" --machine laptop --print-token) || fail "zenkumo setup with the Setup Code"
 app=$(signed_in app-password add curl 2>/dev/null) || fail "zenkumo app-password add"
 
-step "it runs read-only, as uid 10001, and starts locked"
+step "it runs read-only, as uid 10001, unlocked by the setup"
 [ "$(dc exec -T zenkumo id -u)" = 10001 ] || fail "not running as uid 10001"
 container=$(dc ps -q zenkumo)
 [ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$container")" = true ] || fail "not read-only"
-[ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
+[ "$(dav "$url/dav/")" != 423 ] || fail "not unlocked by the setup"
 
-step "the Owner unlocks it, adds folder accounts, and puts and gets a file"
-signed_in unlock >/dev/null
+step "the Owner adds folder accounts, and puts and gets a file"
 # Two, for the default Replication Factor of 2.
 for name in one two; do
   signed_in account add "$name" local-dir >/dev/null || fail "adding folder account $name"
@@ -82,9 +80,8 @@ got=$(curl -sS -u "$OWNER:$app" "$url/dav/notes.txt")
 folders=$(dc exec -T zenkumo sh -c 'ls -d /data/storage/*/ | wc -l')
 [ "$folders" = 2 ] || fail "$folders account folders in the volume, not 2"
 
-step "a second up changes nothing, and a restart locks it again"
+step "a second up changes nothing, and a restart locks it"
 dc up -d >/dev/null 2>&1 || fail "the second docker compose up"
-dc logs --no-log-prefix setup | grep -q "already set up" || fail "setup ran again"
 dc restart zenkumo >/dev/null 2>&1
 serving
 [ "$(dav "$url/dav/")" = 423 ] || fail "not locked after a restart"

@@ -11,9 +11,18 @@ use std::time::Duration;
 
 use base64::Engine;
 use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor, Role, SignInSecret};
-use zenkumo_instance::{Client, ClientError, Options, SignInDetails, serve};
+use zenkumo_instance::{Client, ClientError, Options, SetupDetails, SignInDetails, serve};
 
 const PASSWORD: &str = "correct horse battery";
+
+/// The Setup Code given, with the Passphrase of the drive made below.
+fn setup(code: &str) -> SetupDetails<'_> {
+    SetupDetails {
+        code,
+        passphrase: "pw",
+        unlock_itself: false,
+    }
+}
 
 fn khanh_on(machine: &str) -> SignInDetails<'_> {
     SignInDetails {
@@ -66,7 +75,7 @@ fn the_owner_is_made_with_the_setup_code_and_the_code_then_stops_working() {
     let (url, code) = instance(&dir.path().join("home"), false);
     let code = code.expect("a new Instance logs a Setup Code");
 
-    let secret = Client::make_owner(&url, false, &code, &khanh_on("laptop")).unwrap();
+    let secret = Client::make_owner(&url, false, &setup(&code), &khanh_on("laptop")).unwrap();
 
     let laptop = Client::new(&url, secret, false).unwrap();
     laptop.unlock("pw").unwrap();
@@ -78,7 +87,7 @@ fn the_owner_is_made_with_the_setup_code_and_the_code_then_stops_working() {
     let again = Client::make_owner(
         &url,
         false,
-        &code,
+        &setup(&code),
         &SignInDetails {
             user: "Thief",
             password: PASSWORD,
@@ -97,19 +106,24 @@ fn a_wrong_setup_code_is_refused_and_slows_the_next_try() {
     let (url, code) = instance(&dir.path().join("home"), false);
     let code = code.unwrap();
 
-    let wrong = Client::make_owner(&url, false, "AAAA-AAAA-AAAA-AAAA", &khanh_on("laptop"));
+    let wrong = Client::make_owner(
+        &url,
+        false,
+        &setup("AAAA-AAAA-AAAA-AAAA"),
+        &khanh_on("laptop"),
+    );
     assert!(
         matches!(wrong, Err(ClientError::WrongSetupCode(_))),
         "{wrong:?}"
     );
-    let too_soon = Client::make_owner(&url, false, &code, &khanh_on("laptop"));
+    let too_soon = Client::make_owner(&url, false, &setup(&code), &khanh_on("laptop"));
     assert!(
         matches!(&too_soon, Err(ClientError::Refused(why)) if why.contains("try again")),
         "{too_soon:?}"
     );
 
     thread::sleep(Duration::from_millis(1100));
-    Client::make_owner(&url, false, &code, &khanh_on("laptop")).unwrap();
+    Client::make_owner(&url, false, &setup(&code), &khanh_on("laptop")).unwrap();
 }
 
 #[test]
@@ -118,7 +132,12 @@ fn an_instance_with_its_owner_logs_no_setup_code_and_takes_none() {
     let (url, code) = instance(&dir.path().join("home"), true);
 
     assert_eq!(code, None);
-    let made = Client::make_owner(&url, false, "AAAA-AAAA-AAAA-AAAA", &khanh_on("laptop"));
+    let made = Client::make_owner(
+        &url,
+        false,
+        &setup("AAAA-AAAA-AAAA-AAAA"),
+        &khanh_on("laptop"),
+    );
     assert!(
         matches!(&made, Err(ClientError::Refused(why)) if why.contains("sign in")),
         "{made:?}"

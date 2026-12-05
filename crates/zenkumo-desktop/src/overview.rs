@@ -32,6 +32,9 @@ pub struct Overview {
     /// The Scrub, Repair or Drain running on the Instance, if any, and how
     /// far it has got.
     pub upkeep: Option<zenkumo_instance::Upkeep>,
+    /// The Instance keeps the Passphrase and unlocks itself at every start
+    /// (ADR 0014).
+    pub unlocks_itself: bool,
 }
 
 /// What the Instance gave when asked for the Overview.
@@ -73,6 +76,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         room,
         accounts,
         upkeep: status.upkeep,
+        unlocks_itself: status.unlocks_itself,
     }))
 }
 

@@ -3,7 +3,10 @@
 # (ADR 0013), and makes the Owner App Passwords for WebDAV clients (#210).
 # Needs curl.
 #
-#   secret=$(make_owner URL COMMAND...)   # COMMAND prints the Instance's log
+#   secret=$(make_owner URL COMMAND...)   # COMMAND prints the Instance's log;
+#                                         # the drive's Passphrase is
+#                                         # $ZENKUMO_PASSPHRASE, and it unlocks
+#                                         # itself if UNLOCK_ITSELF=true
 #   secret=$(sign_in_as_owner URL MACHINE)
 #   app=$(app_password URL SECRET NAME)   # then "$OWNER:$app" over WebDAV
 
@@ -24,7 +27,7 @@ make_owner() {
   done
   [ -n "$code" ] || { echo "no Setup Code in the Instance's log" >&2; return 1; }
   secret=$(curl -sS -X POST -H 'Content-Type: application/json' \
-    -d "{\"code\":\"$code\",\"user\":\"$OWNER\",\"password\":\"$OWNER_PASSWORD\",\"machine\":\"laptop\"}" \
+    -d "{\"code\":\"$code\",\"user\":\"$OWNER\",\"password\":\"$OWNER_PASSWORD\",\"machine\":\"laptop\",\"passphrase\":\"$ZENKUMO_PASSPHRASE\",\"unlock_itself\":${UNLOCK_ITSELF:-false}}" \
     "$url/api/setup" | _owner_secret)
   [ -n "$secret" ] || { echo "making the Owner with the Setup Code failed" >&2; return 1; }
   echo "$secret"
