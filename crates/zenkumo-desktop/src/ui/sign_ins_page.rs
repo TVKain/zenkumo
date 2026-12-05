@@ -12,7 +12,7 @@ use gpui_kit::{
 use zenkumo_instance::{AppPassword, ClientError, SignIn};
 
 use super::notice::{Kind, notice};
-use super::{Main, Screen, ZenkumoApp, muted, unreachable};
+use super::{InstanceView, Main, Screen, muted, unreachable};
 use crate::remember::KeptAppPassword;
 use crate::words::ago;
 use crate::{sign_ins, users};
@@ -28,7 +28,7 @@ enum Out {
     Everywhere,
 }
 
-pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+pub(super) fn render(main: &Main, address: &str, cx: &mut Context<InstanceView>) -> AnyElement {
     let mut page = v_flex().gap_4();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
@@ -46,7 +46,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
                     .outline()
                     .label("Sign out everywhere\u{2026}")
                     .on_click(cx.listener(|_, _, window, cx| {
-                        ZenkumoApp::confirm_sign_out(Out::Everywhere, window, cx);
+                        InstanceView::confirm_sign_out(Out::Everywhere, window, cx);
                     })),
             ),
     );
@@ -81,7 +81,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
 fn app_passwords_section(
     app_passwords: &[AppPassword],
     main: &Main,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> AnyElement {
     let kept = main.kept_app_password.as_deref();
     let mut section = v_flex()
@@ -124,7 +124,7 @@ fn app_passwords_section(
 fn app_password_row(
     app_password: &AppPassword,
     this_drive: bool,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> AnyElement {
     let name = app_password.name.clone();
     let made = ago(sign_ins::when(app_password.created_at));
@@ -174,7 +174,7 @@ fn app_password_row(
             .label("Revoke\u{2026}")
             .accessibility_label(SharedString::from(format!("Revoke {name}\u{2026}")))
             .on_click(cx.listener(move |_, _, window, cx| {
-                ZenkumoApp::confirm_revoke(revoke.clone(), window, cx);
+                InstanceView::confirm_revoke(revoke.clone(), window, cx);
             })),
         )
         .into_any_element()
@@ -189,7 +189,7 @@ struct Revoking {
     this_drive: bool,
 }
 
-fn row(sign_in: &SignIn, this_one: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn row(sign_in: &SignIn, this_one: bool, cx: &mut Context<InstanceView>) -> AnyElement {
     let machine = sign_in.machine.clone();
     let used = ago(sign_ins::when(sign_in.last_used));
     let label = if this_one {
@@ -229,21 +229,20 @@ fn row(sign_in: &SignIn, this_one: bool, cx: &mut Context<ZenkumoApp>) -> AnyEle
                 .label("Sign out\u{2026}")
                 .accessibility_label(SharedString::from(format!("Sign out {machine}\u{2026}")))
                 .on_click(cx.listener(move |_, _, window, cx| {
-                    ZenkumoApp::confirm_sign_out(out.clone(), window, cx);
+                    InstanceView::confirm_sign_out(out.clone(), window, cx);
                 })),
         )
         .into_any_element()
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     pub(super) fn load_sign_ins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let kept = self
-            .remembered
-            .app_password
-            .get()
+            .app_password_kept()
+            .and_then(|k| k.get())
             .as_deref()
             .and_then(KeptAppPassword::read)
             .map(|kept| kept.id);
@@ -397,7 +396,11 @@ impl ZenkumoApp {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(()) if revoking.this_drive => this.remembered.app_password.forget(),
+                    Ok(()) if revoking.this_drive => {
+                        if let Some(kept) = this.app_password_kept() {
+                            kept.forget();
+                        }
+                    }
                     Ok(()) => {}
                     Err(e) => {
                         if let Screen::Main(main) = &mut this.screen {

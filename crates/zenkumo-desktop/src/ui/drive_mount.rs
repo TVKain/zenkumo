@@ -3,6 +3,7 @@
 //! is mounted, with Open and Unmount.
 
 use super::clickable::{Busy, Clickable, button};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -14,7 +15,7 @@ use gpui_kit::{
 };
 
 use super::notice::{Kind, notice, titled};
-use super::{Main, Screen, ZenkumoApp, muted};
+use super::{InstanceView, Main, Screen, muted};
 use crate::app_password;
 use crate::mount::{self, ALLOW_BASIC_AUTH, DavLogin, MountError, Mounted, Os};
 use crate::remember::KeptAppPassword;
@@ -30,22 +31,36 @@ pub(super) enum DriveProblem {
     PlainHttpOnWindows,
 }
 
-/// The mounted Virtual Drive, kept app-wide: it stays mounted when the
-/// window closes to the tray, a window opened later shows it, and the
-/// tray's "Open the drive" opens it.
+/// The mounted Virtual Drives, each remembered Instance's own, kept
+/// app-wide: they stay mounted when the window closes to the tray, a
+/// window opened later shows them, and the tray's "Open the drive" opens
+/// them (#201).
 #[derive(Default)]
-pub struct KeptDrive(Option<Mounted>);
+pub struct KeptDrives(BTreeMap<u64, Mounted>);
 
-impl gpui_kit::Global for KeptDrive {}
+impl gpui_kit::Global for KeptDrives {}
 
-/// The Virtual Drive this app mounted, if it is mounted.
+/// Instance `id`'s Virtual Drive, if this app mounted it.
 #[must_use]
-pub fn kept_drive(cx: &gpui_kit::App) -> Option<Mounted> {
-    cx.try_global::<KeptDrive>().and_then(|k| k.0.clone())
+pub fn kept_drive(id: u64, cx: &gpui_kit::App) -> Option<Mounted> {
+    cx.try_global::<KeptDrives>()
+        .and_then(|k| k.0.get(&id).cloned())
 }
 
-pub(super) fn keep_drive(mounted: Option<Mounted>, cx: &mut gpui_kit::App) {
-    cx.set_global(KeptDrive(mounted));
+/// Every Virtual Drive this app mounted, by Instance.
+#[must_use]
+pub fn kept_drives(cx: &gpui_kit::App) -> Vec<(u64, Mounted)> {
+    cx.try_global::<KeptDrives>().map_or_else(Vec::new, |k| {
+        k.0.iter().map(|(id, m)| (*id, m.clone())).collect()
+    })
+}
+
+pub(super) fn keep_drive(id: u64, mounted: Option<Mounted>, cx: &mut gpui_kit::App) {
+    let drives = &mut cx.default_global::<KeptDrives>().0;
+    match mounted {
+        Some(m) => drives.insert(id, m),
+        None => drives.remove(&id),
+    };
 }
 
 /// Whether the Virtual Drive is mounted on this computer.
@@ -68,7 +83,7 @@ fn open_label(os: Os) -> &'static str {
 
 /// The toolbar's part: Open in …, or where it is mounted with Open and
 /// Unmount.
-pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<InstanceView>) -> AnyElement {
     match &main.drive {
         DriveState::Unmounted | DriveState::Mounting => {
             let mounting = matches!(main.drive, DriveState::Mounting);
@@ -130,7 +145,7 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
 }
 
 /// Why the last mount or unmount failed, above the page.
-pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyElement> {
+pub(super) fn problem(main: &Main, cx: &mut Context<InstanceView>) -> Option<AnyElement> {
     let shown = match main.drive_problem.as_ref()? {
         DriveProblem::Said(why) => notice("drive-problem", Kind::Problem, why.clone(), cx),
         DriveProblem::PlainHttpOnWindows => v_flex()
@@ -182,15 +197,16 @@ pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyEl
     Some(div().mb_4().child(shown).into_any_element())
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     fn mount_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(instance), Some(client)) = (self.instance.clone(), self.client.clone()) else {
+        let (Some(instance), Some(client), Some(id)) =
+            (self.instance.clone(), self.client.clone(), self.kept)
+        else {
             return;
         };
         let kept = self
-            .remembered
-            .app_password
-            .get()
+            .app_password_kept()
+            .and_then(|k| k.get())
             .as_deref()
             .and_then(KeptAppPassword::read);
         let Screen::Main(main) = &mut self.screen else {
@@ -229,7 +245,7 @@ impl ZenkumoApp {
                     // If it cannot be kept, the next mount makes another.
                     let _ = this
                         .remembered
-                        .app_password
+                        .app_password(id)
                         .set(&login.app_password.written());
                 }
                 if os.asks_for_the_app_password() {
@@ -250,7 +266,7 @@ impl ZenkumoApp {
                 if let Screen::Main(main) = &mut this.screen {
                     match result {
                         Ok(m) => {
-                            keep_drive(Some(m.clone()), cx);
+                            keep_drive(id, Some(m.clone()), cx);
                             main.drive = DriveState::Mounted(m);
                         }
                         Err(e) => {
@@ -310,6 +326,7 @@ impl ZenkumoApp {
         main.drive_problem = None;
         cx.notify();
         let run = self.runner.clone();
+        let id = self.kept;
         cx.spawn_in(window, async move |this, cx| {
             let unmount = m.unmount.clone();
             let result = cx.background_spawn(async move { run(&unmount) }).await;
@@ -317,7 +334,9 @@ impl ZenkumoApp {
                 if let Screen::Main(main) = &mut this.screen {
                     match result {
                         Ok(_) => {
-                            keep_drive(None, cx);
+                            if let Some(id) = id {
+                                keep_drive(id, None, cx);
+                            }
                             main.drive = DriveState::Unmounted;
                         }
                         Err(e) => {

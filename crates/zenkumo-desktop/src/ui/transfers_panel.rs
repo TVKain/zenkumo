@@ -11,24 +11,24 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Role,
-    SharedString, Styled, TestSupportExt, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, PathPromptOptions,
+    Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div, prelude::*, px,
 };
 use zenkumo_instance::files::Kind as EntryKind;
 
-use super::{Screen, ZenkumoApp, muted};
+use super::{InstanceView, Screen};
 use crate::files::child;
 use crate::transfers::{self, State, Stopped, Transfer, Transfers, free_path};
 use crate::words::size;
 
 /// How often the panel looks at the transfers while any is running.
-const REFRESH: Duration = Duration::from_millis(100);
+pub(super) const REFRESH: Duration = Duration::from_millis(100);
 
 /// How long, in refreshes, closing waits for cancelled transfers to tidy
 /// up after themselves before it closes regardless.
-const CLOSE_WAITS: u32 = 30;
+pub(super) const CLOSE_WAITS: u32 = 30;
 
 /// A transfer's id, and how it ended.
 type Ended = (u64, Result<(), Stopped>);
@@ -41,9 +41,6 @@ pub(super) struct TransferPanel {
     ended: (Sender<Ended>, Receiver<Ended>),
     /// Whether the panel is looking at the transfers.
     watching: bool,
-    /// Set once the window is to close when the transfers have stopped:
-    /// the refreshes waited so far.
-    closing: Option<u32>,
     /// Each upload's id, and the folder on the drive it goes into.
     pub into: HashMap<u64, String>,
     /// An upload asking about the names already in its folder.
@@ -57,7 +54,6 @@ impl Default for TransferPanel {
             collapsed: false,
             ended: channel(),
             watching: false,
-            closing: None,
             into: HashMap::new(),
             asking: None,
         }
@@ -87,7 +83,7 @@ impl TransferPanel {
     }
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Asks where the selected rows go, then downloads them: the Save
     /// dialog for one file, a folder picker for a folder or for several.
     pub(super) fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -225,14 +221,6 @@ impl ZenkumoApp {
                         let panel = &mut this.transfers;
                         panel.list.sample(Instant::now());
                         cx.notify();
-                        if let Some(waited) = &mut panel.closing {
-                            *waited += 1;
-                            if panel.list.running() == 0 || *waited >= CLOSE_WAITS {
-                                panel.watching = false;
-                                window.remove_window();
-                                return false;
-                            }
-                        }
                         let more = panel.list.running() > 0;
                         if !more {
                             panel.watching = false;
@@ -247,83 +235,62 @@ impl ZenkumoApp {
         })
         .detach();
     }
-
-    /// Whether the window may close now: with transfers running, it asks
-    /// first.
-    pub(super) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let running = self.transfers.list.running();
-        if running == 0 {
-            return true;
-        }
-        if self.transfers.closing.is_some() {
-            return false;
-        }
-        let app = cx.entity().downgrade();
-        let warning = format!(
-            "{running} transfer{} still running. Closing the window cancels {}, and a cancelled download leaves nothing behind.",
-            if running == 1 { " is" } else { "s are" },
-            if running == 1 { "it" } else { "them" },
-        );
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let app = app.clone();
-            dialog
-                .title("Close Zenkumo?")
-                .w(px(480.))
-                .child(
-                    div()
-                        .id("close-warning")
-                        .test_support()
-                        .aria_label(SharedString::from(warning.clone()))
-                        .child(muted(warning.clone(), cx)),
-                )
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            button("keep-open")
-                                .ghost()
-                                .label("Keep transferring")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            button("cancel-and-close")
-                                .danger()
-                                .label("Cancel transfers and close")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    app.update(cx, |this, cx| this.cancel_and_close(window, cx))
-                                        .ok();
-                                }),
-                        ),
-                )
-        });
-        false
-    }
-
-    fn cancel_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.transfers.list.cancel_all();
-        if self.transfers.list.running() == 0 {
-            window.remove_window();
-            return;
-        }
-        self.transfers.closing = Some(0);
-        self.watch_transfers(window, cx);
-    }
 }
 
-/// The panel, once there has been a transfer.
-pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Option<AnyElement> {
-    let mut summary = panel.list.summary()?;
+/// Another Instance's transfers, as the panel shows them: its view, its
+/// place in the window's list, and its name.
+struct Elsewhere {
+    view: Entity<InstanceView>,
+    index: usize,
+    label: String,
+}
+
+/// The other Instances that have had transfers this run.
+fn elsewhere(me: &InstanceView, cx: &Context<InstanceView>) -> Vec<Elsewhere> {
+    let Some(shell) = me.shell.upgrade() else {
+        return Vec::new();
+    };
+    shell
+        .read(cx)
+        .views()
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.entity_id() != cx.entity_id())
+        .filter(|(_, v)| v.read(cx).transfers.list.iter().next().is_some())
+        .map(|(index, v)| Elsewhere {
+            view: v.clone(),
+            index,
+            label: v.read(cx).label(),
+        })
+        .collect()
+}
+
+/// The panel, once there has been a transfer: this Instance's, and,
+/// under each one's name, every other Instance's (#201).
+pub(super) fn render(me: &InstanceView, cx: &mut Context<InstanceView>) -> Option<AnyElement> {
+    let panel = &me.transfers;
+    let others = elsewhere(me, cx);
+    let (mut done, mut total) = (0, 0);
+    for list in
+        std::iter::once(&panel.list).chain(others.iter().map(|o| &o.view.read(cx).transfers.list))
+    {
+        let count = list.iter().count();
+        total += count;
+        done += count - list.running();
+    }
+    if total == 0 {
+        return None;
+    }
+    let mut summary = format!("Transfers: {done} of {total} done");
     // Each row has its own; several at once also show what they add up to.
     if panel.list.running() > 1
         && let Some(pace) = panel.list.pace()
     {
         summary = format!("{summary} \u{b7} {pace}");
     }
-    let finished = panel.list.iter().any(|t| t.state != State::Running);
+    let finished = done > 0;
     let collapsed = panel.collapsed;
-    let theme = cx.theme();
+    let shell = me.shell.clone();
     let mut actions = h_flex().gap_1();
     if finished {
         actions = actions.child(
@@ -331,10 +298,17 @@ pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Opt
                 .ghost()
                 .small()
                 .label("Clear finished")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.transfers.list.clear_finished();
-                    cx.notify();
-                })),
+                .on_click(move |_, _, cx| {
+                    let Some(shell) = shell.upgrade() else {
+                        return;
+                    };
+                    for view in shell.read(cx).views().to_vec() {
+                        view.update(cx, |v, cx| {
+                            v.transfers.list.clear_finished();
+                            cx.notify();
+                        });
+                    }
+                }),
         );
     }
     actions = actions.child(
@@ -377,23 +351,81 @@ pub(super) fn render(panel: &TransferPanel, cx: &mut Context<ZenkumoApp>) -> Opt
         .aria_label("Transfers")
         .flex_shrink_0()
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(cx.theme().border)
         .child(bar);
     if !collapsed {
-        let mut rows = v_flex()
-            .id("transfer-list")
-            .max_h(px(176.))
-            .overflow_y_scroll()
-            .pb_2();
-        for t in panel.list.iter() {
-            rows = rows.child(row(t, panel.into.contains_key(&t.id), cx));
-        }
-        el = el.child(rows);
+        el = el.child(rows(me, &others, cx));
     }
     Some(el.into_any_element())
 }
 
-fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+/// Each transfer: this Instance's, then each other one's under its name.
+fn rows(me: &InstanceView, others: &[Elsewhere], cx: &Context<InstanceView>) -> AnyElement {
+    let panel = &me.transfers;
+    let mut list = v_flex()
+        .id("transfer-list")
+        .max_h(px(176.))
+        .overflow_y_scroll()
+        .pb_2();
+    let mine = cx.entity().downgrade();
+    if !others.is_empty() && panel.list.iter().next().is_some() {
+        list = list.child(instance_heading("transfers-here", me.label(), cx));
+    }
+    for t in panel.list.iter() {
+        let up = panel.into.contains_key(&t.id);
+        list = list.child(row(t, up, &format!("transfer-{}", t.id), &mine, cx));
+    }
+    for other in others {
+        list = list.child(instance_heading(
+            SharedString::from(format!("transfers-of-{}", other.index)),
+            other.label.clone(),
+            cx,
+        ));
+        let target = other.view.downgrade();
+        let view = other.view.read(cx);
+        let shown: Vec<AnyElement> = view
+            .transfers
+            .list
+            .iter()
+            .map(|t| {
+                let up = view.transfers.into.contains_key(&t.id);
+                let id = format!("transfer-{}-{}", other.index, t.id);
+                row(t, up, &id, &target, cx)
+            })
+            .collect();
+        list = list.children(shown);
+    }
+    list.into_any_element()
+}
+
+/// The name of the Instance whose transfers follow.
+fn instance_heading(
+    id: impl Into<SharedString>,
+    label: String,
+    cx: &Context<InstanceView>,
+) -> AnyElement {
+    div()
+        .id(gpui_kit::ElementId::Name(id.into()))
+        .test_support()
+        .aria_label(SharedString::from(label.clone()))
+        .px_4()
+        .pt_1()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+        .into_any_element()
+}
+
+/// One transfer, `key` naming its parts, cancelled through `of`: the
+/// view it belongs to.
+fn row(
+    t: &Transfer,
+    up: bool,
+    key: &str,
+    of: &WeakEntity<InstanceView>,
+    cx: &Context<InstanceView>,
+) -> AnyElement {
     let (done, total) = (t.progress.done(), t.progress.total());
     let name = &t.name;
     let percent = match (&t.state, total) {
@@ -417,7 +449,7 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     let id = t.id;
     let theme = cx.theme();
     let mut el = h_flex()
-        .id(SharedString::from(format!("transfer-{id}")))
+        .id(SharedString::from(key.to_owned()))
         .test_support()
         .aria_label(SharedString::from(said))
         .px_4()
@@ -442,12 +474,16 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         )
         .child(
             div().flex_1().min_w_0().child(
-                Progress::new(SharedString::from(format!("transfer-progress-{id}")))
-                    .value(percent)
-                    .accessibility_label(SharedString::from(format!(
-                        "{name} {}",
-                        if up { "uploaded" } else { "downloaded" }
-                    ))),
+                Progress::new(SharedString::from(key.replacen(
+                    "transfer-",
+                    "transfer-progress-",
+                    1,
+                )))
+                .value(percent)
+                .accessibility_label(SharedString::from(format!(
+                    "{name} {}",
+                    if up { "uploaded" } else { "downloaded" }
+                ))),
             ),
         )
         .child(
@@ -464,15 +500,21 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         );
     el = if t.state == State::Running {
         el.child(
-            button(SharedString::from(format!("cancel-transfer-{id}")))
+            button(SharedString::from(format!("cancel-{key}")))
                 .ghost()
                 .small()
                 .icon(IconName::Close)
                 .accessibility_label(SharedString::from(format!("Cancel {name}")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.transfers.list.cancel(id);
-                    cx.notify();
-                })),
+                .on_click({
+                    let of = of.clone();
+                    move |_, _, cx| {
+                        of.update(cx, |this, cx| {
+                            this.transfers.list.cancel(id);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                }),
         )
     } else {
         el.child(div().w(px(28.)))
@@ -482,18 +524,18 @@ fn row(t: &Transfer, up: bool, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     };
     v_flex()
         .child(el)
-        .child(failure(id, why, cx))
+        .child(failure(key, why, cx))
         .into_any_element()
 }
 
 /// Why a transfer failed, in full, under its name: past the icon and its gap.
-fn failure(id: u64, why: &str, cx: &App) -> AnyElement {
+fn failure(key: &str, why: &str, cx: &App) -> AnyElement {
     let mut why = why.to_owned();
     if let Some(first) = why.get_mut(..1) {
         first.make_ascii_uppercase();
     }
     div()
-        .id(SharedString::from(format!("transfer-{id}-why")))
+        .id(SharedString::from(format!("{key}-why")))
         .test_support()
         .aria_label(SharedString::from(why.clone()))
         .pl(px(44.))

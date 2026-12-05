@@ -151,6 +151,43 @@ impl Watch {
     }
 }
 
+/// What the tray says of every remembered Instance at once (#201): its
+/// first line and whether the icon gets its dot.
+///
+/// With one Instance, its own line; with several, the one needing
+/// attention named, or how many do, or that all is well.
+#[must_use]
+pub fn summary(watches: &[(String, &Watch)]) -> (String, bool) {
+    match watches {
+        [] => ("Zenkumo".into(), false),
+        [(_, watch)] => (watch.status_line(), watch.needs_attention()),
+        _ => {
+            let needing: Vec<_> = watches
+                .iter()
+                .filter(|(_, w)| w.needs_attention())
+                .collect();
+            match needing.as_slice() {
+                [] if watches.iter().all(|(_, w)| w.last.is_some()) => {
+                    ("All Storage Accounts Available".into(), false)
+                }
+                [] => ("Zenkumo".into(), false),
+                [(label, watch)] => (format!("{label}: {}", watch.status_line()), true),
+                more => (format!("{} Instances need attention", more.len()), true),
+            }
+        }
+    }
+}
+
+/// `notice` as told of the Instance named `label`, with several kept: the
+/// title says which.
+#[must_use]
+pub fn of_instance(notice: Notice, label: &str) -> Notice {
+    Notice {
+        title: format!("{label}: {}", notice.title),
+        body: notice.body,
+    }
+}
+
 fn unavailable(snapshot: &Snapshot) -> usize {
     snapshot
         .accounts

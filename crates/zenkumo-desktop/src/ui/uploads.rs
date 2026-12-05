@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*, px,
 };
 
-use super::{Screen, ZenkumoApp, muted};
+use super::{InstanceView, Screen, muted};
 use crate::files::kept_both;
 use crate::transfers::{self, Stopped};
 
@@ -90,7 +90,7 @@ impl Asking {
     }
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Asks for files, or for folders, to upload into the folder shown.
     pub(super) fn upload_picked(
         &mut self,

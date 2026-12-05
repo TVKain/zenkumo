@@ -1,6 +1,7 @@
 //! The window: sign in, unlock, then the drive's control panel.
 
 use clickable::{Busy, button};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -12,14 +13,14 @@ use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyBinding,
-    ParentElement, Render, Role, SharedString, Styled, Task, TestSupportExt, Window, div,
-    prelude::*, px,
+    ParentElement, Render, Role, SharedString, Styled, Task, TestSupportExt, WeakEntity, Window,
+    div, prelude::*, px,
 };
 use zenkumo_instance::{Client, ClientError, SignIns};
 
 use crate::mount::{self, Os, Runner};
 use crate::overview::{self, Loaded, Overview, Room, attention};
-use crate::remember::Remembered;
+use crate::remember::{KeptInstance, Remembered};
 use crate::sign_in::{Field, FieldError, Given, InstanceAddress, Reached, resume, sign_in};
 use crate::words::{ago, size};
 use notice::{Kind, notice, titled};
@@ -27,8 +28,10 @@ use notice::{Kind, notice, titled};
 mod accounts_page;
 pub mod clickable;
 mod drive_mount;
-pub use drive_mount::kept_drive;
+pub use drive_mount::{kept_drive, kept_drives};
 mod files_page;
+mod instances;
+pub use instances::ZenkumoApp;
 mod manage;
 mod moves;
 mod notice;
@@ -199,9 +202,17 @@ struct Main {
 /// How often the window looks at the Instance while it is open.
 const POLL_EVERY: Duration = Duration::from_secs(30);
 
-/// The whole window.
-pub struct ZenkumoApp {
-    remembered: Remembered,
+/// The window's view of one remembered Instance, signed in as one User,
+/// or of one being signed in to (#201). Each keeps its own pages, and its
+/// transfers run while another is shown.
+pub struct InstanceView {
+    remembered: Rc<Remembered>,
+    /// Which remembered Instance this is; none until signed in.
+    kept: Option<u64>,
+    /// The User it is signed in as, or was last.
+    user: String,
+    /// The window's list of Instances, which shows this one.
+    shell: WeakEntity<ZenkumoApp>,
     instance: Option<InstanceAddress>,
     client: Option<Arc<Client>>,
     screen: Screen,
@@ -229,6 +240,26 @@ pub struct ZenkumoApp {
     transfers: transfers_panel::TransferPanel,
 }
 
+/// How an Instance's view works, the same for each: the tests' tweaks.
+#[derive(Clone)]
+struct ViewConfig {
+    poll_every: Duration,
+    os: Os,
+    runner: Runner,
+    token_on_clipboard_for: Duration,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        ViewConfig {
+            poll_every: POLL_EVERY,
+            os: Os::this(),
+            runner: mount::for_real(),
+            token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
+        }
+    }
+}
+
 /// What the app signs in with.
 enum Credential {
     /// The secret of a Sign-in kept from before.
@@ -237,24 +268,31 @@ enum Credential {
     Typed(Given),
 }
 
-impl ZenkumoApp {
-    /// Signs in to the remembered Instance with the remembered Sign-in, or
-    /// asks for a name and Password.
-    pub fn new(remembered: Remembered, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        bind_page_keys(cx);
-        crate::theme::start(remembered.settings.theme(), window, cx);
-        let instance = remembered.settings.instance();
-        let token = remembered.tokens.get();
-        let mut app = ZenkumoApp {
+impl InstanceView {
+    /// Signs in to `kept` with its remembered Sign-in, or, with none or no
+    /// secret kept, asks for a name and Password.
+    fn new(
+        remembered: Rc<Remembered>,
+        kept: Option<KeptInstance>,
+        shell: WeakEntity<ZenkumoApp>,
+        config: &ViewConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let token = kept.as_ref().and_then(|k| remembered.sign_in(k.id).get());
+        let mut app = InstanceView {
             remembered,
-            instance: instance.clone(),
+            kept: kept.as_ref().map(|k| k.id),
+            user: kept.as_ref().map_or_default(|k| k.user.clone()),
+            shell,
+            instance: kept.as_ref().map(|k| k.address.clone()),
             client: None,
             screen: Screen::Connecting,
-            poll_every: POLL_EVERY,
+            poll_every: config.poll_every,
             polling: None,
-            os: Os::this(),
-            runner: mount::for_real(),
-            token_on_clipboard_for: drive_mount::TOKEN_ON_CLIPBOARD,
+            os: config.os,
+            runner: config.runner.clone(),
+            token_on_clipboard_for: config.token_on_clipboard_for,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
             naming: None,
@@ -262,36 +300,33 @@ impl ZenkumoApp {
             user_form: None,
             transfers: transfers_panel::TransferPanel::default(),
         };
-        let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |this, cx| this.should_close(window, cx))
-                .unwrap_or(true)
-        });
-        match (instance, token) {
-            (Some(instance), Some(token)) => {
-                Self::reach(instance, Credential::Kept(token), window, cx);
+        match (kept, token) {
+            (Some(kept), Some(token)) => {
+                Self::reach(kept.address, Credential::Kept(token), window, cx);
             }
             _ => app.show_sign_in(None, window, cx),
         }
         app
     }
 
-    /// Looks at the Instance every `every`, not every 30 seconds.
-    #[must_use]
-    pub fn polling_every(mut self, every: Duration) -> Self {
-        self.poll_every = every;
-        self
+    /// Which remembered Instance this is, once signed in.
+    pub(crate) fn kept(&self) -> Option<u64> {
+        self.kept
     }
 
-    /// Mounts the Virtual Drive as on `os`, running its commands with
-    /// `runner`, and takes the Sign-in secret off the clipboard after
-    /// `token_clears_after` there.
-    #[must_use]
-    pub fn mounting_with(mut self, os: Os, runner: Runner, token_clears_after: Duration) -> Self {
-        self.os = os;
-        self.runner = runner;
-        self.token_on_clipboard_for = token_clears_after;
-        self
+    /// How the app names this Instance: *user @ host*, or the address
+    /// alone before signing in.
+    pub(crate) fn label(&self) -> String {
+        match (&self.instance, self.user.is_empty()) {
+            (Some(i), false) => format!("{} @ {}", self.user, crate::remember::host_name(&i.url)),
+            (Some(i), true) if !i.url.trim().is_empty() => i.url.clone(),
+            _ => "New Instance".to_owned(),
+        }
+    }
+
+    /// The App Password this view's Instance mounts its drive with.
+    fn app_password_kept(&self) -> Option<Box<dyn crate::remember::TokenStore>> {
+        self.kept.map(|id| self.remembered.app_password(id))
     }
 
     fn show_sign_in(
@@ -309,7 +344,7 @@ impl ZenkumoApp {
         // Trying again keeps the name typed; the Password is typed afresh.
         let typed_user = match &self.screen {
             Screen::SignIn(form) => form.user.read(cx).value().to_string(),
-            _ => String::new(),
+            _ => self.user.clone(),
         };
         let user = cx.new(|cx| InputState::new(window, cx).default_value(typed_user));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -330,7 +365,13 @@ impl ZenkumoApp {
             Some(Field::User) => &user,
             Some(Field::Password) => &password,
             Some(Field::SetupCode) => &setup_code,
-            _ if self.instance.is_some() => &user,
+            _ if self
+                .instance
+                .as_ref()
+                .is_some_and(|i| !i.url.trim().is_empty()) =>
+            {
+                &user
+            }
             _ => &address,
         };
         focus.update(cx, |input, cx| input.focus(window, cx));
@@ -377,6 +418,10 @@ impl ZenkumoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let user = match &credential {
+            Credential::Kept(_) => None,
+            Credential::Typed(given) => Some(given.user.clone()),
+        };
         cx.spawn_in(window, async move |this, cx| {
             let tried = instance.clone();
             let result = cx
@@ -393,12 +438,27 @@ impl ZenkumoApp {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok((client, reached, kept)) => {
+                Ok((client, reached, secret)) => {
+                    let typed = user.is_some();
+                    if let Some(user) = user {
+                        this.user = user;
+                    }
                     // Losing the settings file only means asking again
                     // at the next launch.
-                    let _ = this.remembered.settings.remember(&instance);
-                    let _ = this.remembered.tokens.set(&kept);
+                    if let Ok(id) = this
+                        .remembered
+                        .signed_in(this.kept, &this.user, &instance, &secret)
+                    {
+                        this.kept = Some(id);
+                    }
+                    let me = cx.entity();
+                    let (id, user, url) = (this.kept, this.user.clone(), instance.url.clone());
                     this.instance = Some(instance);
+                    this.shell
+                        .update(cx, |shell, cx| {
+                            shell.signed_in(&me, typed, id, &user, &url, cx);
+                        })
+                        .ok();
                     this.client = Some(Arc::new(client));
                     match reached {
                         Reached::Locked => this.show_unlock(None, window, cx),
@@ -493,10 +553,13 @@ impl ZenkumoApp {
             users_done: None,
             users_problem: None,
             settings: None,
-            drive: drive_mount::kept_drive(cx).map_or(
-                drive_mount::DriveState::Unmounted,
-                drive_mount::DriveState::Mounted,
-            ),
+            drive: self
+                .kept
+                .and_then(|id| drive_mount::kept_drive(id, cx))
+                .map_or(
+                    drive_mount::DriveState::Unmounted,
+                    drive_mount::DriveState::Mounted,
+                ),
             drive_problem: None,
             upkeep: None,
             upkeep_done: None,
@@ -582,14 +645,25 @@ impl ZenkumoApp {
         .detach();
     }
 
-    /// Signs this computer out: its Sign-in ends on the Instance, if it can
-    /// be reached, and the app forgets the Instance and the Sign-in.
+    /// Signs this computer out of this Instance: its Sign-in ends there, if
+    /// it can be reached, and the app forgets it (#201).
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end(cx);
+        let me = cx.entity();
+        if let Some(shell) = self.shell.upgrade() {
+            shell.update(cx, |shell, cx| shell.removed(&me, window, cx));
+        } else {
+            self.show_sign_in(None, window, cx);
+        }
+    }
+
+    /// Ends this view's Sign-in, unmounts its drive, cancels its transfers
+    /// and forgets it, without waiting for the Instance.
+    pub(crate) fn end(&mut self, cx: &mut Context<Self>) {
         if let Some(client) = self.client.clone() {
             let kept = self
-                .remembered
-                .app_password
-                .get()
+                .app_password_kept()
+                .and_then(|k| k.get())
                 .as_deref()
                 .and_then(crate::remember::KeptAppPassword::read);
             // Not waited for: an Instance out of reach mustn't hold up
@@ -604,12 +678,13 @@ impl ZenkumoApp {
             .detach();
         }
         self.unmount_on_sign_out();
-        drive_mount::keep_drive(None, cx);
+        if let Some(id) = self.kept.take() {
+            drive_mount::keep_drive(id, None, cx);
+            self.remembered.forget(id);
+        }
         self.transfers.list.cancel_all();
-        self.remembered.forget();
-        self.instance = None;
+        self.polling = None;
         self.client = None;
-        self.show_sign_in(None, window, cx);
     }
 
     fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -698,6 +773,9 @@ impl ZenkumoApp {
                 cx,
             ));
         }
+        if let Some(others) = instances::others_on_sign_in(self, cx) {
+            card = card.child(others);
+        }
         if let Some(why) = &self.remembered.no_keychain {
             card = card.child(muted(
                 format!("This computer has no keychain to keep its Sign-in in ({why}), so you will sign in again at each launch."),
@@ -772,7 +850,8 @@ impl ZenkumoApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Zenkumo"),
             )
-            .child(menu);
+            .child(menu)
+            .footer(instances::switcher(self, cx));
         let address = self.instance.as_ref().map_or_default(|i| i.url.clone());
         let toolbar =
             h_flex()
@@ -799,7 +878,15 @@ impl ZenkumoApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(main.page.title()),
                         )
-                        .child(div().min_w_0().truncate().child(muted(address.clone(), cx))),
+                        .child(
+                            div()
+                                .id("instance-address")
+                                .test_support()
+                                .aria_label(SharedString::from(address.clone()))
+                                .min_w_0()
+                                .truncate()
+                                .child(muted(address.clone(), cx)),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -843,13 +930,13 @@ impl ZenkumoApp {
                             .children(drive_mount::problem(main, cx))
                             .child(body),
                     )
-                    .children(transfers_panel::render(&self.transfers, cx)),
+                    .children(transfers_panel::render(self, cx)),
             )
             .into_any_element()
     }
 }
 
-impl Render for ZenkumoApp {
+impl Render for InstanceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.screen {
             Screen::Connecting => centered(muted("Reaching the Instance\u{2026}", cx), cx),
@@ -884,7 +971,7 @@ impl Render for ZenkumoApp {
     }
 }
 
-fn render_overview(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn render_overview(main: &Main, address: &str, cx: &mut Context<InstanceView>) -> AnyElement {
     let mut page = v_flex().gap_4();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
@@ -973,7 +1060,7 @@ fn unreachable(
     as_of: Option<SystemTime>,
     address: &str,
     retrying: bool,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> impl IntoElement {
     let last = as_of.map_or_else(|| "never".to_owned(), ago);
     let title = format!("Can't reach the Instance at {address}");

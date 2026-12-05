@@ -18,7 +18,7 @@ use gpui_kit::{
 use zenkumo_instance::Client;
 
 use super::notice::{Kind, notice};
-use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
+use super::{InstanceView, Main, Screen, field, muted, unreachable};
 use crate::autostart::Autostart;
 use crate::settings::{self, PassphraseField, PassphraseForm};
 use crate::theme::ThemeChoice;
@@ -34,7 +34,7 @@ pub struct LaunchAtLogin {
 
 impl gpui_kit::Global for LaunchAtLogin {}
 
-pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+pub(super) fn render(main: &Main, address: &str, cx: &mut Context<InstanceView>) -> AnyElement {
     let mut page = v_flex().gap_6();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
@@ -62,7 +62,7 @@ fn section(title: &str, about: &str, body: impl IntoElement, cx: &App) -> impl I
         .child(body)
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Makes the Settings page's state the first time it is shown.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
@@ -99,7 +99,7 @@ struct YourPassword {
 }
 
 pub(super) struct SettingsPage {
-    app: WeakEntity<ZenkumoApp>,
+    app: WeakEntity<InstanceView>,
     client: Arc<Client>,
     /// The Replication Factor being chosen, until it is applied.
     pending: Option<u32>,
@@ -121,7 +121,7 @@ pub(super) struct SettingsPage {
 
 impl SettingsPage {
     fn new(
-        app: WeakEntity<ZenkumoApp>,
+        app: WeakEntity<InstanceView>,
         client: Arc<Client>,
         window: &mut Window,
         cx: &mut Context<Self>,
