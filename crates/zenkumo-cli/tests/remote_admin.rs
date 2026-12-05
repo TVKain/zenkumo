@@ -82,7 +82,7 @@ fn every_administration_command_gives_the_same_result_on_the_instance_as_locally
     let served = TempDir::new().unwrap();
     let token = drive_with_a_file(&served);
     let instance = Instance::start(&served);
-    signed_in(&served, &instance.url, &token, "pw")
+    signed_in(&served, &instance.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
@@ -90,12 +90,12 @@ fn every_administration_command_gives_the_same_result_on_the_instance_as_locally
     for args in SCRIPT {
         let local = Outcome::of(
             on_the_box(&here)
-                .env("ZENKUMO_NEW_PASSPHRASE", "new pw")
+                .env("ZENKUMO_NEW_PASSPHRASE", "new pw for the tests")
                 .args(*args),
         );
         let remote = Outcome::of(
-            signed_in(&served, &instance.url, &token, "pw")
-                .env("ZENKUMO_NEW_PASSPHRASE", "new pw")
+            signed_in(&served, &instance.url, &token, "pw for the tests")
+                .env("ZENKUMO_NEW_PASSPHRASE", "new pw for the tests")
                 .args(*args),
         );
         assert_eq!(remote, local, "zenkumo {}", args.join(" "));
@@ -104,7 +104,7 @@ fn every_administration_command_gives_the_same_result_on_the_instance_as_locally
     // The new Passphrase took on the Instance, as it did locally.
     drop(instance);
     on_the_box(&served)
-        .env("ZENKUMO_PASSPHRASE", "new pw")
+        .env("ZENKUMO_PASSPHRASE", "new pw for the tests")
         .arg("status")
         .assert()
         .success();
@@ -115,7 +115,7 @@ fn a_login_entered_signed_in_is_used_on_the_instance_and_kept_only_there() {
     let tmp = TempDir::new().unwrap();
     let token = drive_with_an_owner(&tmp);
     let instance = Instance::start(&tmp);
-    signed_in(&tmp, &instance.url, &token, "pw")
+    signed_in(&tmp, &instance.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
@@ -123,7 +123,7 @@ fn a_login_entered_signed_in_is_used_on_the_instance_and_kept_only_there() {
     // The signed-in machine runs somewhere else; the folder is the Instance's.
     let device = tmp.path().join("device");
     std::fs::create_dir(&device).unwrap();
-    signed_in(&tmp, &instance.url, &token, "pw")
+    signed_in(&tmp, &instance.url, &token, "pw for the tests")
         .current_dir(&device)
         .args(["account", "add", "disk", "local-dir", "--path", "blobs"])
         .assert()
@@ -139,13 +139,13 @@ fn the_instance_refuses_a_passphrase_change_without_the_current_one() {
     let served = TempDir::new().unwrap();
     let token = drive_with_a_file(&served);
     let instance = Instance::start(&served);
-    signed_in(&served, &instance.url, &token, "pw")
+    signed_in(&served, &instance.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
 
     signed_in(&served, &instance.url, &token, "guessed")
-        .env("ZENKUMO_NEW_PASSPHRASE", "taken over")
+        .env("ZENKUMO_NEW_PASSPHRASE", "taken over by a guess")
         .args(["passphrase", "change"])
         .assert()
         .failure()
@@ -153,7 +153,7 @@ fn the_instance_refuses_a_passphrase_change_without_the_current_one() {
 
     drop(instance);
     on_the_box(&served)
-        .env("ZENKUMO_PASSPHRASE", "pw")
+        .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .arg("status")
         .assert()
         .success();

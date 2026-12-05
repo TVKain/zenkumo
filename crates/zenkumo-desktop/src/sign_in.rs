@@ -2,7 +2,7 @@
 //! gives, checked against the Instance itself (ADR 0013).
 
 use serde::{Deserialize, Serialize};
-use zenkumo_core::{MIN_PASSWORD_CHARS, SignInSecret};
+use zenkumo_core::SignInSecret;
 
 use crate::form::first_wrong;
 use zenkumo_instance::{Client, ClientError, SignInDetails};
@@ -146,13 +146,8 @@ pub fn check(field: Field, address: &InstanceAddress, given: &Given) -> Option<S
         Field::Password if given.password.is_empty() => Some("Give your Password".to_owned()),
         // A new Owner's Password is held to the rule; a User's own was
         // when it was made.
-        Field::Password
-            if !given.setup_code.trim().is_empty()
-                && given.password.chars().count() < MIN_PASSWORD_CHARS =>
-        {
-            Some(format!(
-                "A Password needs at least {MIN_PASSWORD_CHARS} characters"
-            ))
+        Field::Password if !given.setup_code.trim().is_empty() => {
+            crate::form::new_secret(&given.password, "Give your Password")
         }
         Field::Password | Field::SetupCode => None,
     }

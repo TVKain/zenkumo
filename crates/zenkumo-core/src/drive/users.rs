@@ -14,10 +14,6 @@ use crate::catalog::{AppPasswordRecord, Catalog, PasswordRecord, SignInRecord, U
 use crate::crypto::{KdfParams, hash_password, random_bytes};
 use crate::error::{Error, Result};
 
-/// The fewest characters a Password may have. Nothing else is asked of it,
-/// as NIST advises.
-pub const MIN_PASSWORD_CHARS: usize = 12;
-
 /// The most characters a User's or a machine's name may have.
 const MAX_NAME_CHARS: usize = 64;
 
@@ -302,8 +298,8 @@ fn key(given: &str) -> String {
 }
 
 fn new_password(password: &str, kdf: KdfParams) -> Result<PasswordRecord> {
-    if password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(Error::PasswordTooShort);
+    if let Some(weakness) = crate::secret::weakness(password) {
+        return Err(Error::WeakPassword(weakness));
     }
     let salt = random_bytes::<16>().to_vec();
     Ok(PasswordRecord {

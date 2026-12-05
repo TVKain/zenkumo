@@ -147,7 +147,7 @@ impl Drop for Instance {
 pub fn on_the_box(tmp: &TempDir) -> Command {
     let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("home"))
-        .env("ZENKUMO_PASSPHRASE", "pw")
+        .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .current_dir(tmp.path());
     cmd
 }
@@ -171,7 +171,7 @@ pub fn not_signed_in(tmp: &TempDir, url: &str) -> Command {
     cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
         .env("ZENKUMO_INSTANCE", url)
         .env_remove("ZENKUMO_TOKEN")
-        .env("ZENKUMO_PASSPHRASE", "pw")
+        .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .current_dir(tmp.path());
     cmd
 }

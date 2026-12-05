@@ -205,7 +205,7 @@ fn unlocked_instance(tmp: &TempDir, storage: bool) -> (Instance, String) {
     }
     let app = app_password(tmp);
     let instance = Instance::start(tmp);
-    signed_in(tmp, &instance.url, &token, "pw")
+    signed_in(tmp, &instance.url, &token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
@@ -531,7 +531,7 @@ fn a_drain_and_a_scrub_while_files_are_put_leave_every_file_readable_and_replica
     }
     let app = app_password(&tmp);
     let instance = Instance::start(&tmp);
-    let laptop = || signed_in(&tmp, &instance.url, &token, "pw");
+    let laptop = || signed_in(&tmp, &instance.url, &token, "pw for the tests");
     laptop().arg("unlock").assert().success();
     let files: Vec<(String, Vec<u8>)> = (0..6)
         .map(|i| (format!("/f{i}.bin"), pattern(i, 9 * 1024 * 1024)))

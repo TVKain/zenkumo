@@ -1,5 +1,5 @@
-use crate::drive::users::MIN_PASSWORD_CHARS;
 use crate::provider::ProviderError;
+use crate::secret::Weakness;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -55,8 +55,12 @@ pub enum Error {
     /// A wrong name or Password: which of the two isn't said.
     #[error("wrong name or Password")]
     WrongPassword,
-    #[error("a Password needs at least {MIN_PASSWORD_CHARS} characters")]
-    PasswordTooShort,
+    /// A new Password that won't do (#240).
+    #[error("{}", .0.refusal("Password"))]
+    WeakPassword(Weakness),
+    /// A new Passphrase that won't do (#240).
+    #[error("{}", .0.refusal("Passphrase"))]
+    WeakPassphrase(Weakness),
     /// A User's or a machine's name that can't be used, and why.
     #[error("{0}")]
     InvalidName(String),

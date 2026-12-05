@@ -40,7 +40,7 @@ fn status_once(
 ) -> String {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let out = signed_in(tmp, &instance.url, token, "pw")
+        let out = signed_in(tmp, &instance.url, token, "pw for the tests")
             .arg("status")
             .assert()
             .success();
@@ -55,7 +55,7 @@ fn status_once(
 
 fn serve_unlocked(tmp: &TempDir, token: &str) -> Instance {
     let instance = Instance::start_with(tmp, &["--listen", "127.0.0.1:0", "--check-every", "1s"]);
-    signed_in(tmp, &instance.url, token, "pw")
+    signed_in(tmp, &instance.url, token, "pw for the tests")
         .arg("unlock")
         .assert()
         .success();
@@ -119,7 +119,7 @@ fn a_storage_account_that_comes_back_is_used_again_without_a_restart() {
 
     let instance = serve_unlocked(&tmp, &token);
     let ls = || {
-        let out = signed_in(&tmp, &instance.url, &token, "pw")
+        let out = signed_in(&tmp, &instance.url, &token, "pw for the tests")
             .args(["account", "ls"])
             .assert()
             .success();

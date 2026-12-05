@@ -471,7 +471,8 @@ fn status_for(e: &Error) -> StatusCode {
         }
         Error::EmptyPassphrase
         | Error::InvalidPath(_)
-        | Error::PasswordTooShort
+        | Error::WeakPassword(_)
+        | Error::WeakPassphrase(_)
         | Error::InvalidName(_) => StatusCode::BAD_REQUEST,
         Error::UnknownUser(_)
         | Error::UnknownSignIn(_)

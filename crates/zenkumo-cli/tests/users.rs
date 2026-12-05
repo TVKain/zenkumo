@@ -56,7 +56,7 @@ fn served(tmp: &TempDir) -> (Instance, String) {
 }
 
 fn as_user(tmp: &TempDir, url: &str, token: &str) -> Command {
-    signed_in(tmp, url, token, "pw")
+    signed_in(tmp, url, token, "pw for the tests")
 }
 
 /// Whether the Instance still knows `token`.

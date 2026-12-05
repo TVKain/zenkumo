@@ -2,7 +2,7 @@
 //! and nothing an Admin does reaches the Owner.
 
 use common::Fixture;
-use zenkumo_core::{Act, Error, LockedDrive, Role, SignedIn};
+use zenkumo_core::{Act, Error, LockedDrive, Role, SignedIn, Weakness};
 
 mod common;
 
@@ -56,7 +56,7 @@ fn every_user_added_is_an_admin_and_the_list_shows_each_role() {
     ));
     assert!(matches!(
         locked.add_user(&admin, "Chi", "short"),
-        Err(Error::PasswordTooShort)
+        Err(Error::WeakPassword(Weakness::TooShort { .. }))
     ));
 }
 

@@ -127,10 +127,15 @@ fn type_into(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str,
 
 /// Scrolls the page to its end.
 fn scroll_down(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    scroll_by(cx, window, 5000.);
+}
+
+/// Scrolls the page down by `pixels`.
+fn scroll_by(cx: &mut TestAppContext, window: AnyWindowHandle, pixels: f32) {
     cx.update_window(window, |_, window, cx| {
         window.scroll(
             "page",
-            ScrollDelta::Pixels(Point::new(px(0.), px(-5000.))),
+            ScrollDelta::Pixels(Point::new(px(0.), px(-pixels))),
             cx,
         );
     })
@@ -253,9 +258,10 @@ async fn a_new_owners_short_password_is_said_under_the_password_until_it_is_long
     type_into(cx, window, "user", common::OWNER);
     type_into(cx, window, "setup-code", &code);
     type_into(cx, window, "password", "short");
+    assert_eq!(label(cx, window, "password-hint"), "5 of 12 characters");
     click(cx, window, "sign-in");
 
-    assert!(label(cx, window, "password-error").contains("at least 12 characters"));
+    assert_eq!(label(cx, window, "password-error"), "5 of 12 characters");
     assert!(!exists(cx, window, "setup-code-error"));
 
     // Checked as it is typed from now on: fixed, it clears.
@@ -713,7 +719,10 @@ async fn the_passphrase_is_changed_with_the_current_one(cx: &mut TestAppContext)
     scroll_down(cx, window);
     type_into(cx, window, "current-passphrase", "guess");
     type_into(cx, window, "new-passphrase", "new pw");
-    type_into(cx, window, "repeat-passphrase", "new pw");
+    assert_eq!(label(cx, window, "new-passphrase-hint"), "6 of 12 characters");
+    type_into(cx, window, "new-passphrase", " for the drive");
+    assert_eq!(label(cx, window, "new-passphrase-hint"), "Will be accepted");
+    type_into(cx, window, "repeat-passphrase", "new pw for the drive");
     click(cx, window, "change-passphrase");
     wait_for_id(cx, window, "current-passphrase-error").await;
 
@@ -723,9 +732,9 @@ async fn the_passphrase_is_changed_with_the_current_one(cx: &mut TestAppContext)
     let still_old = zenkumo_desktop::settings::change_passphrase(
         &instance.client(),
         &zenkumo_desktop::settings::PassphraseForm {
-            current: "new pw".into(),
-            new: "x".into(),
-            repeat: "x".into(),
+            current: "new pw for the drive".into(),
+            new: "and another one after".into(),
+            repeat: "and another one after".into(),
         },
     );
     assert!(still_old.is_ok());
@@ -2117,6 +2126,7 @@ async fn your_password_is_changed_in_settings_and_your_other_computers_sign_out(
     type_into(cx, window, "current-password", common::PASSWORD);
     type_into(cx, window, "new-password", "a new password, long enough");
     type_into(cx, window, "repeat-password", "a new password, long enough");
+    scroll_by(cx, window, 200.);
     click(cx, window, "change-password");
 
     wait_for_id(cx, window, "password-changed").await;

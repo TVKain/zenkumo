@@ -26,7 +26,7 @@ const BIG: usize = 20 * 1024 * 1024;
 fn on_the_box(tmp: &TempDir, discord: &FakeDiscord) -> assert_cmd::Command {
     let mut cmd = common::zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("home"))
-        .env("ZENKUMO_PASSPHRASE", "pw")
+        .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .env("ZENKUMO_DISCORD_TOKEN", TOKEN)
         .env("ZENKUMO_DISCORD_API", discord.api())
         .current_dir(tmp.path());
@@ -48,7 +48,7 @@ fn killed_at_held_upload(
 ) {
     let mut child = Process::new(zenkumo_bin())
         .env("ZENKUMO_HOME", tmp.path().join("home"))
-        .env("ZENKUMO_PASSPHRASE", "pw")
+        .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .env("ZENKUMO_DISCORD_API", discord.api())
         .current_dir(tmp.path())
         .args(args)
@@ -249,7 +249,7 @@ fn changes_made_before_an_unclean_stop_reach_a_snapshot_once_running_again() {
             &["--listen", "127.0.0.1:0"],
             &[("ZENKUMO_DISCORD_API", Path::new(&api))],
         );
-        common::signed_in(&tmp, &instance.url, &token, "pw")
+        common::signed_in(&tmp, &instance.url, &token, "pw for the tests")
             .arg("unlock")
             .assert()
             .success();

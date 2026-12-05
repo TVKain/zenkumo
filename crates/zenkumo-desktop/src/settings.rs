@@ -57,10 +57,7 @@ pub fn check_passphrase(field: PassphraseField, form: &PassphraseForm) -> Option
             .current
             .is_empty()
             .then(|| "Give the Passphrase you have now".to_owned()),
-        PassphraseField::New => form
-            .new
-            .is_empty()
-            .then(|| "Choose a new Passphrase".to_owned()),
+        PassphraseField::New => crate::form::new_secret(&form.new, "Choose a new Passphrase"),
         PassphraseField::Repeat => {
             (form.repeat != form.new).then(|| "The two new Passphrases differ".to_owned())
         }

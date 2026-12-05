@@ -18,7 +18,7 @@ use gpui_kit::{
 use zenkumo_instance::Client;
 
 use super::notice::{Kind, notice};
-use super::{InstanceView, Main, Screen, field, muted, unreachable, watch};
+use super::{InstanceView, Main, Screen, field, hinted, muted, unreachable, watch};
 use crate::autostart::Autostart;
 use crate::form::{Checks, first_wrong};
 use crate::settings::{self, PASSPHRASE_FIELDS, PassphraseField, PassphraseForm, check_passphrase};
@@ -414,12 +414,13 @@ impl SettingsPage {
                 "current-password-error",
                 cx,
             ))
-            .child(field(
+            .child(hinted(
                 "New Password",
                 Input::new(new)
                     .id("new-password")
                     .aria_label("New Password")
                     .mask_toggle(),
+                Some((crate::form::secret_hint(&typed.new), "new-password-hint")),
                 error_on(users::Field::New),
                 "new-password-error",
                 cx,
@@ -550,12 +551,13 @@ impl SettingsPage {
                 "current-passphrase-error",
                 cx,
             ))
-            .child(field(
+            .child(hinted(
                 "New Passphrase",
                 Input::new(&self.new)
                     .id("new-passphrase")
                     .aria_label("New Passphrase")
                     .mask_toggle(),
+                Some((crate::form::secret_hint(&typed.new), "new-passphrase-hint")),
                 error_on(PassphraseField::New),
                 "new-passphrase-error",
                 cx,

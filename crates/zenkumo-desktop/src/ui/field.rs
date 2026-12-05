@@ -23,11 +23,12 @@ pub(super) fn field(
     hinted(label, input, None, error, error_id, cx)
 }
 
-/// A field with `hint` under it, which its problem takes the place of.
+/// A field with a hint under it, which its problem takes the place of:
+/// the hint's text and its element's id.
 pub(super) fn hinted(
     label: impl Into<SharedString>,
     input: Input,
-    hint: Option<SharedString>,
+    hint: Option<(String, &'static str)>,
     error: Option<String>,
     error_id: &'static str,
     cx: &App,
@@ -57,8 +58,11 @@ pub(super) fn hinted(
                 .text_color(cx.theme().danger)
                 .child(error),
         ),
-        (None, Some(hint)) => column.child(
+        (None, Some((hint, hint_id))) => column.child(
             div()
+                .id(hint_id)
+                .test_support()
+                .aria_label(SharedString::from(hint.clone()))
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(hint),
