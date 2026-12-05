@@ -1,8 +1,8 @@
 # Zenkumo
 
-A single-user, self-hosted cloud aggregator. It pools many storage accounts, across different cloud platforms, into one Virtual Drive, keeping Replicas of each file on several of them so that losing any one account loses no data. The Instance encrypts every file before any of it reaches a storage account.
+A self-hosted cloud aggregator. It pools many storage accounts, across different cloud platforms, into one Virtual Drive, keeping Replicas of each file on several of them so that losing any one account loses no data. The Instance encrypts every file before any of it reaches a storage account.
 
-A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive over WebDAV. You reach it from any computer, with the `zenkumo` command line or the desktop app, by signing in with your name and **Password**. Each computer's **Sign-in** can be signed out on its own. File managers and other WebDAV clients sign in with your name and an **App Password**, which you can revoke on its own. The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
+A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive over WebDAV. You reach it from any computer, with the `zenkumo` command line or the desktop app, by signing in with your name and **Password**. The first **User** is the **Owner**; every User added after is an **Admin**. Each computer's **Sign-in** can be signed out on its own. File managers and other WebDAV clients sign in with your name and an **App Password**, which you can revoke on its own. The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Install
 
@@ -23,9 +23,37 @@ Check a download against `SHA256SUMS`:
 sha256sum --ignore-missing -c SHA256SUMS
 ```
 
+### The first start
+
+`zenkumo serve` starts the Instance. A new Instance has no Users: it prints a one-time **Setup Code** in its log (`docker compose logs zenkumo`). Whoever signs in with it chooses a name and Password and becomes the Owner, from the desktop app or the command line:
+
+```sh
+zenkumo --instance https://zenkumo.example setup
+```
+
+Each later User is added by an Admin, with their first Password, and then signs in with `login`. Setting `ZENKUMO_INSTANCE` saves passing `--instance` each time:
+
+```sh
+export ZENKUMO_INSTANCE=https://zenkumo.example
+zenkumo user add alice    # an Admin, adding Alice
+zenkumo login             # Alice, on their own computer
+```
+
+For a file manager or other WebDAV client, make an App Password and sign in with your name and it. See [WebDAV clients](docs/user/webdav-clients.md).
+
+```sh
+zenkumo app-password add laptop-files
+```
+
+`zenkumo sign-in list` lists your Sign-ins, `sign-in sign-out` signs one out, and `app-password revoke` revokes an App Password. See [Signing in](docs/user/signing-in.md) and [Users](docs/operation/users.md).
+
 ### The desktop app
 
-The desktop app signs in with the Instance's address, your name and your Password. On a new Instance, the first sign-in also takes the **Setup Code** the Instance prints at startup, in its log (`docker compose logs zenkumo`): it makes you the Owner, with the name and Password you chose, and works once.
+The desktop app signs in with the Instance's address, your name and your Password. On a new Instance, the first sign-in also takes the Setup Code, and makes you the Owner.
+
+The app can stay signed in to several Instances: "Add an Instance" at the foot of the sidebar signs in to another, and the list there switches between them. Signing out of one keeps the others.
+
+Each Sign-in's secret is kept in the OS keychain: Keychain on macOS, Credential Manager on Windows, and the Secret Service keyring, such as GNOME Keyring or KWallet, on Linux.
 
 The builds are **not signed** yet (#136), so each OS warns about them the first time:
 
@@ -38,9 +66,9 @@ The builds are **not signed** yet (#136), so each OS warns about them the first 
   ./zenkumo-desktop-*.AppImage
   ```
 
-  It needs Vulkan, `libxkbcommon-x11` and FUSE. On Debian or Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 fuse3`. Without FUSE, run it with `--appimage-extract-and-run`. The Sign-in is kept in the Secret Service keyring, such as GNOME Keyring or KWallet.
+  It needs Vulkan, `libxkbcommon-x11` and FUSE. On Debian or Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 fuse3`. Without FUSE, run it with `--appimage-extract-and-run`.
 
-Closing the window leaves the app in the tray, where it says how the Instance is and tells you when a Storage Account becomes Unavailable, the Instance can't be reached for over a minute, or a Scrub finds problems. Quit it from the tray's menu. Settings → Start at login starts it in the tray when you log in. On GNOME the tray needs the AppIndicator extension; without a tray, closing the window quits the app as before.
+Closing the window leaves the app in the tray, where it says how each Instance is and tells you when a Storage Account becomes Unavailable, the Instance can't be reached for over a minute, or a Scrub finds problems. Quit it from the tray's menu. Settings → Start at login starts it in the tray when you log in. On GNOME the tray needs the AppIndicator extension; without a tray, closing the window quits the app as before.
 
 ## Documentation
 
