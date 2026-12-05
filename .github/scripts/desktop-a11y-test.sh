@@ -36,6 +36,11 @@ curl -s -o /dev/null http://127.0.0.1:7979/ || {
   cat "$work/serve.log" >&2
   exit 1
 }
+# For the CI log: how the restarted Instance answers a sign-in.
+curl -sS -o /dev/null -w 'a sign-in on the restarted Instance: HTTP %{http_code} in %{time_total}s\n' \
+  -X POST -H 'Content-Type: application/json' \
+  -d "{\"user\":\"$OWNER\",\"password\":\"$OWNER_PASSWORD\",\"machine\":\"probe\"}" \
+  http://127.0.0.1:7979/api/sign-in >&2 || true
 
 Xvfb :97 -screen 0 1280x800x24 2> /dev/null &
 pids="$pids $!"

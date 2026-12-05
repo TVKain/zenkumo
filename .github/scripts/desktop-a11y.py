@@ -55,6 +55,13 @@ def describe(node):
     said = f"{role} {name!r}"
     if node.description:
         said += f" ({node.description})"
+    if role in ("entry", "password text"):
+        try:
+            text = node.queryText()
+            typed = text.getText(0, text.characterCount)
+            said += f" holds {typed!r}" if role == "entry" else f" holds {len(typed)} characters"
+        except Exception:
+            pass
     try:
         value = node.queryValue().currentValue
         said += f" value={value:g}"
