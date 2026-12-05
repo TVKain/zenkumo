@@ -57,7 +57,7 @@ A revocable secret a User makes for a file manager that reaches the Virtual Driv
 _Avoid_: API key, token, device token
 
 **Setup Code**:
-The one-time code a new Zenkumo Instance, one with no Users yet, shows in its log; whoever signs in with it chooses a name and Password and becomes the Owner.
+The one-time code a new Zenkumo Instance, one with no Users yet, shows when it is set up; whoever signs in with it chooses a name, a Password and the Passphrase, creating the Virtual Drive, and becomes the Owner.
 _Avoid_: Pairing code, invite, PIN
 
 ### Data

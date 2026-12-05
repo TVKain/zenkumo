@@ -1,0 +1,9 @@
+# `zenkumo install` sets up a service, and upgrades the binary only
+
+A Zenkumo Instance is set up on its box with one command, `zenkumo install`, usually reached through a small `install.sh` that downloads the right binary and checks it against `SHA256SUMS`. The desktop app never sets up or runs an Instance: it is a Device, and an Instance belongs on a box that stays on (ADR 0012).
+
+`zenkumo install` targets Linux with systemd first. By default it runs the Instance as a system service under its own `zenkumo` user, with the Instance folder in `/var/lib/zenkumo`, and `--user` gives a per-user service instead. Before acting it looks for an Instance already there, through the systemd unit, a Docker container, the port, or an Instance folder, and then reports, upgrades, or refuses. It never deletes an Instance folder, and an Instance run by Docker is upgraded with Compose rather than by this command. When it finishes it prints the address, the Setup Code while there is no Owner, and the next step. `zenkumo status` on the box shows all of this again.
+
+Upgrading replaces the binary only. If the Instance folder was written in a format the new version can't read, it refuses and says so, rather than converting the data. While the format is still changing we would rather not ship and test a conversion for every change. Before upgrading it keeps the old binary and a backup of the Instance folder, and it puts both back if the new version doesn't answer. Converting old data will come when the format is declared stable.
+
+Other machines reach the Instance as ADR 0007 and 0011 say: on localhost by default, and over Tailscale when the installer finds it and the user agrees. We rejected bundling a reverse proxy for automatic HTTPS for now, because handling certificates is what ADR 0007 left to others.
