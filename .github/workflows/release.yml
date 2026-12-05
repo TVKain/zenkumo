@@ -252,6 +252,9 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: sha256sum zenkumo-* > SHA256SUMS
+      # The one-liner that fetches and checks the binary, then runs
+      # `zenkumo install` (#244).
+      - run: cp packaging/install.sh dist/
       - name: Notes, from the commits since the previous tag
         run: |
           if previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null); then
@@ -294,9 +297,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir published && cd published
-          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -p "zenkumo-$VERSION-${{ matrix.target }}" -p "zenkumo-desktop-$VERSION-*"
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -p "zenkumo-$VERSION-${{ matrix.target }}" -p "zenkumo-desktop-$VERSION-*" -p install.sh
           sha256sum --ignore-missing --strict -c SHA256SUMS
           chmod +x "zenkumo-$VERSION-${{ matrix.target }}"
+      # Piped to sh as its first line says, in a container. With no
+      # systemd there, `zenkumo install` points to Compose: so it was
+      # fetched, checked and run.
+      - name: install.sh fetches this version, checks it, and hands over to zenkumo install
+        run: |
+          docker run --rm -i ubuntu:24.04 sh -c \
+            'apt-get update -qq < /dev/null && apt-get install -qq -y curl > /dev/null < /dev/null && sh -s -- --yes' \
+            < published/install.sh > install.out 2>&1 && { cat install.out; exit 1; }
+          cat install.out
+          grep -q "Fetching Zenkumo $VERSION for" install.out
+          grep -q "no systemd" install.out
       - name: The image on GHCR is this version, and :latest is it too
         run: |
           owner=${{ github.repository_owner }}
