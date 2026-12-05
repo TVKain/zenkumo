@@ -18,7 +18,7 @@ No one can remove the Owner; ownership is handed over first.
 
 ## Making the Owner
 
-A new Instance, one with no Users yet, logs a one-time **Setup Code** when it starts. Whoever signs in with it chooses a name and a Password, and becomes the Owner. Once the Owner is made, the code is gone. Wrong codes are slowed down.
+A new Instance, one with no Users yet, logs a one-time **Setup Code** when it starts. Whoever signs in with it chooses a name and a Password, and becomes the Owner. They also choose the drive's **Passphrase**, which creates the Virtual Drive and unlocks it. Once the Owner is made, the code is gone. Wrong codes are slowed down.
 
 Find the code in the Instance's log:
 
@@ -30,9 +30,9 @@ journalctl -u zenkumo           # the systemd unit
 Then make yourself the Owner:
 
 - **Desktop app:** sign in with the Instance's address. A new Instance also asks for the Setup Code.
-- **Command line:** `zenkumo --instance https://zenkumo.example setup`, which asks for the code, your name and a Password.
+- **Command line:** `zenkumo --instance https://zenkumo.example setup`, which asks for the code, your name, a Password and the Passphrase.
 
-A Password has at least 12 characters.
+A Password and a Passphrase each have at least 12 characters.
 
 ## Users, Sign-ins and App Passwords
 
@@ -81,4 +81,4 @@ They are different secrets:
 - Your **Password** says who you are.
 - The **Passphrase** unlocks the files.
 
-The Instance starts locked after every restart. Unlocking needs both: a User signed in, and the Passphrase. The exception is an Instance given `--passphrase-file`, which unlocks itself at startup. A Password reset doesn't change the Passphrase, and the Passphrase can't be recovered by anyone.
+The Instance starts locked after every restart. Unlocking needs both: a User signed in, and the Passphrase. The exception is an Instance told to **unlock automatically**: at setup (the desktop app's checkbox, or `setup --unlock-automatically`), or later in the app's Settings or with `zenkumo passphrase unlock-automatically on`. It keeps the Passphrase on the computer it runs on, so whoever takes that computer can read every file. A Password reset doesn't change the Passphrase, and the Passphrase can't be recovered by anyone.

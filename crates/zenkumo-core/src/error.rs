@@ -70,6 +70,11 @@ pub enum Error {
     /// The Owner is made only once, on a new Instance.
     #[error("this Instance has its Owner already; sign in instead")]
     AlreadySetUp,
+    /// A new Instance has no drive until its Owner is made (ADR 0014).
+    #[error(
+        "this Instance has no Owner yet; make yours from the desktop app, or with `zenkumo setup`, with the Setup Code in its log"
+    )]
+    NotSetUp,
     #[error("no Storage Account named {0}")]
     UnknownStorageAccount(String),
     #[error("cannot add {name}: that storage is already Storage Account {existing}")]

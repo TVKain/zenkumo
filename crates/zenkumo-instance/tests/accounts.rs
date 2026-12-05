@@ -24,16 +24,15 @@ fn instance(home: &Path) -> Client {
         .unwrap()
         .expose()
         .to_owned();
+    // Served unlocked from the start.
+    drive.unlock_itself(Some("pw")).unwrap();
     drop(drive);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (ready, started) = mpsc::channel();
     let home = home.to_path_buf();
     thread::spawn(move || {
-        let options = Options {
-            passphrase: Some("pw".into()),
-            ..Options::default()
-        };
+        let options = Options::default();
         serve(&home, listener, &options, move || {
             let _ = ready.send(());
             Ok(())

@@ -7,8 +7,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{
-    Instance, OWNER, OWNER_PASSWORD, dav_auth, drive_with_an_owner, not_signed_in, on_the_box,
-    signed_in,
+    Instance, OWNER, OWNER_PASSWORD, dav_auth, drive_with_an_owner, not_signed_in, signed_in,
 };
 use tempfile::TempDir;
 
@@ -72,7 +71,7 @@ fn signed_in_still(tmp: &TempDir, url: &str, token: &str) -> bool {
 #[test]
 fn setup_makes_the_owner_with_the_setup_code_then_login_signs_in_again() {
     let tmp = TempDir::new().unwrap();
-    on_the_box(&tmp).arg("init").assert().success();
+    // No drive yet: setting up creates it (ADR 0014).
     let (instance, code) = Instance::start_new(&tmp);
     let url = &instance.url;
 

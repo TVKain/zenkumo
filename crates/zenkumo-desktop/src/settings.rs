@@ -1,7 +1,7 @@
 //! The Settings screen's work: the Replication Factor and the Passphrase.
 
 use zenkumo_core::ReplicationFactor;
-use zenkumo_instance::admin::Admin;
+use zenkumo_instance::admin::{Admin, Done};
 use zenkumo_instance::{Client, ClientError};
 
 /// Sets how many Storage Accounts each Chunk is kept on.
@@ -16,6 +16,27 @@ pub fn set_replication_factor(client: &Client, factor: u32) -> Result<(), String
         .admin(&Admin::SetReplicationFactor { factor })
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Has the Instance keep the Passphrase and unlock itself at every start,
+/// or, with `None`, forget it (ADR 0014). Returns whether it now does.
+///
+/// # Errors
+///
+/// A wrong Passphrase, or what the Instance said.
+pub fn unlock_itself(client: &Client, passphrase: Option<&str>) -> Result<bool, String> {
+    if passphrase.is_some_and(str::is_empty) {
+        return Err("Give the drive's Passphrase".to_owned());
+    }
+    let admin = Admin::UnlockItself {
+        passphrase: passphrase.map(str::to_owned),
+    };
+    match client.admin(&admin) {
+        Ok(Done::UnlocksItself { unlocks_itself }) => Ok(unlocks_itself),
+        Ok(_) => Ok(passphrase.is_some()),
+        Err(ClientError::WrongPassphrase(_)) => Err("That isn't the drive's Passphrase".to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// A field of the Change Passphrase form.

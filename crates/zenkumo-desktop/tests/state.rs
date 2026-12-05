@@ -71,6 +71,7 @@ fn empty_fields_are_said_before_anything_is_reached() {
         user: user.into(),
         password: password.into(),
         setup_code: String::new(),
+        ..Default::default()
     };
     assert_eq!(
         sign_in(&address, &given(" ", "pw")).unwrap_err().field,
@@ -186,6 +187,7 @@ fn scrubbed(at: Option<SystemTime>) -> Overview {
         room: Room::Unlimited,
         accounts: Vec::new(),
         upkeep: None,
+        unlocks_itself: false,
     }
 }
 
@@ -249,20 +251,69 @@ fn owner(setup_code: &str) -> Given {
         user: OWNER.into(),
         password: PASSWORD.into(),
         setup_code: setup_code.into(),
+        passphrase: common::NEW_PASSPHRASE.into(),
+        repeat_passphrase: common::NEW_PASSPHRASE.into(),
+        unlock_itself: false,
     }
 }
 
 #[test]
-fn a_new_instances_owner_is_made_with_the_setup_code_and_stays_signed_in() {
+fn a_new_instances_owner_is_made_with_the_setup_code_and_the_drive_with_the_passphrase() {
     let (instance, code) = common::new_instance();
 
-    let (_, reached, secret) = sign_in(&instance.address, &owner(&code)).unwrap();
+    let (client, reached, secret) = sign_in(&instance.address, &owner(&code)).unwrap();
 
-    assert_eq!(reached, Reached::Locked);
+    // The first sign-in created the drive, unlocked (ADR 0014).
+    assert_eq!(reached, Reached::Unlocked);
+    assert!(!client.status().unwrap().unlocks_itself);
     let (_, again) = resume(&instance.address, secret.expose()).unwrap();
-    assert_eq!(again, Reached::Locked);
+    assert_eq!(again, Reached::Unlocked);
     // The Owner then signs in like anyone, with no Setup Code.
     sign_in(&instance.address, &owner("")).unwrap();
+}
+
+#[test]
+fn a_new_owner_may_have_the_instance_unlock_itself() {
+    let (instance, code) = common::new_instance();
+    let given = Given {
+        unlock_itself: true,
+        ..owner(&code)
+    };
+
+    let (client, _, _) = sign_in(&instance.address, &given).unwrap();
+
+    assert!(client.status().unwrap().unlocks_itself);
+    zenkumo_desktop::settings::unlock_itself(&client, None).unwrap();
+    assert!(!client.status().unwrap().unlocks_itself);
+    let wrong = zenkumo_desktop::settings::unlock_itself(&client, Some("not the passphrase"));
+    assert_eq!(wrong, Err("That isn't the drive's Passphrase".to_owned()));
+    // Guessing is slowed.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let on = zenkumo_desktop::settings::unlock_itself(&client, Some(common::NEW_PASSPHRASE));
+    assert_eq!(on, Ok(true));
+}
+
+#[test]
+fn a_new_passphrase_short_or_unlike_its_repeat_is_said_next_to_its_field() {
+    let (instance, code) = common::new_instance();
+
+    let short = Given {
+        passphrase: "short".into(),
+        repeat_passphrase: "short".into(),
+        ..owner(&code)
+    };
+    let error = sign_in(&instance.address, &short).unwrap_err();
+    assert_eq!(error.field, Field::Passphrase);
+    assert!(error.message.contains("12"), "{}", error.message);
+
+    let unlike = Given {
+        repeat_passphrase: "a passphrase for the drivE".into(),
+        ..owner(&code)
+    };
+    let error = sign_in(&instance.address, &unlike).unwrap_err();
+    assert_eq!(error.field, Field::RepeatPassphrase);
+    // Nothing was made: the Setup Code still works.
+    sign_in(&instance.address, &owner(&code)).unwrap();
 }
 
 #[test]

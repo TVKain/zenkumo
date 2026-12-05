@@ -51,6 +51,9 @@ pub struct Status {
     /// Instance before 1.3.
     #[serde(default)]
     pub upkeep: Option<Upkeep>,
+    /// Whether the Instance unlocks itself at every start (ADR 0014).
+    #[serde(default)]
+    pub unlocks_itself: bool,
 }
 
 /// A Scrub, Repair or Drain under way, and how far it has got.
@@ -81,6 +84,12 @@ pub struct Refusal {
 #[derive(Serialize, Deserialize)]
 pub struct SetupRequest {
     pub code: String,
+    /// The Passphrase: the drive's new one, or, for a drive made with
+    /// `zenkumo init`, the one it has (ADR 0014).
+    pub passphrase: String,
+    /// Keep the Passphrase so the Instance unlocks itself at every start.
+    #[serde(default)]
+    pub unlock_itself: bool,
     #[serde(flatten)]
     pub sign_in: SignInRequest,
 }

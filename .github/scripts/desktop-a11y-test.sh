@@ -26,6 +26,11 @@ pids=$!
 # The Owner, signed in on this computer and on a phone.
 make_owner http://127.0.0.1:7979 cat "$work/serve.log" > /dev/null
 sign_in_as_owner http://127.0.0.1:7979 phone > /dev/null
+# That unlocked it; restarted, it is locked, for the Unlock screen.
+kill "$pids" && wait "$pids" || true
+"$zenkumo" serve --listen 127.0.0.1:7979 > "$work/serve.log" 2>&1 &
+pids=$!
+for _ in $(seq 100); do grep -q "Listening on" "$work/serve.log" && break; sleep 0.1; done
 
 Xvfb :97 -screen 0 1280x800x24 2> /dev/null &
 pids="$pids $!"

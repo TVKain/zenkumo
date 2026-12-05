@@ -238,12 +238,40 @@ async fn the_owner_is_made_with_the_instances_setup_code(cx: &mut TestAppContext
     type_into(cx, window, "user", common::OWNER);
     type_into(cx, window, "password", common::PASSWORD);
     type_into(cx, window, "setup-code", &code.to_lowercase());
+    // The Passphrase is asked for only once there is a Setup Code.
+    scroll_down(cx, window);
+    type_into(cx, window, "drive-passphrase", "a pass");
+    assert_eq!(
+        label(cx, window, "drive-passphrase-hint"),
+        "6 of 12 characters"
+    );
+    type_into(cx, window, "drive-passphrase", "phrase for the drive");
+    assert_eq!(
+        label(cx, window, "drive-passphrase-hint"),
+        "Will be accepted"
+    );
+    type_into(
+        cx,
+        window,
+        "drive-passphrase-repeat",
+        common::NEW_PASSPHRASE,
+    );
     click(cx, window, "sign-in");
 
-    wait_for_id(cx, window, "passphrase").await;
-    type_into(cx, window, "passphrase", PASSPHRASE);
-    click(cx, window, "unlock");
+    // The first sign-in created the drive, unlocked: no Unlock screen.
     on_overview(cx, window).await;
+}
+
+#[gpui_kit::test]
+async fn the_passphrase_is_asked_for_only_with_a_setup_code(cx: &mut TestAppContext) {
+    let (instance, code) = common::new_instance();
+    let window = open(cx, remembered(&instance, false));
+
+    wait_for_id(cx, window, "address").await;
+    assert!(!exists(cx, window, "drive-passphrase"));
+    type_into(cx, window, "setup-code", &code);
+    assert!(exists(cx, window, "drive-passphrase"));
+    assert!(exists(cx, window, "unlock-itself"));
 }
 
 #[gpui_kit::test]
@@ -259,16 +287,26 @@ async fn a_new_owners_short_password_is_said_under_the_password_until_it_is_long
     type_into(cx, window, "setup-code", &code);
     type_into(cx, window, "password", "short");
     assert_eq!(label(cx, window, "password-hint"), "5 of 12 characters");
+    scroll_down(cx, window);
+    type_into(cx, window, "drive-passphrase", common::NEW_PASSPHRASE);
+    type_into(
+        cx,
+        window,
+        "drive-passphrase-repeat",
+        common::NEW_PASSPHRASE,
+    );
     click(cx, window, "sign-in");
 
     assert_eq!(label(cx, window, "password-error"), "5 of 12 characters");
     assert!(!exists(cx, window, "setup-code-error"));
 
     // Checked as it is typed from now on: fixed, it clears.
+    scroll_by(cx, window, -5000.);
     type_into(cx, window, "password", " but long enough now");
     assert!(!exists(cx, window, "password-error"));
+    scroll_down(cx, window);
     click(cx, window, "sign-in");
-    wait_for_id(cx, window, "passphrase").await;
+    on_overview(cx, window).await;
 }
 
 #[gpui_kit::test]
@@ -604,6 +642,7 @@ fn phone(instance: &Instance) -> String {
         user: common::OWNER.into(),
         password: common::PASSWORD.into(),
         setup_code: String::new(),
+        ..Default::default()
     };
     let (client, _, _) = zenkumo_desktop::sign_in::sign_in(&instance.address, &given).unwrap();
     zenkumo_desktop::sign_ins::list(&client)
@@ -717,6 +756,8 @@ async fn the_passphrase_is_changed_with_the_current_one(cx: &mut TestAppContext)
     let window = settings(cx, &instance).await;
 
     scroll_down(cx, window);
+    // Back up past Unlock automatically, below it.
+    scroll_by(cx, window, -250.);
     type_into(cx, window, "current-passphrase", "guess");
     type_into(cx, window, "new-passphrase", "new pw");
     assert_eq!(
@@ -741,6 +782,40 @@ async fn the_passphrase_is_changed_with_the_current_one(cx: &mut TestAppContext)
         },
     );
     assert!(still_old.is_ok());
+}
+
+#[gpui_kit::test]
+async fn unlocking_automatically_is_switched_off_and_on_with_the_passphrase(
+    cx: &mut TestAppContext,
+) {
+    // Served unlocked: it keeps the Passphrase (ADR 0014).
+    let instance = instance(true);
+    let window = settings(cx, &instance).await;
+    let unlocks_itself = || instance.client().status().unwrap().unlocks_itself;
+    assert!(unlocks_itself());
+
+    scroll_down(cx, window);
+    wait_for_id(cx, window, "unlock-itself-warning").await;
+    click(cx, window, "unlock-itself");
+    wait_for_gone(cx, window, "unlock-itself-warning").await;
+    assert!(!unlocks_itself());
+
+    click(cx, window, "unlock-itself");
+    wait_for_id(cx, window, "unlock-itself-passphrase").await;
+    type_into(cx, window, "unlock-itself-passphrase", "not the passphrase");
+    click(cx, window, "turn-on-unlock-itself");
+    wait_for_label(cx, window, "unlock-itself-passphrase-error", |l| {
+        l.contains("isn't the drive's Passphrase")
+    })
+    .await;
+    assert!(!unlocks_itself());
+
+    // Guessing is slowed.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    type_into(cx, window, "unlock-itself-passphrase", PASSPHRASE);
+    click(cx, window, "turn-on-unlock-itself");
+    wait_for_gone(cx, window, "unlock-itself-passphrase").await;
+    assert!(unlocks_itself());
 }
 
 #[gpui_kit::test]

@@ -1,10 +1,11 @@
 //! The Instance's side: it starts locked, and serves a machine only once
 //! it presents a Sign-in secret of this Instance and the drive is unlocked
-//! (ADR 0013).
+//! (ADR 0013). A new one starts with no drive at all, until its Owner's
+//! first sign-in creates it (ADR 0014).
 
 use std::io;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,8 +18,8 @@ use axum::{Json, Router};
 use base64::Engine;
 use dav_server::{DavConfig, DavHandler};
 use zenkumo_core::{
-    Act, AppPasswordSecret, Drive, Error, LockedDrive, ServingLock, SetupCode, SignInSecret,
-    SignedIn, SnapshotSchedule,
+    Act, AppPasswordSecret, Drive, Error, InitOptions, KdfCost, LockedDrive, ReplicationFactor,
+    ServingLock, SetupCode, SignInSecret, SignedIn, SnapshotSchedule,
 };
 
 use crate::admin::{self, Admin, Done, Failed};
@@ -38,9 +39,9 @@ const MAX_UNLOCK_DELAY: Duration = Duration::from_secs(60);
 
 /// How an Instance is run.
 pub struct Options {
-    /// Unlock at startup with this, unattended, instead of waiting for a
-    /// User to.
-    pub passphrase: Option<String>,
+    /// How hard the Passphrase of a drive the Instance creates is to
+    /// guess at: [`KdfCost::Interactive`] but in tests.
+    pub kdf: KdfCost,
     /// How often Scrub runs while unlocked.
     pub scrub_every: Duration,
     /// How often the Instance retries Unavailable Storage Accounts, checks
@@ -54,7 +55,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            passphrase: None,
+            kdf: KdfCost::Interactive,
             scrub_every: Duration::from_hours(7 * 24),
             check_every: Duration::from_mins(5),
             setup_code: Box::new(|code| {
@@ -67,8 +68,9 @@ impl Default for Options {
 }
 
 /// Serves the Virtual Drive in `home` on `listener` until the process
-/// stops. It starts locked, whatever state it was last left in, unless
-/// `options` give the Passphrase to unlock with unattended.
+/// stops. It starts locked, whatever state it was last left in, unless its
+/// Owner chose to have it unlock itself; with no drive in `home` yet, it
+/// waits for its Owner's first sign-in to create one (ADR 0014).
 ///
 /// It calls `ready` once it has claimed `home`, with its address recorded,
 /// and opened the drive: from then on, a local command finds the home
@@ -79,20 +81,24 @@ pub fn serve(
     options: &Options,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> zenkumo_core::Result<()> {
+    std::fs::create_dir_all(home)?;
     // Released when this returns or the process dies.
     let _serving = ServingLock::claim(home, &format!("http://{}", listener.local_addr()?))?;
-    let locked = LockedDrive::open(home)?;
+    let phase = starting_phase(home)?;
     // Only in memory: it is useless once the Owner is made, and a restart
     // logs a fresh one.
-    let setup_code = (!locked.has_users()?).then(SetupCode::generate);
+    let has_users = match &phase {
+        Phase::Empty => false,
+        Phase::Locked(drive) => drive.has_users()?,
+        Phase::Unlocked(drive) => drive.has_users()?,
+    };
+    let setup_code = (!has_users).then(SetupCode::generate);
     if let Some(code) = &setup_code {
         (options.setup_code)(code.expose());
     }
-    let phase = match &options.passphrase {
-        Some(passphrase) => Phase::Unlocked(unlocked(locked.unlock(passphrase)?)),
-        None => Phase::Locked(locked),
-    };
     let instance = Arc::new(Instance {
+        home: home.to_owned(),
+        kdf: options.kdf,
         phase: Mutex::new(phase),
         guard: Mutex::new(UnlockGuard::default()),
         sign_in_guard: Mutex::new(UnlockGuard::default()),
@@ -169,6 +175,34 @@ pub fn serve(
             io::Result::Ok(())
         })?;
     Ok(())
+}
+
+/// What the drive in `home` is at start: none yet, locked, or unlocked
+/// with the Passphrase its Owner had the Instance keep.
+fn starting_phase(home: &Path) -> zenkumo_core::Result<Phase> {
+    let locked = match LockedDrive::open(home) {
+        Ok(locked) => locked,
+        Err(Error::NotInitialised(_)) => return Ok(Phase::Empty),
+        Err(e) => return Err(e),
+    };
+    let Some(passphrase) = locked.kept_passphrase()? else {
+        return Ok(Phase::Locked(locked));
+    };
+    match locked.unlock(&passphrase) {
+        Ok(drive) => {
+            eprintln!("zenkumo: unlocked with the Passphrase kept for it, as its Owner chose");
+            Ok(Phase::Unlocked(unlocked(drive)))
+        }
+        // As when a restored Catalog Snapshot has an older Passphrase: a
+        // User can still unlock it.
+        Err(Error::WrongPassphrase) => {
+            eprintln!(
+                "zenkumo: warning: the Passphrase kept to unlock with is wrong; staying locked until a User unlocks it"
+            );
+            Ok(Phase::Locked(locked))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// A drive the Instance serves: its changes are batched into Catalog
@@ -352,6 +386,10 @@ struct App {
 }
 
 pub(crate) struct Instance {
+    /// Where the drive is, or will be once the Owner is made.
+    home: PathBuf,
+    /// How a drive the Instance creates locks its Master Key.
+    kdf: KdfCost,
     phase: Mutex<Phase>,
     guard: Mutex<UnlockGuard>,
     /// Slows Password guessing as `guard` slows Passphrase guessing.
@@ -368,6 +406,8 @@ pub(crate) struct Instance {
 }
 
 pub(crate) enum Phase {
+    /// No drive yet: the Owner's first sign-in creates it (ADR 0014).
+    Empty,
     Locked(LockedDrive),
     Unlocked(Box<Drive>),
 }
@@ -481,6 +521,7 @@ fn status_for(e: &Error) -> StatusCode {
         | Error::NotFound(_) => StatusCode::NOT_FOUND,
         Error::UserExists(_)
         | Error::AlreadySetUp
+        | Error::NotSetUp
         | Error::StorageAccountExists(_)
         | Error::StorageAccountAlreadyAdded { .. }
         | Error::OwnedByAnotherInstance(_)
@@ -528,10 +569,12 @@ fn presented_app_password(headers: &HeaderMap) -> Option<(String, AppPasswordSec
 }
 
 /// `$body` with `$drive` bound to the drive, locked or not: Users sign in,
-/// and look after their Sign-ins, before it is unlocked.
+/// and look after their Sign-ins, before it is unlocked. With no drive yet,
+/// there is no one to be: [`Error::NotSetUp`].
 macro_rules! either {
     ($phase:expr, $drive:ident => $body:expr) => {
         match $phase {
+            Phase::Empty => return Err(Error::NotSetUp.into()),
             Phase::Locked($drive) => $body,
             Phase::Unlocked($drive) => $body,
         }
@@ -630,9 +673,11 @@ async fn unlock(
     .await
 }
 
-/// Makes a new Instance's Owner, locked or not, for whoever presents the
-/// Setup Code it logged, and signs them in. No Sign-in secret: this is how
-/// the first one is made.
+/// Makes a new Instance's Owner for whoever presents the Setup Code it
+/// logged, and signs them in. No Sign-in secret: this is how the first one
+/// is made. The Passphrase given creates the drive, or, for one made with
+/// `zenkumo init`, unlocks it; either way it is left unlocked, and unlocks
+/// itself from then on if the Owner asks (ADR 0014).
 async fn make_owner(
     State(app): State<Arc<App>>,
     Json(request): Json<SetupRequest>,
@@ -672,8 +717,48 @@ async fn make_owner(
             password,
             machine,
         } = &request.sign_in;
-        let secret = either!(&mut *phase, drive => drive.make_owner(user, password, machine)?);
+        let passphrase = &request.passphrase;
+        let mut created = None;
+        match &mut *phase {
+            Phase::Empty => {
+                let options = InitOptions {
+                    passphrase: passphrase.clone(),
+                    kdf: instance.kdf,
+                    replication_factor: ReplicationFactor::DEFAULT,
+                };
+                let (drive, secret) =
+                    Drive::create_with_owner(&instance.home, &options, user, password, machine)?;
+                created = Some(secret);
+                *phase = Phase::Unlocked(unlocked(drive));
+            }
+            // Made with `zenkumo init`: unlocked by whoever knows its
+            // Passphrase, whatever comes of making the Owner.
+            Phase::Locked(locked) => {
+                let drive = guarded(&instance.guard, "unlock attempts", wrong_passphrase, || {
+                    locked.unlock(passphrase)
+                })?;
+                *phase = Phase::Unlocked(unlocked(drive));
+            }
+            Phase::Unlocked(drive) => {
+                guarded(&instance.guard, "unlock attempts", wrong_passphrase, || {
+                    drive.check_passphrase(passphrase)
+                })?;
+            }
+        }
+        let Phase::Unlocked(drive) = &mut *phase else {
+            unreachable!("unlocked above")
+        };
+        let secret = match created {
+            Some(secret) => secret,
+            None => drive.make_owner(user, password, machine)?,
+        };
         *code = None;
+        if request.unlock_itself
+            && let Err(e) = drive.unlock_itself(Some(passphrase))
+        {
+            // The Owner is made all the same; Settings can try again.
+            eprintln!("zenkumo: warning: could not keep the Passphrase to unlock with: {e}");
+        }
         Ok((
             StatusCode::CREATED,
             Json(NewSignIn {
@@ -682,6 +767,10 @@ async fn make_owner(
         ))
     })
     .await
+}
+
+fn wrong_passphrase(e: &Error) -> bool {
+    matches!(e, Error::WrongPassphrase)
 }
 
 /// Signs a User in on a machine, locked or not, with their name and
@@ -723,6 +812,7 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
             under_replicated_files: drive.under_replicated_files()?,
             last_scrub: drive.last_scrub()?,
             upkeep,
+            unlocks_itself: drive.unlocks_itself(),
         }))
     })
     .await
@@ -754,7 +844,7 @@ async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
         }
         match &*phase {
             Phase::Unlocked(_) => Ok(()),
-            Phase::Locked(_) => Err(Refused::locked()),
+            Phase::Empty | Phase::Locked(_) => Err(Refused::locked()),
         }
     })
     .await;

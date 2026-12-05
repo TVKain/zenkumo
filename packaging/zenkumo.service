@@ -2,13 +2,15 @@
 # /etc/systemd/system/, create the user and home, then:
 #
 #   sudo useradd --system --home-dir /var/lib/zenkumo zenkumo
-#   sudo -u zenkumo ZENKUMO_HOME=/var/lib/zenkumo zenkumo init
 #   sudo systemctl enable --now zenkumo
 #
 # Its first start logs a one-time Setup Code (journalctl -u zenkumo): make
-# its Owner with it from the desktop app. It starts locked after every
-# restart; unlock it from the desktop app or with `zenkumo unlock`. It listens on localhost: reach it through a TLS reverse
-# proxy or a private network such as Tailscale.
+# its Owner with it from the desktop app, choosing the Passphrase, which
+# creates the drive. It starts locked after every restart; unlock it from
+# the desktop app or with `zenkumo unlock`, or have it unlock itself
+# (Settings, or `zenkumo passphrase unlock-automatically on`). It listens
+# on localhost: reach it through a TLS reverse proxy or a private network
+# such as Tailscale.
 
 [Unit]
 Description=Zenkumo Instance
@@ -22,8 +24,6 @@ Environment=ZENKUMO_HOME=/var/lib/zenkumo
 StateDirectory=zenkumo
 StateDirectoryMode=0700
 ExecStart=/usr/local/bin/zenkumo serve --listen 127.0.0.1:7878
-# To unlock unattended, at the cost of a stolen box revealing every file:
-#Environment=ZENKUMO_PASSPHRASE_FILE=/etc/zenkumo/passphrase
 Restart=on-failure
 RestartSec=5
 

@@ -54,16 +54,15 @@ fn keeping(
     for (path, content) in files {
         drive.put(path, *content).unwrap();
     }
+    // Served unlocked from the start.
+    drive.unlock_itself(Some("pw")).unwrap();
     drop(drive);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (ready, started) = mpsc::channel();
     thread::spawn(move || {
-        let options = Options {
-            passphrase: Some("pw".into()),
-            ..Options::default()
-        };
+        let options = Options::default();
         serve(&home, listener, &options, move || {
             let _ = ready.send(());
             Ok(())

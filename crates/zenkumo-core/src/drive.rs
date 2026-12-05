@@ -6,6 +6,7 @@ pub mod passphrase;
 pub mod pinned;
 pub mod put;
 pub mod snapshots;
+pub mod unlocks_itself;
 pub mod users;
 
 use std::cmp::Reverse;

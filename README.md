@@ -25,7 +25,7 @@ sha256sum --ignore-missing -c SHA256SUMS
 
 ### The first start
 
-`zenkumo serve` starts the Instance. A new Instance has no Users: it prints a one-time **Setup Code** in its log (`docker compose logs zenkumo`). Whoever signs in with it chooses a name and Password and becomes the Owner, from the desktop app or the command line:
+`zenkumo serve` starts the Instance. A new Instance has no Users: it prints a one-time **Setup Code** in its log (`docker compose logs zenkumo`). Whoever signs in with it chooses a name and Password and becomes the Owner, and chooses the drive's Passphrase, which creates the drive. From the desktop app or the command line:
 
 ```sh
 zenkumo --instance https://zenkumo.example setup

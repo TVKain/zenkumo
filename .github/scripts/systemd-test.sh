@@ -48,12 +48,7 @@ systemd-analyze verify /etc/systemd/system/zenkumo.service 2> "$work/verify" ||
 if grep zenkumo "$work/verify"; then fail "systemd-analyze verify warns about the unit"; fi
 systemctl daemon-reload
 
-step "init and a Storage Account in the home"
-as_zenkumo init --replication-factor 1 >/dev/null
-# ProtectSystem=strict: the Instance may write only in its home.
-as_zenkumo account add disk local-dir --path $home/blobs >/dev/null
-
-step "it starts locked, as the zenkumo user"
+step "it starts with no drive, as the zenkumo user, and its Owner's first sign-in creates it"
 since=$(date '+%Y-%m-%d %H:%M:%S')
 systemctl start zenkumo
 for _ in $(seq 50); do
@@ -62,11 +57,21 @@ for _ in $(seq 50); do
 done
 journalctl -u zenkumo --since "$since" --no-pager | grep -q "Listening on" || fail "the Instance did not start"
 [ "$(ps -o user= -p "$(systemctl show -p MainPID --value zenkumo)")" = zenkumo ] || fail "not running as zenkumo"
-token=$(make_owner "$url" journalctl -u zenkumo --since "$since" --no-pager) || fail "making the Owner"
+token=$(ZENKUMO_PASSPHRASE=pw-for-the-ci-run make_owner "$url" journalctl -u zenkumo --since "$since" --no-pager) ||
+  fail "making the Owner"
 app=$(app_password "$url" "$token" curl) || fail "making an App Password"
-[ "$(dav "$url/dav/")" = 423 ] || fail "not locked at startup"
+[ -f $home/catalog.db ] || fail "the first sign-in made no drive"
+# ProtectSystem=strict: the Instance may write only in its home.
+signed_in account add disk local-dir --path $home/blobs >/dev/null || fail "adding a Storage Account"
 
-step "the Owner unlocks it, and puts and gets a file over WebDAV"
+step "restarted, it is locked; the Owner unlocks it, and puts and gets a file over WebDAV"
+restarted=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl restart zenkumo
+for _ in $(seq 50); do
+  journalctl -u zenkumo --since "$restarted" --no-pager | grep -q "Listening on" && break
+  sleep 0.2
+done
+[ "$(dav "$url/dav/")" = 423 ] || fail "not locked after a restart"
 signed_in unlock >/dev/null
 [ "$(dav -T - "$url/dav/notes.txt" <<< "buy milk")" = 201 ] || fail "PUT"
 [ "$(out=$work/got dav "$url/dav/notes.txt")" = 200 ] || fail "GET"

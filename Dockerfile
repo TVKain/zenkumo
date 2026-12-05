@@ -2,12 +2,13 @@
 # with the Virtual Drive's home (its Catalog) in the /data volume, so it
 # survives replacing the container.
 #
-#   docker run --rm -it -v zenkumo:/data IMAGE init
 #   docker run -d -p 127.0.0.1:7878:7878 -v zenkumo:/data IMAGE
 #
 # Its first start logs a one-time Setup Code (`docker logs`): sign in with
-# it from the desktop app to make the Owner. It starts locked; unlock it
-# from a signed-in computer with `zenkumo unlock`. The
+# it from the desktop app to make the Owner and choose the Passphrase,
+# which creates the drive (ADR 0014). It starts locked after a restart,
+# unless the Owner had it unlock itself; unlock it from a signed-in
+# computer with `zenkumo unlock`. The
 # Instance serves plain HTTP: publish the port only to this machine or a
 # private network, or put a TLS reverse proxy in front of it.
 

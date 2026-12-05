@@ -173,11 +173,13 @@ impl Client {
 
     /// Makes a new Instance's Owner, one with no Users yet, with the
     /// one-time Setup Code from the Instance's log, and signs them in on
-    /// this machine. Returns the Sign-in's secret (#177, ADR 0013).
+    /// this machine. The Passphrase creates the drive, or unlocks one made
+    /// with `zenkumo init`. Returns the Sign-in's secret (#177, ADR 0013,
+    /// ADR 0014).
     pub fn make_owner(
         url: &str,
         allow_plain_http: bool,
-        code: &str,
+        setup: &SetupDetails<'_>,
         sign_in: &SignInDetails<'_>,
     ) -> Result<SignInSecret, ClientError> {
         let client = Client::new(url, SignInSecret::new(""), allow_plain_http)?;
@@ -185,11 +187,17 @@ impl Client {
             .quick
             .post(client.url(api::SETUP))
             .send_json(&SetupRequest {
-                code: code.to_owned(),
+                code: setup.code.to_owned(),
+                passphrase: setup.passphrase.to_owned(),
+                unlock_itself: setup.unlock_itself,
                 sign_in: sign_in.request(),
             });
         let mut response = client.answer(response).map_err(|e| match e {
-            ClientError::WrongPassphrase(why) => ClientError::WrongSetupCode(why),
+            // Refused for the Setup Code, or for the Passphrase of a drive
+            // made with `zenkumo init`.
+            ClientError::WrongPassphrase(why) if why.contains("Setup Code") => {
+                ClientError::WrongSetupCode(why)
+            }
             e => e,
         })?;
         let made: NewSignIn = client.json(&mut response)?;
@@ -533,6 +541,17 @@ impl Client {
                 detail: e.to_string(),
             })
     }
+}
+
+/// What a new Instance's Owner gives besides signing in (ADR 0014).
+pub struct SetupDetails<'a> {
+    /// The one-time Setup Code from the Instance's log.
+    pub code: &'a str,
+    /// The drive's Passphrase: a new one, unless it was made with
+    /// `zenkumo init`.
+    pub passphrase: &'a str,
+    /// Keep the Passphrase so the Instance unlocks itself at every start.
+    pub unlock_itself: bool,
 }
 
 /// Who signs in, and on which machine.

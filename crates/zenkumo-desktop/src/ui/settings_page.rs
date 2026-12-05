@@ -79,6 +79,14 @@ impl InstanceView {
 
     /// The Replication Factor and the number of Storage Accounts, as the
     /// Instance last said.
+    /// Whether the Instance unlocks itself at every start, once known.
+    fn unlocks_itself(&self) -> Option<bool> {
+        match &self.screen {
+            Screen::Main(main) => main.overview.as_ref().map(|o| o.unlocks_itself),
+            _ => None,
+        }
+    }
+
     fn replication(&self) -> Option<(u32, usize)> {
         match &self.screen {
             Screen::Main(main) => main
@@ -88,6 +96,16 @@ impl InstanceView {
             _ => None,
         }
     }
+}
+
+/// The Unlock automatically switch's state (ADR 0014).
+struct UnlockItself {
+    /// Asked for to turn it on.
+    passphrase: Entity<InputState>,
+    /// Turning it on: the Passphrase is being asked for.
+    asking: bool,
+    busy: bool,
+    problem: Option<String>,
 }
 
 /// The Your Password section's state.
@@ -114,6 +132,7 @@ pub(super) struct SettingsPage {
     passphrase_checks: Checks<PassphraseField>,
     passphrase_changed: bool,
     password: YourPassword,
+    unlocking: UnlockItself,
     /// Why starting at login could not be switched.
     launch_problem: Option<String>,
     /// Why the theme chosen could not be remembered.
@@ -168,6 +187,12 @@ impl SettingsPage {
             checks: Checks::default(),
             changed: false,
         };
+        let unlocking = UnlockItself {
+            passphrase: masked(),
+            asking: false,
+            busy: false,
+            problem: None,
+        };
         for (input, f) in [&current, &new, &repeat].into_iter().zip(PASSPHRASE_FIELDS) {
             watch(
                 input,
@@ -195,6 +220,7 @@ impl SettingsPage {
             passphrase_checks: Checks::default(),
             passphrase_changed: false,
             password,
+            unlocking,
             launch_problem: None,
             theme_problem: None,
         }
@@ -292,6 +318,123 @@ impl SettingsPage {
             .ok();
         })
         .detach();
+    }
+
+    /// Turns unlocking itself on, with the Passphrase typed, or off.
+    fn set_unlock_itself(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unlocking.busy {
+            return;
+        }
+        let passphrase = on.then(|| self.unlocking.passphrase.read(cx).value().to_string());
+        let client = self.client.clone();
+        self.unlocking.busy = true;
+        self.unlocking.problem = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { settings::unlock_itself(&client, passphrase.as_deref()) },
+                )
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.unlocking.busy = false;
+                // Typed afresh either way.
+                this.unlocking
+                    .passphrase
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                match result {
+                    Ok(_) => {
+                        this.unlocking.asking = false;
+                        this.app
+                            .update(cx, |app, cx| app.load_overview(window, cx))
+                            .ok();
+                    }
+                    Err(e) => this.unlocking.problem = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn unlock_itself(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(on) = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).unlocks_itself())
+        else {
+            return muted("Loading\u{2026}", cx).into_any_element();
+        };
+        let mut body = v_flex().gap_3().max_w(px(420.)).child(
+            h_flex().child(
+                Switch::new("unlock-itself")
+                    .cursor_pointer()
+                    .checked(on || self.unlocking.asking)
+                    .label("Unlock automatically when the Instance starts")
+                    .on_click(cx.listener(|this, on: &bool, window, cx| {
+                        if *on {
+                            this.unlocking.asking = true;
+                            this.unlocking.problem = None;
+                            let input = this.unlocking.passphrase.clone();
+                            input.update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        } else if this.unlocking.asking {
+                            this.unlocking.asking = false;
+                            this.unlocking.problem = None;
+                            cx.notify();
+                        } else {
+                            this.set_unlock_itself(false, window, cx);
+                        }
+                    })),
+            ),
+        );
+        if on || self.unlocking.asking {
+            body = body.child(notice(
+                "unlock-itself-warning",
+                Kind::Warning,
+                "The Instance keeps the Passphrase on the computer it runs on. Anyone who takes that computer gets every file.",
+                cx,
+            ));
+        }
+        if self.unlocking.asking {
+            body = body
+                .child(field(
+                    "Passphrase",
+                    Input::new(&self.unlocking.passphrase)
+                        .id("unlock-itself-passphrase")
+                        .aria_label("Passphrase to keep")
+                        .mask_toggle(),
+                    self.unlocking.problem.clone(),
+                    "unlock-itself-passphrase-error",
+                    cx,
+                ))
+                .child(
+                    h_flex().child(
+                        button("turn-on-unlock-itself")
+                            .primary()
+                            .label("Keep the Passphrase")
+                            .busy_when(self.unlocking.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_unlock_itself(true, window, cx);
+                            })),
+                    ),
+                );
+        }
+        if let Some(why) = self
+            .unlocking
+            .problem
+            .as_ref()
+            .filter(|_| !self.unlocking.asking)
+        {
+            body = body.child(notice(
+                "unlock-itself-problem",
+                Kind::Problem,
+                why.clone(),
+                cx,
+            ));
+        }
+        body.into_any_element()
     }
 
     fn change_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -689,6 +832,12 @@ impl Render for SettingsPage {
                 "Passphrase",
                 "Unlocks the drive. Changing it re-locks the Master Key; no file is re-encrypted. If it is forgotten, the drive can't be recovered.",
                 self.passphrase(cx),
+                cx,
+            ))
+            .child(section(
+                "Unlock automatically",
+                "Off, the Instance starts locked and someone unlocks it with the Passphrase after every restart. On, it keeps the Passphrase and unlocks itself.",
+                div().id("unlock-itself-section").child(self.unlock_itself(cx)),
                 cx,
             ))
             .child(section(

@@ -116,17 +116,16 @@ new_drive() {
 # its Owner for curl.
 serve() {
   local home=$1 token app
-  printf 'pw-for-the-ci-run\n' > "$work/passphrase"
-  ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE_FILE=$work/passphrase \
-    "$zenkumo" serve --listen "127.0.0.1:$port" > "$work/serve.log" 2>&1 &
+  ZENKUMO_HOME=$home "$zenkumo" serve --listen "127.0.0.1:$port" > "$work/serve.log" 2>&1 &
   instance=$!
   for _ in $(seq 100); do
     grep -q "Listening on" "$work/serve.log" && break
     sleep 0.2
   done
   grep -q "Listening on" "$work/serve.log" || fail "the Instance did not start"
-  # A drive served again already has its Owner.
-  token=$(make_owner "http://127.0.0.1:$port" cat "$work/serve.log" 2>/dev/null ||
+  # The Owner's first sign-in unlocks it, and has it unlock itself when
+  # served again; it then already has its Owner.
+  token=$(UNLOCK_ITSELF=true make_owner "http://127.0.0.1:$port" cat "$work/serve.log" 2>/dev/null ||
     sign_in_as_owner "http://127.0.0.1:$port" bench) || fail "signing in as the Owner"
   app=$(app_password "http://127.0.0.1:$port" "$token" bench) || fail "making an App Password"
   printf 'user = "%s:%s"\n' "$OWNER" "$app" > "$work/curl.auth"
