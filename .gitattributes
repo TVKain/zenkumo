@@ -1,3 +1,6 @@
 # Files written by a released Zenkumo, read back byte for byte: never
 # convert their line endings (core.autocrlf on Windows did).
 crates/zenkumo-core/tests/formats/** binary
+# Built into the binary or run by sh: LF on every checkout, Windows too.
+packaging/zenkumo.service text eol=lf
+packaging/*.sh text eol=lf

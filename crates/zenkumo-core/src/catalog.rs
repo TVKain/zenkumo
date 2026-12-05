@@ -282,6 +282,28 @@ impl Catalog {
         Ok(catalog)
     }
 
+    /// Whether this Zenkumo reads the Catalog in `file`, without changing
+    /// it: an upgrade checks this before replacing the binary (ADR 0015).
+    pub fn check_format(file: &Path) -> Result<()> {
+        let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let found: i64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::CorruptCatalog("missing schema_version".into()))?;
+        if (OLDEST_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&found) {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedCatalog {
+                found,
+                expected: SCHEMA_VERSION,
+            })
+        }
+    }
+
     pub fn open(file: &Path) -> Result<Catalog> {
         let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.pragma_update(None, "foreign_keys", true)?;

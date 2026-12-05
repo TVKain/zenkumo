@@ -24,9 +24,9 @@ use zenkumo_core::{
 
 use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{
-    self, AppPassword, AppPasswords, ChangePassword, HandOver, MadeAppPassword,
-    NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword, SetupRequest, SignIn,
-    SignInRequest, SignIns, Status, UnlockRequest, Upkeep, User, Users,
+    self, About, AppPassword, AppPasswords, ChangePassword, HandOver, InstanceState,
+    MadeAppPassword, NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword,
+    SetupRequest, SignIn, SignInRequest, SignIns, Status, UnlockRequest, Upkeep, User, Users,
 };
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
@@ -123,6 +123,7 @@ pub fn serve(
         .route(api::SETUP, post(make_owner))
         .route(api::SIGN_IN, post(sign_in))
         .route(api::STATUS, get(status))
+        .route(api::ABOUT, get(about))
         .route(api::ADMIN, post(administer))
         .route(api::SIGN_INS, get(sign_ins).delete(sign_out_everywhere))
         .route(api::SIGN_IN_BY_ID, delete(sign_out))
@@ -802,6 +803,32 @@ async fn sign_in(
         ))
     })
     .await
+}
+
+/// Asks for no Sign-in: it tells only what the Setup Code's log line and a
+/// locked drive's 423 already would.
+async fn about(State(app): State<Arc<App>>) -> Result<Json<About>, Refused> {
+    let instance = Arc::clone(&app.instance);
+    let state = blocking(move || {
+        let no_owner = instance
+            .setup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .code
+            .is_some();
+        if no_owner {
+            return Ok(InstanceState::NoOwner);
+        }
+        Ok(match &*instance.phase() {
+            Phase::Unlocked(_) => InstanceState::Unlocked,
+            Phase::Empty | Phase::Locked(_) => InstanceState::Locked,
+        })
+    })
+    .await?;
+    Ok(Json(About {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        state,
+    }))
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Status>, Refused> {
