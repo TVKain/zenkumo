@@ -14,7 +14,7 @@ use zenkumo_core::{Role as UserRole, User};
 use zenkumo_instance::ClientError;
 
 use super::notice::{Kind, notice};
-use super::{Main, Screen, ZenkumoApp, field, muted, unreachable};
+use super::{InstanceView, Main, Screen, field, muted, unreachable};
 use crate::users::{self, Field, FormError, PasswordForm, RowActions};
 
 /// What the open form does.
@@ -48,7 +48,7 @@ fn role_words(role: UserRole) -> &'static str {
     }
 }
 
-pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+pub(super) fn render(main: &Main, address: &str, cx: &mut Context<InstanceView>) -> AnyElement {
     let mut page = v_flex().gap_4();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
@@ -97,7 +97,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
     page.child(table).into_any_element()
 }
 
-fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<InstanceView>) -> AnyElement {
     let name = user.name.clone();
     let role = role_words(user.role);
     let label = if mine {
@@ -136,7 +136,7 @@ fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<ZenkumoApp>) -
                 .label("Make Owner\u{2026}")
                 .accessibility_label(SharedString::from(format!("Make {name} the Owner\u{2026}")))
                 .on_click(cx.listener(move |_, _, window, cx| {
-                    ZenkumoApp::confirm_user_change(Change::HandOver(to.clone()), window, cx);
+                    InstanceView::confirm_user_change(Change::HandOver(to.clone()), window, cx);
                 })),
         );
     }
@@ -162,14 +162,14 @@ fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<ZenkumoApp>) -
                 .label("Remove\u{2026}")
                 .accessibility_label(SharedString::from(format!("Remove {name}\u{2026}")))
                 .on_click(cx.listener(move |_, _, window, cx| {
-                    ZenkumoApp::confirm_user_change(Change::Remove(gone.clone()), window, cx);
+                    InstanceView::confirm_user_change(Change::Remove(gone.clone()), window, cx);
                 })),
         );
     }
     row.into_any_element()
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     pub(super) fn load_users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;

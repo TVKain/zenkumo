@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use zenkumo_desktop::autostart::Autostart;
 use zenkumo_desktop::mount::{ALLOW_BASIC_AUTH, Command, Os, Runner};
-use zenkumo_desktop::remember::{ForThisRun, Remembered, Settings, TokenStore};
+use zenkumo_desktop::remember::{Remembered, Settings};
 use zenkumo_desktop::theme::ThemeChoice;
 use zenkumo_desktop::ui::{LaunchAtLogin, PAGE_KEYS, ZenkumoApp};
 
@@ -24,17 +24,20 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// Remembers `instance` and its Sign-in secret, or nothing.
 fn remembered(instance: &Instance, signed_in: bool) -> Remembered {
     let settings = Settings::at(instance.dir.path().join("desktop.json"));
-    let tokens = ForThisRun::default();
+    let r = Remembered::for_this_run(settings, None);
     if signed_in {
-        settings.remember(&instance.address).unwrap();
-        tokens.set(&instance.token).unwrap();
+        r.signed_in(None, common::OWNER, &instance.address, &instance.token)
+            .unwrap();
     }
-    Remembered {
-        settings,
-        tokens: Box::new(tokens),
-        app_password: Box::new(ForThisRun::default()),
-        no_keychain: None,
-    }
+    r
+}
+
+/// The address of the one Instance remembered in `instance`'s folder.
+fn kept_address(instance: &Instance) -> Option<zenkumo_desktop::sign_in::InstanceAddress> {
+    let settings = Settings::at(instance.dir.path().join("desktop.json"));
+    let kept = settings.instances();
+    assert!(kept.len() <= 1, "one Instance at most: {kept:?}");
+    kept.into_iter().next().map(|k| k.address)
 }
 
 /// How often the app looks at the Instance in these tests.
@@ -49,8 +52,8 @@ fn remembered_at(instance: &Instance, url: &str) -> Remembered {
     let mut address = instance.address.clone();
     url.clone_into(&mut address.url);
     let r = remembered(instance, false);
-    r.settings.remember(&address).unwrap();
-    r.tokens.set(&instance.token).unwrap();
+    r.signed_in(None, common::OWNER, &address, &instance.token)
+        .unwrap();
     r
 }
 
@@ -213,8 +216,7 @@ async fn signing_in_remembers_the_instance_and_the_sign_in(cx: &mut TestAppConte
     click(cx, window, "sign-in");
 
     on_overview(cx, window).await;
-    let settings = Settings::at(instance.dir.path().join("desktop.json"));
-    assert_eq!(settings.instance(), Some(instance.address.clone()));
+    assert_eq!(kept_address(&instance), Some(instance.address.clone()));
     assert_eq!(
         label(cx, window, "health"),
         "Health: Healthy: nothing needs you"
@@ -270,8 +272,7 @@ async fn signing_out_forgets_the_instance(cx: &mut TestAppContext) {
     click(cx, window, "sign-out");
 
     wait_for_id(cx, window, "address").await;
-    let settings = Settings::at(instance.dir.path().join("desktop.json"));
-    assert_eq!(settings.instance(), None);
+    assert_eq!(kept_address(&instance), None);
 }
 
 #[gpui_kit::test]
@@ -590,8 +591,7 @@ async fn signing_out_this_computer_signs_the_app_out(cx: &mut TestAppContext) {
     click(cx, window, "confirm-sign-out");
 
     wait_for_id(cx, window, "address").await;
-    let settings = Settings::at(instance.dir.path().join("desktop.json"));
-    assert_eq!(settings.instance(), None);
+    assert_eq!(kept_address(&instance), None);
 }
 
 #[gpui_kit::test]
@@ -689,8 +689,7 @@ async fn signing_out_from_settings_forgets_the_instance(cx: &mut TestAppContext)
     click(cx, window, "settings-sign-out");
 
     wait_for_id(cx, window, "address").await;
-    let settings = Settings::at(instance.dir.path().join("desktop.json"));
-    assert_eq!(settings.instance(), None);
+    assert_eq!(kept_address(&instance), None);
 }
 
 #[gpui_kit::test]
@@ -1945,8 +1944,8 @@ async fn a_running_scrub_shows_how_far_it_has_got_then_ends(cx: &mut TestAppCont
 /// Remembers `instance`, signed in with `secret`.
 fn remembered_as(instance: &Instance, secret: &str) -> Remembered {
     let r = remembered(instance, false);
-    r.settings.remember(&instance.address).unwrap();
-    r.tokens.set(secret).unwrap();
+    r.signed_in(None, common::OWNER, &instance.address, secret)
+        .unwrap();
     r
 }
 
@@ -2088,4 +2087,130 @@ async fn an_app_password_is_revoked_from_the_sign_ins_page(cx: &mut TestAppConte
 
     wait_for_gone(cx, window, row).await;
     assert_eq!(instance.client().app_passwords().unwrap(), []);
+}
+
+/// Remembers `home` and then `work`, both signed in as the Owner; the ids
+/// they were given.
+fn two_instances(home: &Instance, work: &Instance) -> (Remembered, u64, u64) {
+    let r = remembered(home, false);
+    let a = r
+        .signed_in(None, common::OWNER, &home.address, &home.token)
+        .unwrap();
+    let b = r
+        .signed_in(None, common::OWNER, &work.address, &work.token)
+        .unwrap();
+    (r, a, b)
+}
+
+#[gpui_kit::test]
+async fn several_instances_are_listed_and_switched_between(cx: &mut TestAppContext) {
+    let (home, work) = (instance(true), instance(true));
+    let (r, _, work_id) = two_instances(&home, &work);
+    let window = open(cx, r);
+
+    wait_for_id(cx, window, "files").await;
+    assert_eq!(label(cx, window, "instance-address"), home.address.url);
+    let port = |i: &Instance| i.address.url.rsplit(':').next().unwrap().to_owned();
+    assert!(label(cx, window, "instance-0").ends_with(&port(&home)));
+    assert!(label(cx, window, "instance-1").ends_with(&port(&work)));
+
+    click(cx, window, "instance-1");
+    let url = work.address.url.clone();
+    wait_for_label(cx, window, "instance-address", move |l| l == url).await;
+    wait_for_id(cx, window, "files").await;
+    let settings = Settings::at(home.dir.path().join("desktop.json"));
+    assert_eq!(settings.shown(), Some(work_id));
+}
+
+#[gpui_kit::test]
+async fn the_window_opens_on_the_instance_shown_last(cx: &mut TestAppContext) {
+    let (home, work) = (instance(true), instance(true));
+    let (r, _, work_id) = two_instances(&home, &work);
+    r.settings.show(work_id).unwrap();
+
+    let window = open(cx, r);
+
+    let url = work.address.url.clone();
+    wait_for_label(cx, window, "instance-address", move |l| l == url).await;
+}
+
+#[gpui_kit::test]
+async fn adding_an_instance_keeps_the_one_signed_in_to(cx: &mut TestAppContext) {
+    let (home, work) = (instance(true), instance(true));
+    let window = open(cx, remembered(&home, true));
+    wait_for_id(cx, window, "files").await;
+
+    click(cx, window, "add-instance");
+    wait_for_id(cx, window, "address").await;
+    type_into(cx, window, "address", &work.address.url);
+    type_into(cx, window, "user", common::OWNER);
+    type_into(cx, window, "password", common::PASSWORD);
+    click(cx, window, "sign-in");
+
+    let url = work.address.url.clone();
+    wait_for_label(cx, window, "instance-address", move |l| l == url).await;
+    let settings = Settings::at(home.dir.path().join("desktop.json"));
+    let urls: Vec<String> = settings
+        .instances()
+        .into_iter()
+        .map(|k| k.address.url)
+        .collect();
+    assert_eq!(urls, [home.address.url.clone(), work.address.url.clone()]);
+
+    click(cx, window, "instance-0");
+    let url = home.address.url.clone();
+    wait_for_label(cx, window, "instance-address", move |l| l == url).await;
+}
+
+#[gpui_kit::test]
+async fn adding_an_instance_can_go_back_to_the_others(cx: &mut TestAppContext) {
+    let home = instance(true);
+    let window = open(cx, remembered(&home, true));
+    wait_for_id(cx, window, "files").await;
+
+    click(cx, window, "add-instance");
+    wait_for_id(cx, window, "back-to-instance-0").await;
+    click(cx, window, "back-to-instance-0");
+
+    wait_for_id(cx, window, "files").await;
+    assert!(exists(cx, window, "instance-0"));
+    assert!(!exists(cx, window, "instance-1"), "the new one was dropped");
+}
+
+#[gpui_kit::test]
+async fn signing_out_of_one_instance_keeps_the_other(cx: &mut TestAppContext) {
+    let (home, work) = (instance(true), instance(true));
+    let (r, _, work_id) = two_instances(&home, &work);
+    let window = open(cx, r);
+    wait_for_id(cx, window, "files").await;
+
+    click(cx, window, "sign-out");
+
+    let url = work.address.url.clone();
+    wait_for_label(cx, window, "instance-address", move |l| l == url).await;
+    let settings = Settings::at(home.dir.path().join("desktop.json"));
+    let kept: Vec<u64> = settings.instances().into_iter().map(|k| k.id).collect();
+    assert_eq!(kept, [work_id]);
+    assert!(!exists(cx, window, "instance-1"));
+}
+
+#[gpui_kit::test]
+async fn signing_in_again_as_the_same_user_lists_the_instance_once(cx: &mut TestAppContext) {
+    let home = instance(true);
+    let window = open(cx, remembered(&home, true));
+    wait_for_id(cx, window, "files").await;
+
+    click(cx, window, "add-instance");
+    wait_for_id(cx, window, "address").await;
+    type_into(cx, window, "address", &home.address.url);
+    type_into(cx, window, "user", &common::OWNER.to_lowercase());
+    type_into(cx, window, "password", common::PASSWORD);
+    click(cx, window, "sign-in");
+
+    wait_for_id(cx, window, "files").await;
+    cx.run_until_parked();
+    assert!(exists(cx, window, "instance-0"));
+    assert!(!exists(cx, window, "instance-1"), "the older one ended");
+    let settings = Settings::at(home.dir.path().join("desktop.json"));
+    assert_eq!(settings.instances().len(), 1);
 }

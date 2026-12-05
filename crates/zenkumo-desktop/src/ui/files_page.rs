@@ -18,7 +18,7 @@ use zenkumo_instance::files::{Entry, Kind as EntryKind};
 use super::manage::{Renaming, on_app};
 use super::moves::Dragged;
 use super::notice::{Kind, notice};
-use super::{Main, Page, Screen, ZenkumoApp, muted, unreachable};
+use super::{InstanceView, Main, Page, Screen, muted, unreachable};
 use crate::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
 use crate::overview::no_room;
 use crate::words::{modified, size};
@@ -100,7 +100,7 @@ pub(super) fn render(
     main: &Main,
     focus: &FocusHandle,
     address: &str,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> AnyElement {
     let browser = &main.files;
     let mut page = v_flex()
@@ -203,7 +203,7 @@ pub(super) fn render(
 }
 
 /// Says uploads will fail for want of Storage Accounts, with a way to add one.
-fn no_room_banner(why: String, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn no_room_banner(why: String, cx: &mut Context<InstanceView>) -> AnyElement {
     h_flex()
         .gap_3()
         .child(
@@ -225,7 +225,7 @@ fn no_room_banner(why: String, cx: &mut Context<ZenkumoApp>) -> AnyElement {
 }
 
 /// Upload files, Upload folder, and Download.
-fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn actions(browser: &Browser, cx: &mut Context<InstanceView>) -> AnyElement {
     let picked = browser.selection.names();
     let delete_said = match picked {
         [] => "Delete".to_owned(),
@@ -286,7 +286,7 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
 }
 
 /// Downloads the selected rows; said with what it downloads.
-fn download_button(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn download_button(browser: &Browser, cx: &mut Context<InstanceView>) -> AnyElement {
     let picked = browser.selection.names();
     let said = match picked {
         [] => "Download".to_owned(),
@@ -307,7 +307,7 @@ fn folder_name(folder: &str) -> String {
     crumbs(folder).pop().map_or_default(|(name, _)| name)
 }
 
-fn breadcrumb(folder: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn breadcrumb(folder: &str, cx: &mut Context<InstanceView>) -> AnyElement {
     let crumbs = crumbs(folder);
     let last = crumbs.len() - 1;
     let mut trail = h_flex()
@@ -352,9 +352,9 @@ fn breadcrumb(folder: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
 }
 
 /// The column headers, each sorting by its column.
-fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+fn header(sort: Sort, cx: &mut Context<InstanceView>) -> AnyElement {
     let column =
-        |id: &'static str, title: &'static str, which: Column, cx: &mut Context<ZenkumoApp>| {
+        |id: &'static str, title: &'static str, which: Column, cx: &mut Context<InstanceView>| {
             // Text buttons have no padding, so each title starts where its
             // column's cells do.
             let mut header = button(id).text().label(title);
@@ -410,7 +410,7 @@ fn row(
     selected: bool,
     renaming: Option<&Entity<InputState>>,
     dragged: Dragged,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> AnyElement {
     let folder = entry.kind == EntryKind::Folder;
     let when = modified(entry.modified);
@@ -517,7 +517,7 @@ fn row(
 fn drop_into<E: InteractiveElement + 'static>(
     target: E,
     folder: String,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> E {
     let hover = cx.theme().drop_target;
     let into = folder.clone();
@@ -563,23 +563,23 @@ fn name_cell(entry: &Entry, renaming: Option<&Entity<InputState>>) -> AnyElement
 /// `row` with the menu a right-click on it opens.
 fn with_menu<E: ContextMenuExt + IntoElement + 'static>(
     row: E,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> AnyElement {
     let app = cx.entity().downgrade();
     row.context_menu(move |menu, _, _| {
         menu.item(
             PopupMenuItem::new("Download\u{2026}")
-                .on_click(on_app(&app, ZenkumoApp::download_selected)),
+                .on_click(on_app(&app, InstanceView::download_selected)),
         )
-        .item(PopupMenuItem::new("Rename").on_click(on_app(&app, ZenkumoApp::start_rename)))
-        .item(PopupMenuItem::new("Move to\u{2026}").on_click(on_app(&app, ZenkumoApp::ask_move)))
+        .item(PopupMenuItem::new("Rename").on_click(on_app(&app, InstanceView::start_rename)))
+        .item(PopupMenuItem::new("Move to\u{2026}").on_click(on_app(&app, InstanceView::ask_move)))
         .separator()
-        .item(PopupMenuItem::new("Delete\u{2026}").on_click(on_app(&app, ZenkumoApp::ask_delete)))
+        .item(PopupMenuItem::new("Delete\u{2026}").on_click(on_app(&app, InstanceView::ask_delete)))
     })
     .into_any_element()
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Lists the folder shown on the Files page.
     pub(super) fn load_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {

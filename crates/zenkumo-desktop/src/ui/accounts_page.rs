@@ -23,7 +23,7 @@ use zenkumo_instance::admin::Account;
 use zenkumo_instance::{Client, Upkeep, UpkeepJob};
 
 use super::notice::{Kind, notice};
-use super::{Main, ZenkumoApp, field, muted, unreachable};
+use super::{InstanceView, Main, field, muted, unreachable};
 use crate::accounts::{
     self, AccountForm, Field, FormError, Provider, force_remove, mark_lost, names_match,
 };
@@ -93,7 +93,7 @@ const USED_W: f32 = 136.;
 const ROOM_W: f32 = 100.;
 const ACTIONS_W: f32 = 104.;
 
-pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+pub(super) fn render(main: &Main, address: &str, cx: &mut Context<InstanceView>) -> AnyElement {
     let mut page = v_flex().gap_4();
     if let Some(why) = &main.unreachable {
         page = page.child(unreachable(why, main.as_of, address, main.retrying, cx));
@@ -221,7 +221,7 @@ fn row(
     account: &Account,
     removing: Option<&Removing>,
     draining: Option<&Upkeep>,
-    cx: &mut Context<ZenkumoApp>,
+    cx: &mut Context<InstanceView>,
 ) -> AnyElement {
     let name = account.name.clone();
     let used = match account.capacity_cap {
@@ -314,13 +314,13 @@ fn row(
 /// Remove…, then the two that can lose Replicas, in red.
 fn more_menu(
     menu: gpui_kit::component::menu::PopupMenu,
-    app: &WeakEntity<ZenkumoApp>,
+    app: &WeakEntity<InstanceView>,
     name: &str,
 ) -> gpui_kit::component::menu::PopupMenu {
     let on = |danger: Option<Danger>| {
         let (app, name) = (app.clone(), name.to_owned());
         move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| match danger {
-            None => ZenkumoApp::confirm_remove(app.clone(), name.clone(), window, cx),
+            None => InstanceView::confirm_remove(app.clone(), name.clone(), window, cx),
             Some(danger) => {
                 app.update(cx, |this, cx| {
                     this.confirm_by_name(name.clone(), danger, window, cx);
@@ -341,7 +341,7 @@ fn more_menu(
         )
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     pub(super) fn open_account_dialog(
         &mut self,
         editing: Option<Account>,
@@ -363,7 +363,7 @@ impl ZenkumoApp {
     }
 
     fn confirm_remove(
-        app: WeakEntity<ZenkumoApp>,
+        app: WeakEntity<InstanceView>,
         name: String,
         window: &mut Window,
         cx: &mut App,
@@ -491,7 +491,7 @@ pub(super) enum Danger {
 
 /// The Add or Edit dialog's form.
 struct AccountDialog {
-    app: WeakEntity<ZenkumoApp>,
+    app: WeakEntity<InstanceView>,
     client: Arc<Client>,
     /// The Storage Account being edited, or `None` when adding.
     editing: Option<Account>,
@@ -506,7 +506,7 @@ struct AccountDialog {
 
 impl AccountDialog {
     fn new(
-        app: WeakEntity<ZenkumoApp>,
+        app: WeakEntity<InstanceView>,
         client: Arc<Client>,
         editing: Option<Account>,
         window: &mut Window,
@@ -844,7 +844,7 @@ fn folder_shown(folder: &str, cx: &App) -> AnyElement {
 
 /// Confirms a step that can lose Replicas by having the name typed.
 struct ConfirmByName {
-    app: WeakEntity<ZenkumoApp>,
+    app: WeakEntity<InstanceView>,
     client: Arc<Client>,
     name: String,
     danger: Danger,
@@ -855,7 +855,7 @@ struct ConfirmByName {
 
 impl ConfirmByName {
     fn new(
-        app: WeakEntity<ZenkumoApp>,
+        app: WeakEntity<InstanceView>,
         client: Arc<Client>,
         name: String,
         danger: Danger,

@@ -17,16 +17,16 @@ fn the_theme_chosen_is_remembered_and_read_back() {
     let settings = Settings::at(dir.path().join("desktop.json"));
     assert_eq!(settings.theme(), ThemeChoice::System, "nothing kept yet");
 
-    settings.remember(&home()).unwrap();
+    let id = settings.remember(None, "Khanh", &home()).unwrap();
     settings.choose_theme(ThemeChoice::Dark).unwrap();
 
     let read_again = Settings::at(dir.path().join("desktop.json"));
     assert_eq!(read_again.theme(), ThemeChoice::Dark);
-    assert_eq!(read_again.instance(), Some(home()));
+    assert_eq!(read_again.instance(id).map(|k| k.address), Some(home()));
 }
 
 #[test]
-fn a_desktop_json_from_1_3_reads_as_system() {
+fn a_desktop_json_from_1_3_reads_as_system_with_no_instance() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("desktop.json");
     std::fs::write(
@@ -38,7 +38,8 @@ fn a_desktop_json_from_1_3_reads_as_system() {
     let settings = Settings::at(file);
 
     assert_eq!(settings.theme(), ThemeChoice::System);
-    assert_eq!(settings.instance(), Some(home()));
+    // 1.3 is not carried over: its Sign-in was kept under another name.
+    assert_eq!(settings.instances(), &[]);
 }
 
 #[test]
@@ -47,10 +48,10 @@ fn signing_in_again_or_out_keeps_the_theme() {
     let settings = Settings::at(dir.path().join("desktop.json"));
     settings.choose_theme(ThemeChoice::Light).unwrap();
 
-    settings.remember(&home()).unwrap();
+    let id = settings.remember(None, "Khanh", &home()).unwrap();
     assert_eq!(settings.theme(), ThemeChoice::Light);
 
-    settings.forget();
-    assert_eq!(settings.instance(), None);
+    settings.forget(id);
+    assert_eq!(settings.instance(id), None);
     assert_eq!(settings.theme(), ThemeChoice::Light);
 }

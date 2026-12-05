@@ -11,7 +11,7 @@ use gpui_kit::{
 use zenkumo_instance::ClientError;
 use zenkumo_instance::files::Kind as EntryKind;
 
-use super::{Screen, ZenkumoApp, muted};
+use super::{InstanceView, Screen, muted};
 use crate::files::{child, kept_both};
 
 /// The row being renamed, and the field its new name is typed in.
@@ -65,7 +65,7 @@ fn delete_warning(picked: &[(String, EntryKind)]) -> String {
     }
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Asks for a name, then makes that folder in the folder shown.
     pub(super) fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Main(main) = &self.screen else {
@@ -375,8 +375,8 @@ impl ZenkumoApp {
 
 /// A menu item's click, which runs `then` on the app.
 pub(super) fn on_app(
-    app: &gpui_kit::WeakEntity<ZenkumoApp>,
-    then: impl Fn(&mut ZenkumoApp, &mut Window, &mut Context<ZenkumoApp>) + 'static,
+    app: &gpui_kit::WeakEntity<InstanceView>,
+    then: impl Fn(&mut InstanceView, &mut Window, &mut Context<InstanceView>) + 'static,
 ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
     let app = app.clone();
     move |_, window, cx| {

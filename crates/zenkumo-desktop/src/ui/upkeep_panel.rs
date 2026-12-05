@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use super::accounts_page::elapsed;
 use super::notice::{Kind, notice};
-use super::{Main, Screen, ZenkumoApp};
+use super::{InstanceView, Main, Screen};
 use crate::upkeep::{self, Upkeep, how_far};
 use zenkumo_instance::UpkeepJob;
 
@@ -28,7 +28,7 @@ pub(super) struct Running {
 }
 
 /// The Scrub and Repair buttons, or the one running, and the last result.
-pub(super) fn render(main: &Main, cx: &mut Context<ZenkumoApp>) -> AnyElement {
+pub(super) fn render(main: &Main, cx: &mut Context<InstanceView>) -> AnyElement {
     let mut panel = v_flex().gap_2();
     // A Scrub or Repair the Instance says it is running: this one, or its
     // own weekly Scrub, or one started from another computer.
@@ -122,7 +122,7 @@ pub(super) fn render(main: &Main, cx: &mut Context<ZenkumoApp>) -> AnyElement {
     panel.into_any_element()
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Asks the Instance, every few seconds, what upkeep it is running and
     /// how far it has got, for the progress bars; until it runs none and
     /// none started here is still waiting on it.

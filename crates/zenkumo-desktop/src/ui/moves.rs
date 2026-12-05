@@ -13,7 +13,7 @@ use zenkumo_instance::ClientError;
 use zenkumo_instance::files::Kind as EntryKind;
 
 use super::uploads::Source;
-use super::{Screen, ZenkumoApp, muted};
+use super::{InstanceView, Screen, muted};
 use crate::files::{child, crumbs};
 use gpui_kit::assets::IconName;
 
@@ -74,7 +74,7 @@ pub(super) struct Picking {
     problem: Option<String>,
 }
 
-impl ZenkumoApp {
+impl InstanceView {
     /// Moves `names` in `from` into the folder `to`, asking first about any
     /// name already there.
     pub(super) fn move_rows(
@@ -249,7 +249,7 @@ impl ZenkumoApp {
 
 /// A click that shows `folder` in Move to….
 fn go_to(
-    app: &WeakEntity<ZenkumoApp>,
+    app: &WeakEntity<InstanceView>,
     folder: String,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let app = app.clone();
@@ -262,7 +262,7 @@ fn go_to(
 /// The body of Move to…: where it is, the folders there, and why the
 /// rows cannot go there, if they cannot.
 fn picker(
-    app: &WeakEntity<ZenkumoApp>,
+    app: &WeakEntity<InstanceView>,
     picking: Option<&Picking>,
     cx: &App,
 ) -> gpui_kit::AnyElement {

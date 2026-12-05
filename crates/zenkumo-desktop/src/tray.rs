@@ -10,13 +10,86 @@ use crate::assets::tray_icon;
 pub enum TrayAction {
     /// Show the window, opening one if it is closed.
     Open,
-    OpenDrive,
+    /// Show the window on remembered Instance `id` (#201).
+    OpenInstance(u64),
+    /// Open Instance `id`'s mounted Virtual Drive; with none given, the
+    /// one mounted, or the window to mount it.
+    OpenDrive(Option<u64>),
     Quit,
 }
 
 const OPEN: &str = "Open Zenkumo";
 const OPEN_DRIVE: &str = "Open the drive";
 const QUIT: &str = "Quit Zenkumo";
+
+/// What the tray shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenu {
+    /// The menu's first line, and the tooltip.
+    pub status_line: String,
+    /// Whether the icon gets its dot.
+    pub needs_attention: bool,
+    /// With several, each remembered Instance's id and its line: *user @
+    /// host: how it is*.
+    pub instances: Vec<(u64, String)>,
+    /// Each mounted Virtual Drive's Instance id and name.
+    pub drives: Vec<(u64, String)>,
+}
+
+impl Default for TrayMenu {
+    fn default() -> Self {
+        TrayMenu {
+            status_line: "Zenkumo".into(),
+            needs_attention: false,
+            instances: Vec::new(),
+            drives: Vec::new(),
+        }
+    }
+}
+
+/// One of the menu's lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    /// Said, not chosen.
+    Said(String),
+    Choice(String, TrayAction),
+    Separator,
+}
+
+impl TrayMenu {
+    /// The menu, top to bottom: how things are, Open Zenkumo, each
+    /// Instance when there are several, the drive or each mounted one, and
+    /// Quit.
+    #[must_use]
+    pub fn lines(&self) -> Vec<Line> {
+        let mut lines = vec![
+            Line::Said(self.status_line.clone()),
+            Line::Separator,
+            Line::Choice(OPEN.into(), TrayAction::Open),
+        ];
+        if self.instances.len() > 1 {
+            lines.extend(
+                self.instances
+                    .iter()
+                    .map(|(id, said)| Line::Choice(said.clone(), TrayAction::OpenInstance(*id))),
+            );
+        }
+        if self.drives.len() > 1 {
+            lines.extend(self.drives.iter().map(|(id, name)| {
+                Line::Choice(
+                    format!("{OPEN_DRIVE} of {name}"),
+                    TrayAction::OpenDrive(Some(*id)),
+                )
+            }));
+        } else {
+            let id = self.drives.first().map(|(id, _)| *id);
+            lines.push(Line::Choice(OPEN_DRIVE.into(), TrayAction::OpenDrive(id)));
+        }
+        lines.push(Line::Separator);
+        lines.push(Line::Choice(QUIT.into(), TrayAction::Quit));
+        lines
+    }
+}
 
 /// The tray icon, while the app has one.
 pub struct Tray {
@@ -34,10 +107,9 @@ impl Tray {
         Some(Tray { shown, chosen })
     }
 
-    /// Shows `status_line` atop the menu, and the dot when something
-    /// `needs_attention`.
-    pub fn show(&mut self, status_line: &str, needs_attention: bool) {
-        self.shown.show(status_line, needs_attention);
+    /// Shows `menu`, when it has changed.
+    pub fn show(&mut self, menu: &TrayMenu) {
+        self.shown.show(menu);
     }
 
     /// What the user has chosen since last asked.
@@ -58,26 +130,12 @@ mod imp {
     use ksni::menu::StandardItem;
     use ksni::{Icon, MenuItem, ToolTip};
 
-    use super::{OPEN, OPEN_DRIVE, QUIT, TrayAction, tray_icon};
+    use super::{Line, TrayAction, TrayMenu, tray_icon};
     use crate::assets::APP_ID;
 
     struct Item {
-        status_line: String,
-        needs_attention: bool,
+        menu: TrayMenu,
         choose: Sender<TrayAction>,
-    }
-
-    impl Item {
-        fn action(label: &str, action: TrayAction) -> MenuItem<Item> {
-            StandardItem {
-                label: label.into(),
-                activate: Box::new(move |item: &mut Item| {
-                    let _ = item.choose.send(action);
-                }),
-                ..StandardItem::default()
-            }
-            .into()
-        }
     }
 
     impl ksni::Tray for Item {
@@ -90,7 +148,7 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            let icon = tray_icon(self.needs_attention);
+            let icon = tray_icon(self.menu.needs_attention);
             let (width, height) = icon.dimensions();
             // RGBA to ARGB, as the StatusNotifierItem spec has it.
             let data = icon
@@ -110,7 +168,7 @@ mod imp {
         fn tool_tip(&self) -> ToolTip {
             ToolTip {
                 title: "Zenkumo".into(),
-                description: self.status_line.clone(),
+                description: self.menu.status_line.clone(),
                 ..ToolTip::default()
             }
         }
@@ -120,19 +178,27 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            vec![
-                StandardItem {
-                    label: self.status_line.clone(),
-                    enabled: false,
-                    ..StandardItem::default()
-                }
-                .into(),
-                MenuItem::Separator,
-                Item::action(OPEN, TrayAction::Open),
-                Item::action(OPEN_DRIVE, TrayAction::OpenDrive),
-                MenuItem::Separator,
-                Item::action(QUIT, TrayAction::Quit),
-            ]
+            self.menu
+                .lines()
+                .into_iter()
+                .map(|line| match line {
+                    Line::Said(label) => StandardItem {
+                        label,
+                        enabled: false,
+                        ..StandardItem::default()
+                    }
+                    .into(),
+                    Line::Choice(label, action) => StandardItem {
+                        label,
+                        activate: Box::new(move |item: &mut Item| {
+                            let _ = item.choose.send(action);
+                        }),
+                        ..StandardItem::default()
+                    }
+                    .into(),
+                    Line::Separator => MenuItem::Separator,
+                })
+                .collect()
         }
     }
 
@@ -141,18 +207,16 @@ mod imp {
     impl Shown {
         pub(super) fn start(choose: Sender<TrayAction>) -> Option<Shown> {
             let item = Item {
-                status_line: "Zenkumo".into(),
-                needs_attention: false,
+                menu: TrayMenu::default(),
                 choose,
             };
             item.spawn().ok().map(Shown)
         }
 
-        pub(super) fn show(&mut self, status_line: &str, needs_attention: bool) {
+        pub(super) fn show(&mut self, menu: &TrayMenu) {
             self.0.update(|item| {
-                if item.status_line != status_line || item.needs_attention != needs_attention {
-                    status_line.clone_into(&mut item.status_line);
-                    item.needs_attention = needs_attention;
+                if item.menu != *menu {
+                    item.menu = menu.clone();
                 }
             });
         }
@@ -163,20 +227,18 @@ mod imp {
 mod imp {
     use std::sync::mpsc::Sender;
 
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{OPEN, OPEN_DRIVE, QUIT, TrayAction, tray_icon};
+    use super::{Line, TrayAction, TrayMenu, tray_icon};
 
     pub(super) struct Shown {
         icon: TrayIcon,
-        status: MenuItem,
-        open: MenuItem,
-        open_drive: MenuItem,
-        quit: MenuItem,
+        /// Each choice in the menu shown now, and what it does.
+        choices: Vec<(MenuId, TrayAction)>,
         choose: Sender<TrayAction>,
-        /// The status line and dot it shows now.
-        now: (String, bool),
+        /// What it shows now.
+        now: TrayMenu,
     }
 
     fn icon(needs_attention: bool) -> Option<Icon> {
@@ -185,65 +247,67 @@ mod imp {
         Icon::from_rgba(image.into_raw(), width, height).ok()
     }
 
+    /// The menu for `shown`, and each choice's id.
+    fn menu(shown: &TrayMenu) -> Option<(Menu, Vec<(MenuId, TrayAction)>)> {
+        let menu = Menu::new();
+        let mut choices = Vec::new();
+        for line in shown.lines() {
+            match line {
+                Line::Said(label) => menu.append(&MenuItem::new(label, false, None)).ok()?,
+                Line::Choice(label, action) => {
+                    let item = MenuItem::new(label, true, None);
+                    choices.push((item.id().clone(), action));
+                    menu.append(&item).ok()?;
+                }
+                Line::Separator => menu.append(&PredefinedMenuItem::separator()).ok()?,
+            }
+        }
+        Some((menu, choices))
+    }
+
     impl Shown {
         pub(super) fn start(choose: Sender<TrayAction>) -> Option<Shown> {
-            let status = MenuItem::new("Zenkumo", false, None);
-            let open = MenuItem::new(OPEN, true, None);
-            let open_drive = MenuItem::new(OPEN_DRIVE, true, None);
-            let quit = MenuItem::new(QUIT, true, None);
-            let menu = Menu::new();
-            menu.append_items(&[
-                &status,
-                &PredefinedMenuItem::separator(),
-                &open,
-                &open_drive,
-                &PredefinedMenuItem::separator(),
-                &quit,
-            ])
-            .ok()?;
+            let now = TrayMenu::default();
+            let (built, choices) = menu(&now)?;
             let icon = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
+                .with_menu(Box::new(built))
                 .with_tooltip("Zenkumo")
                 .with_icon(icon(false)?)
                 .build()
                 .ok()?;
             Some(Shown {
                 icon,
-                status,
-                open,
-                open_drive,
-                quit,
+                choices,
                 choose,
-                now: ("Zenkumo".into(), false),
+                now,
             })
         }
 
-        pub(super) fn show(&mut self, status_line: &str, needs_attention: bool) {
-            if self.now.0 != status_line {
-                self.status.set_text(status_line);
+        pub(super) fn show(&mut self, shown: &TrayMenu) {
+            if self.now == *shown {
+                return;
+            }
+            if let Some((built, choices)) = menu(shown) {
+                self.icon.set_menu(Some(Box::new(built)));
+                self.choices = choices;
+            }
+            if self.now.status_line != shown.status_line {
                 let _ = self
                     .icon
-                    .set_tooltip(Some(format!("Zenkumo: {status_line}")));
+                    .set_tooltip(Some(format!("Zenkumo: {}", shown.status_line)));
             }
-            if self.now.1 != needs_attention {
-                let _ = self.icon.set_icon(icon(needs_attention));
+            if self.now.needs_attention != shown.needs_attention {
+                let _ = self.icon.set_icon(icon(shown.needs_attention));
             }
-            self.now = (status_line.to_owned(), needs_attention);
+            self.now = shown.clone();
         }
 
         /// Turns the menu's and icon's events into actions.
         pub(super) fn poll(&self) {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
-                let action = if event.id == *self.open.id() {
-                    TrayAction::Open
-                } else if event.id == *self.open_drive.id() {
-                    TrayAction::OpenDrive
-                } else if event.id == *self.quit.id() {
-                    TrayAction::Quit
-                } else {
-                    continue;
-                };
-                let _ = self.choose.send(action);
+                if let Some((_, action)) = self.choices.iter().find(|(id, _)| *id == event.id) {
+                    let _ = self.choose.send(*action);
+                }
             }
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
                 if let TrayIconEvent::DoubleClick { .. } = event {
