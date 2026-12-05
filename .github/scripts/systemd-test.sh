@@ -30,9 +30,9 @@ trap cleanup EXIT
 
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; journalctl -u zenkumo --no-pager -n 50 >&2; exit 1; }
-as_zenkumo() { runuser -u zenkumo -- env ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE=pw zenkumo "$@"; }
+as_zenkumo() { runuser -u zenkumo -- env ZENKUMO_HOME=$home ZENKUMO_PASSPHRASE=pw-for-the-ci-run zenkumo "$@"; }
 signed_in() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw-for-the-ci-run \
     HOME="$work/laptop" zenkumo "$@"
 }
 dav() { curl -sS -u "$OWNER:$app" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }

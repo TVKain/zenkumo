@@ -37,9 +37,9 @@ trap cleanup EXIT
 
 step() { echo "--- $*"; }
 fail() { echo "FAILED: $*" >&2; [ -n "$(docker ps -aq -f name="^$name$")" ] && docker logs "$name" >&2; exit 1; }
-on_the_box() { docker run --rm -e ZENKUMO_PASSPHRASE=pw -v "$volume:/data" "$image" "$@"; }
+on_the_box() { docker run --rm -e ZENKUMO_PASSPHRASE=pw-for-the-ci-run -v "$volume:/data" "$image" "$@"; }
 signed_in() {
-  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw \
+  env -u ZENKUMO_HOME ZENKUMO_INSTANCE="$url" ZENKUMO_TOKEN="$token" ZENKUMO_PASSPHRASE=pw-for-the-ci-run \
     HOME="$(mktemp -d)" "$zenkumo" "$@"
 }
 dav() { curl -sS -u "$OWNER:$app" -o "${out:-/dev/null}" -w '%{http_code}' "$@"; }

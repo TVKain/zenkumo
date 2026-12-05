@@ -719,7 +719,10 @@ async fn the_passphrase_is_changed_with_the_current_one(cx: &mut TestAppContext)
     scroll_down(cx, window);
     type_into(cx, window, "current-passphrase", "guess");
     type_into(cx, window, "new-passphrase", "new pw");
-    assert_eq!(label(cx, window, "new-passphrase-hint"), "6 of 12 characters");
+    assert_eq!(
+        label(cx, window, "new-passphrase-hint"),
+        "6 of 12 characters"
+    );
     type_into(cx, window, "new-passphrase", " for the drive");
     assert_eq!(label(cx, window, "new-passphrase-hint"), "Will be accepted");
     type_into(cx, window, "repeat-passphrase", "new pw for the drive");

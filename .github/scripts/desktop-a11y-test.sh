@@ -12,7 +12,7 @@ app=$(realpath "$1")
 zenkumo=$(realpath "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-export ZENKUMO_HOME=$work/home XDG_CONFIG_HOME=$work/config ZENKUMO_PASSPHRASE=a11y-check
+export ZENKUMO_HOME=$work/home XDG_CONFIG_HOME=$work/config ZENKUMO_PASSPHRASE=a11y-check-passphrase
 export ZENKUMO_DISCORD_TOKEN=unused
 
 "$zenkumo" init --replication-factor 1 > /dev/null
