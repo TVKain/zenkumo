@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Theme;
 use gpui_kit::{
     App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -96,12 +95,6 @@ fn open_main_window(cx: &mut App) {
         ..WindowOptions::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
-        Theme::sync_system_appearance(Some(window), cx);
-        window
-            .observe_window_appearance(|window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-            })
-            .detach();
         let remembered = Remembered::on_this_computer();
         cx.new(|cx| ZenkumoApp::new(remembered, window, cx))
     })
