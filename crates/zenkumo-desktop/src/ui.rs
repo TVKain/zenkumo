@@ -1,10 +1,11 @@
 //! The window: sign in, unlock, then the drive's control panel.
 
+use clickable::{Busy, button};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
@@ -24,6 +25,7 @@ use crate::words::{ago, size};
 use notice::{Kind, notice, titled};
 
 mod accounts_page;
+pub mod clickable;
 mod drive_mount;
 pub use drive_mount::kept_drive;
 mod files_page;
@@ -679,6 +681,7 @@ impl ZenkumoApp {
             ));
         card = card.child(
             Checkbox::new("allow-plain-http")
+                .cursor_pointer()
                 .label("Allow plain HTTP (private network such as Tailscale)")
                 .checked(form.allow_plain_http)
                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -701,10 +704,10 @@ impl ZenkumoApp {
             ));
         }
         card = card.child(
-            Button::new("sign-in")
+            button("sign-in")
                 .primary()
                 .label("Sign in")
-                .loading(form.busy)
+                .busy_when(form.busy)
                 .on_click(cx.listener(|this, _, window, cx| this.submit_sign_in(window, cx))),
         );
         centered(card, cx)
@@ -734,14 +737,14 @@ impl ZenkumoApp {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("unlock")
+                        button("unlock")
                             .primary()
                             .label("Unlock")
-                            .loading(form.busy)
+                            .busy_when(form.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.submit_unlock(window, cx))),
                     )
                     .child(
-                        Button::new("sign-out")
+                        button("sign-out")
                             .ghost()
                             .label("Sign out")
                             .on_click(cx.listener(|this, _, window, cx| this.sign_out(window, cx))),
@@ -755,6 +758,7 @@ impl ZenkumoApp {
         for page in Page::ALL {
             menu = menu.child(
                 SidebarMenuItem::new(page.title())
+                    .cursor_pointer()
                     .icon(page.icon())
                     .active(main.page == page)
                     .on_click(cx.listener(move |this, _, window, cx| this.go_to(page, window, cx))),
@@ -802,7 +806,7 @@ impl ZenkumoApp {
                         .flex_shrink_0()
                         .child(drive_mount::toolbar(main, self.os, cx))
                         .child(status_text("lock-state", "Unlocked", cx))
-                        .child(Button::new("sign-out").ghost().label("Sign out").on_click(
+                        .child(button("sign-out").ghost().label("Sign out").on_click(
                             cx.listener(|this, _, window, cx| this.sign_out(window, cx)),
                         )),
                 );
@@ -982,11 +986,11 @@ fn unreachable(
             cx,
         ))
         .child(
-            Button::new("retry")
+            button("retry")
                 .self_start()
                 .label("Retry")
                 .icon(IconName::RefreshCw)
-                .loading(retrying)
+                .busy_when(retrying)
                 .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))),
         )
 }

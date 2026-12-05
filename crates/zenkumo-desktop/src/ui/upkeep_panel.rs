@@ -1,12 +1,12 @@
 //! Scrub and Repair on the Overview: one at a time, busy with the time it
 //! has taken, then what it found or did.
 
+use super::clickable::{Clickable, button};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::button::Button;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, Role, SharedString, Styled, TestSupportExt,
     Window, div, prelude::*,
@@ -91,21 +91,21 @@ pub(super) fn render(main: &Main, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         h_flex()
             .gap_2()
             .child(
-                Button::new("run-scrub")
+                button("run-scrub")
                     .outline()
                     .label("Run Scrub")
                     .tooltip("Check every Replica is still there and intact")
-                    .disabled(offline)
+                    .off_when(offline)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_upkeep(Upkeep::Scrub, window, cx);
                     })),
             )
             .child(
-                Button::new("run-repair")
+                button("run-repair")
                     .outline()
                     .label("Run Repair")
                     .tooltip("Bring every file to the Replication Factor")
-                    .disabled(offline)
+                    .off_when(offline)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_upkeep(Upkeep::Repair, window, cx);
                     })),

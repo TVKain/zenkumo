@@ -1,0 +1,11 @@
+# Proper names that docs may use without backticks; ".." keeps the defaults.
+# (This file replaces the workspace's, so it repeats it.)
+doc-valid-idents = ["WebDAV", ".."]
+
+# The app's buttons show the pointing hand, and the arrow while they're off
+# (#205): they're made and turned off through ui::clickable.
+disallowed-methods = [
+  { path = "gpui_component::button::Button::new", reason = "use ui::clickable::button, which shows the pointing hand" },
+  { path = "gpui_component::button::Button::loading", reason = "use ui::clickable::Busy::busy_when, which gives back the arrow" },
+  { path = "gpui_base::component_traits::Disableable::disabled", reason = "use ui::clickable::Clickable::off_when, which gives back the arrow" },
+]

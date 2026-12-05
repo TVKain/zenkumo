@@ -2,11 +2,12 @@
 //! Drive with the OS's own WebDAV client and opens it, then says where it
 //! is mounted, with Open and Unmount.
 
+use super::clickable::{Busy, Clickable, button};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Role, SharedString, Styled,
     TestSupportExt, Window, div, prelude::*,
@@ -79,12 +80,12 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
                 ));
             }
             bar.child(
-                Button::new("open-drive")
+                button("open-drive")
                     .outline()
                     .icon(IconName::Folder)
                     .label(open_label(os))
-                    .loading(mounting)
-                    .disabled(mounting || main.unreachable.is_some())
+                    .busy_when(mounting)
+                    .off_when(mounting || main.unreachable.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.mount_drive(window, cx))),
             )
             .into_any_element()
@@ -106,19 +107,19 @@ pub(super) fn toolbar(main: &Main, os: Os, cx: &mut Context<ZenkumoApp>) -> AnyE
                         .child(said),
                 )
                 .child(
-                    Button::new("open-mounted")
+                    button("open-mounted")
                         .ghost()
                         .icon(IconName::ExternalLink)
                         .label("Open")
-                        .disabled(unmounting)
+                        .off_when(unmounting)
                         .on_click(cx.listener(|this, _, _, _| this.open_mounted())),
                 )
                 .child(
-                    Button::new("unmount")
+                    button("unmount")
                         .outline()
                         .label("Unmount")
-                        .loading(unmounting)
-                        .disabled(unmounting)
+                        .busy_when(unmounting)
+                        .off_when(unmounting)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.unmount_drive(window, cx)),
                         ),
@@ -165,7 +166,7 @@ pub(super) fn problem(main: &Main, cx: &mut Context<ZenkumoApp>) -> Option<AnyEl
                             .child(ALLOW_BASIC_AUTH),
                     )
                     .child(
-                        Button::new("copy-basic-auth-fix")
+                        button("copy-basic-auth-fix")
                             .outline()
                             .icon(IconName::Copy)
                             .label("Copy command")

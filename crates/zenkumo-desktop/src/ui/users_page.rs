@@ -1,7 +1,8 @@
 //! The Users page: every User with their Role, added, reset and removed by
 //! Admins, and handed over by the Owner (#213, ADR 0013).
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use super::clickable::{Busy, button};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
@@ -61,7 +62,7 @@ pub(super) fn render(main: &Main, address: &str, cx: &mut Context<ZenkumoApp>) -
                 cx,
             )))
             .child(
-                Button::new("add-user")
+                button("add-user")
                     .outline()
                     .label("Add User\u{2026}")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -130,7 +131,7 @@ fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<ZenkumoApp>) -
     if can.hand_over {
         let to = name.clone();
         row = row.child(
-            Button::new(SharedString::from(format!("hand-over-{name}")))
+            button(SharedString::from(format!("hand-over-{name}")))
                 .ghost()
                 .label("Make Owner\u{2026}")
                 .accessibility_label(SharedString::from(format!("Make {name} the Owner\u{2026}")))
@@ -142,7 +143,7 @@ fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<ZenkumoApp>) -
     if can.reset {
         let whose = name.clone();
         row = row.child(
-            Button::new(SharedString::from(format!("reset-user-{name}")))
+            button(SharedString::from(format!("reset-user-{name}")))
                 .ghost()
                 .label("Reset Password\u{2026}")
                 .accessibility_label(SharedString::from(format!(
@@ -156,7 +157,7 @@ fn row(user: &User, mine: bool, can: RowActions, cx: &mut Context<ZenkumoApp>) -
     if can.remove {
         let gone = name.clone();
         row = row.child(
-            Button::new(SharedString::from(format!("remove-user-{name}")))
+            button(SharedString::from(format!("remove-user-{name}")))
                 .ghost()
                 .label("Remove\u{2026}")
                 .accessibility_label(SharedString::from(format!("Remove {name}\u{2026}")))
@@ -242,20 +243,17 @@ impl ZenkumoApp {
                     h_flex()
                         .gap_2()
                         .justify_end()
+                        .child(button("cancel-user-form").ghost().label("Cancel").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                cancel.update(cx, |this, _| this.user_form = None).ok();
+                            },
+                        ))
                         .child(
-                            Button::new("cancel-user-form")
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    cancel.update(cx, |this, _| this.user_form = None).ok();
-                                }),
-                        )
-                        .child(
-                            Button::new(ids.confirm)
+                            button(ids.confirm)
                                 .primary()
                                 .label(ids.confirm_label)
-                                .loading(busy)
+                                .busy_when(busy)
                                 .on_click(move |_, window, cx| {
                                     submit
                                         .update(cx, |this, cx| this.submit_user_form(window, cx))
@@ -364,23 +362,20 @@ impl ZenkumoApp {
                         .gap_2()
                         .justify_end()
                         .child(
-                            Button::new("cancel-user-change")
+                            button("cancel-user-change")
                                 .ghost()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(
-                            Button::new(confirm_id)
-                                .danger()
-                                .label(confirm_label)
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    app.update(cx, |this, cx| {
-                                        this.change_user(change.clone(), window, cx);
-                                    })
-                                    .ok();
-                                }),
-                        ),
+                        .child(button(confirm_id).danger().label(confirm_label).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                app.update(cx, |this, cx| {
+                                    this.change_user(change.clone(), window, cx);
+                                })
+                                .ok();
+                            },
+                        )),
                 )
         });
     }

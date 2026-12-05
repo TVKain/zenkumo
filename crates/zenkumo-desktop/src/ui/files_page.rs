@@ -1,11 +1,12 @@
 //! The Files page: the Virtual Drive's folders and files, browsed a folder
 //! at a time (#163).
 
+use super::clickable::{Clickable, button};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
     IntoElement, KeyBinding, MouseButton, ParentElement, Role, SharedString, Styled,
@@ -212,7 +213,7 @@ fn no_room_banner(why: String, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                 .child(notice("no-room", Kind::Warning, why, cx)),
         )
         .child(
-            Button::new("no-room-add")
+            button("no-room-add")
                 .icon(IconName::Plus)
                 .label("Add Storage Account")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -238,15 +239,15 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         .gap_2()
         .flex_wrap()
         .child(
-            Button::new("new-folder")
+            button("new-folder")
                 .outline()
                 .icon(IconName::FolderPlus)
                 .label("New folder")
-                .disabled(browser.listing.is_none())
+                .off_when(browser.listing.is_none())
                 .on_click(cx.listener(|this, _, window, cx| this.new_folder(window, cx))),
         )
         .child(
-            Button::new("upload-files")
+            button("upload-files")
                 .outline()
                 .icon(IconName::Upload)
                 .label("Upload files")
@@ -255,7 +256,7 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                 })),
         )
         .child(
-            Button::new("upload-folder")
+            button("upload-folder")
                 .outline()
                 .icon(IconName::FolderUp)
                 .label("Upload folder")
@@ -265,20 +266,20 @@ fn actions(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         )
         .child(download_button(browser, cx))
         .child(
-            Button::new("move-to")
+            button("move-to")
                 .outline()
                 .icon(IconName::FolderInput)
                 .label("Move to\u{2026}")
-                .disabled(picked.is_empty() || browser.listing.is_none())
+                .off_when(picked.is_empty() || browser.listing.is_none())
                 .on_click(cx.listener(|this, _, window, cx| this.ask_move(window, cx))),
         )
         .child(
-            Button::new("delete")
+            button("delete")
                 .ghost()
                 .icon(IconName::Trash)
                 .accessibility_label(SharedString::from(delete_said))
                 .tooltip("Delete")
-                .disabled(picked.is_empty() || browser.listing.is_none())
+                .off_when(picked.is_empty() || browser.listing.is_none())
                 .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
         )
         .into_any_element()
@@ -292,12 +293,12 @@ fn download_button(browser: &Browser, cx: &mut Context<ZenkumoApp>) -> AnyElemen
         [one] => format!("Download {one}"),
         many => format!("Download {} items", many.len()),
     };
-    Button::new("download")
+    button("download")
         .outline()
         .icon(IconName::Download)
         .label("Download")
         .accessibility_label(SharedString::from(said))
-        .disabled(picked.is_empty() || browser.listing.is_none())
+        .off_when(picked.is_empty() || browser.listing.is_none())
         .on_click(cx.listener(|this, _, window, cx| this.download_selected(window, cx)))
         .into_any_element()
 }
@@ -323,7 +324,7 @@ fn breadcrumb(folder: &str, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                     .text_color(cx.theme().muted_foreground),
             );
         }
-        let mut crumb = Button::new(SharedString::from(format!("crumb-{i}")))
+        let mut crumb = button(SharedString::from(format!("crumb-{i}")))
             .ghost()
             .label(SharedString::from(name.clone()))
             .accessibility_label(SharedString::from(name));
@@ -356,7 +357,7 @@ fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
         |id: &'static str, title: &'static str, which: Column, cx: &mut Context<ZenkumoApp>| {
             // Text buttons have no padding, so each title starts where its
             // column's cells do.
-            let mut button = Button::new(id).text().label(title);
+            let mut header = button(id).text().label(title);
             let said = if sort.column == which {
                 let (icon, way) = match (which, sort.descending) {
                     (Column::Name, false) => (IconName::ArrowUp, "A to Z"),
@@ -367,12 +368,12 @@ fn header(sort: Sort, cx: &mut Context<ZenkumoApp>) -> AnyElement {
                     (Column::Modified, true) => (IconName::ArrowDown, "newest first"),
                 };
                 // After the title, so the title stays put.
-                button = button.child(Icon::new(icon).size_3());
+                header = header.child(Icon::new(icon).size_3());
                 format!("{title}, {way}")
             } else {
                 format!("Sort by {title}")
             };
-            button
+            header
                 .accessibility_label(SharedString::from(said))
                 .on_click(cx.listener(move |this, _, _, cx| this.sort_by(which, cx)))
         };
