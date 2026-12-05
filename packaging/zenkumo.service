@@ -1,16 +1,18 @@
-# A sample systemd unit for the Zenkumo Instance. Copy it to
-# /etc/systemd/system/, create the user and home, then:
+# The systemd unit for the Zenkumo Instance. `sudo zenkumo install` writes
+# it, with the zenkumo user and /var/lib/zenkumo; see
+# docs/operation/installing.md. By hand instead:
 #
 #   sudo useradd --system --home-dir /var/lib/zenkumo zenkumo
+#   sudo cp zenkumo.service /etc/systemd/system/
 #   sudo systemctl enable --now zenkumo
 #
-# Its first start logs a one-time Setup Code (journalctl -u zenkumo): make
-# its Owner with it from the desktop app, choosing the Passphrase, which
-# creates the drive. It starts locked after every restart; unlock it from
-# the desktop app or with `zenkumo unlock`, or have it unlock itself
-# (Settings, or `zenkumo passphrase unlock-automatically on`). It listens
-# on localhost: reach it through a TLS reverse proxy or a private network
-# such as Tailscale.
+# Its first start logs a one-time Setup Code (sudo zenkumo status, or
+# journalctl -u zenkumo): make its Owner with it from the desktop app,
+# choosing the Passphrase, which creates the drive. It starts locked after
+# every restart; unlock it from the desktop app or with `zenkumo unlock`,
+# or have it unlock itself (Settings, or `zenkumo passphrase
+# unlock-automatically on`). It listens on localhost: reach it through a
+# TLS reverse proxy or a private network such as Tailscale.
 
 [Unit]
 Description=Zenkumo Instance

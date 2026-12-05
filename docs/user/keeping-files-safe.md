@@ -9,7 +9,7 @@
 **The Passphrase.** Everything is encrypted with a random **Master Key**, and your **Passphrase** locks that key.
 
 - The Owner chooses it at the first sign-in, which creates the drive.
-- The Instance starts locked. Unlocking it needs the Passphrase, unless it was told to unlock automatically, which keeps the Passphrase on the Instance's computer for anyone who takes it.
+- The Instance starts locked. Unlocking it needs the Passphrase, unless it was told to unlock automatically, at the first sign-in or later in Settings. That keeps the Passphrase on the Instance's computer for anyone who takes it.
 - You can change the Passphrase with `zenkumo passphrase change`, or in Settings. Nothing is uploaded again.
 - **A forgotten Passphrase can't be recovered,** by anyone. Keep it somewhere safe.
 
