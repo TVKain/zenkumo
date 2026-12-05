@@ -9,7 +9,9 @@ use std::thread;
 
 use zenkumo_core::{Drive, InitOptions, KdfCost, ReplicationFactor};
 use zenkumo_instance::admin::{Admin, Done};
-use zenkumo_instance::{Client, ClientError, Options, SetupDetails, SignInDetails, serve};
+use zenkumo_instance::{
+    Client, ClientError, InstanceState, Options, SetupDetails, SignInDetails, serve,
+};
 
 const PASSWORD: &str = "correct horse battery";
 const PASSPHRASE: &str = "a passphrase for the drive";
@@ -171,4 +173,21 @@ fn a_drive_made_with_init_is_unlocked_by_its_owners_first_sign_in() {
 
     let secret = Client::make_owner(&url, false, &setup(&code, PASSPHRASE, false), &OWNER).unwrap();
     Client::new(&url, secret, false).unwrap().status().unwrap();
+}
+
+#[test]
+fn anyone_may_ask_its_version_and_whether_it_has_its_owner_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let (url, code) = instance(&home);
+
+    let about = Client::about(&url, false).unwrap();
+    assert_eq!(about.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(about.state, InstanceState::NoOwner);
+
+    Client::make_owner(&url, false, &setup(&code, PASSPHRASE, false), &OWNER).unwrap();
+    assert_eq!(
+        Client::about(&url, false).unwrap().state,
+        InstanceState::Unlocked
+    );
 }

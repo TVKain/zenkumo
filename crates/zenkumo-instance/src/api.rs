@@ -35,6 +35,9 @@ pub const USER_APP_PASSWORDS: &str = "/api/users/{user}/app-passwords";
 pub const USER_APP_PASSWORD_BY_ID: &str = "/api/users/{user}/app-passwords/{id}";
 /// Where the Owner hands ownership to another User.
 pub const OWNER: &str = "/api/owner";
+/// What any caller may learn: the version, and whether the Instance has its
+/// Owner and is unlocked. `zenkumo install` and `status` read it (ADR 0015).
+pub const ABOUT: &str = "/api/about";
 
 #[derive(Serialize, Deserialize)]
 pub struct UnlockRequest {
@@ -78,6 +81,23 @@ pub enum UpkeepJob {
 #[derive(Serialize, Deserialize)]
 pub struct Refusal {
     pub error: String,
+}
+
+/// The Instance's version, and how far it is set up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub version: String,
+    pub state: InstanceState,
+}
+
+/// How far an Instance is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceState {
+    /// Waiting for its Owner, made with the Setup Code it logged.
+    NoOwner,
+    Locked,
+    Unlocked,
 }
 
 /// A new Instance's Owner, made with the Setup Code the Instance logged.

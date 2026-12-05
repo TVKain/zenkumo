@@ -621,7 +621,9 @@ fn a_takeover_during_a_put_stops_the_put_before_its_next_chunk() {
 fn a_catalog_from_another_schema_version_is_refused_clearly() {
     let f = Fixture::new();
     let home = f.path("home");
+    Drive::check_format(&home).unwrap();
     drop(new_drive(&home));
+    Drive::check_format(&home).unwrap();
     rusqlite::Connection::open(home.join("catalog.db"))
         .unwrap()
         .execute("UPDATE meta SET value = 1 WHERE key = 'schema_version'", [])
@@ -629,6 +631,12 @@ fn a_catalog_from_another_schema_version_is_refused_clearly() {
 
     let err = Drive::open(&home, PASSPHRASE).err().unwrap();
 
+    assert!(
+        matches!(err, Error::UnsupportedCatalog { found: 1, .. }),
+        "{err:?}"
+    );
+    // As an upgrade asks, before it replaces the binary (ADR 0015).
+    let err = Drive::check_format(&home).unwrap_err();
     assert!(
         matches!(err, Error::UnsupportedCatalog { found: 1, .. }),
         "{err:?}"

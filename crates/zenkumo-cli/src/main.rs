@@ -14,6 +14,7 @@ use zenkumo_core::{
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
 use zenkumo_instance::{Client, SetupDetails, SignInDetails, Status, Upkeep, UpkeepJob};
 
+mod install;
 mod keychain;
 
 /// Zenkumo: one encrypted drive pooled from many cloud Storage Accounts.
@@ -134,6 +135,25 @@ enum Command {
     /// with, alongside the User's name.
     #[command(subcommand)]
     AppPassword(AppPasswordCommand),
+    /// Install this Zenkumo on this box as a systemd service, or upgrade
+    /// the one installed, keeping its Instance folder. Says the address,
+    /// and the Setup Code while the Instance has no Owner.
+    Install(InstallArgs),
+}
+
+#[derive(Args)]
+struct InstallArgs {
+    /// Install a service of your own instead of a system one: no sudo,
+    /// but it runs only while you're logged in unless lingering is on.
+    #[arg(long)]
+    user: bool,
+    /// Address to listen on. Defaults to 127.0.0.1:7878, or this box's
+    /// Tailscale address if you agree to it.
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// Don't ask: upgrade, and keep the defaults otherwise.
+    #[arg(long, short)]
+    yes: bool,
 }
 
 #[derive(Args)]
@@ -376,8 +396,25 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Command::Install(args) = &cli.command {
+        return run_install(args, cli.home);
+    }
     if let Some(url) = cli.instance {
         return on_instance(&url, cli.allow_plain_http, &cli.command);
+    }
+    // Plain `zenkumo status` on a box with the service installed.
+    if matches!(cli.command, Command::Status)
+        && cli.home.is_none()
+        && std::env::var_os("ZENKUMO_HOME").is_none()
+        && let Some((layout, unit)) = install::installed(&install::machine::RealMachine)
+    {
+        install::report(
+            &install::machine::RealMachine,
+            layout.scope,
+            &unit,
+            install::Version::ours(),
+        );
+        return Ok(());
     }
     let home = home(cli.home)?;
     if let Command::Serve {
@@ -474,8 +511,47 @@ fn writes(command: &Command) -> bool {
         | Command::Logout
         | Command::Password(_)
         | Command::SignIn(_)
-        | Command::AppPassword(_) => unreachable!("handled before"),
+        | Command::AppPassword(_)
+        | Command::Install(_) => unreachable!("handled before"),
     }
+}
+
+/// `zenkumo install`: as root for a system service, re-run with sudo if
+/// need be.
+fn run_install(args: &InstallArgs, home: Option<PathBuf>) -> Result<()> {
+    let root = install::machine::is_root();
+    let layout = if args.user {
+        if root {
+            bail!("--user installs a service of your own; run it as yourself, without sudo");
+        }
+        install::Layout::user()?
+    } else {
+        if !root {
+            println!("Installing a system service needs root; asking sudo.");
+            let status = std::process::Command::new("sudo")
+                .arg("--preserve-env=ZENKUMO_HOME")
+                .arg(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1))
+                .status()
+                .context("running sudo; or install your own service with --user")?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            return Ok(());
+        }
+        install::Layout::system()
+    };
+    let asked = install::Asked {
+        listen: args.listen,
+        home,
+        yes: args.yes,
+    };
+    install::install(
+        &install::machine::RealMachine,
+        &layout,
+        &asked,
+        install::Version::ours(),
+    )
 }
 
 /// Whether `command` works only on an Instance, from a signed-in machine.
@@ -615,7 +691,8 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         | Command::User(_)
         | Command::Password(_)
         | Command::SignIn(_)
-        | Command::AppPassword(_) => {
+        | Command::AppPassword(_)
+        | Command::Install(_) => {
             unreachable!("handled before opening")
         }
         Command::Snapshot

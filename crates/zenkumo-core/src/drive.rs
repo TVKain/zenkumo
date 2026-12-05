@@ -262,6 +262,17 @@ impl Drive {
         Drive::over(home, catalog, key)
     }
 
+    /// Whether this Zenkumo can read the Instance folder `home`, without
+    /// opening or changing it. A folder with no drive yet is readable.
+    pub fn check_format(home: &Path) -> Result<()> {
+        let catalog_file = home.join(CATALOG_FILE);
+        if catalog_file.exists() {
+            Catalog::check_format(&catalog_file)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Opens an existing Virtual Drive; a wrong Passphrase is rejected.
     pub fn open(home: &Path, passphrase: &str) -> Result<Drive> {
         let catalog_file = home.join(CATALOG_FILE);

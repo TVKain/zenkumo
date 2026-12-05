@@ -25,6 +25,7 @@ Find the code in the Instance's log:
 ```sh
 docker compose logs zenkumo     # Docker Compose
 journalctl -u zenkumo           # the systemd unit
+sudo zenkumo status             # a service from `zenkumo install`
 ```
 
 Then make yourself the Owner:

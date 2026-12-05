@@ -15,7 +15,7 @@ Every [GitHub Release](https://github.com/TVKain/zenkumo/releases) has these fil
 | `zenkumo-desktop-<version>-aarch64-apple-darwin.dmg` | The desktop app for macOS (Apple Silicon). |
 | `zenkumo-desktop-<version>-x86_64-pc-windows-msvc.zip` | The desktop app for Windows. |
 
-The Instance also ships as a container image, `ghcr.io/tvkain/zenkumo`; to run it with Docker Compose, see [`packaging/compose.yaml`](packaging/compose.yaml). To run it under systemd, see [`packaging/zenkumo.service`](packaging/zenkumo.service).
+The Instance also ships as a container image, `ghcr.io/tvkain/zenkumo`; to run it with Docker Compose, see [`packaging/compose.yaml`](packaging/compose.yaml). On Linux with systemd, `sudo zenkumo install` sets it up as a service, or upgrades the one there, and says its address and Setup Code; `zenkumo install --user` sets up a service of your own instead, without sudo. The unit it writes is [`packaging/zenkumo.service`](packaging/zenkumo.service).
 
 Check a download against `SHA256SUMS`:
 

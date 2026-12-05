@@ -15,7 +15,7 @@ use crate::admin::{Admin, Done};
 pub mod files;
 
 use crate::api::{
-    self, AppPassword, AppPasswords, ChangePassword, HandOver, MadeAppPassword,
+    self, About, AppPassword, AppPasswords, ChangePassword, HandOver, MadeAppPassword,
     NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword, SetupRequest, SignInRequest,
     SignIns, Status, UnlockRequest, Users,
 };
@@ -202,6 +202,15 @@ impl Client {
         })?;
         let made: NewSignIn = client.json(&mut response)?;
         Ok(SignInSecret::new(made.secret))
+    }
+
+    /// The Instance's version and how far it is set up, asked of anyone
+    /// (ADR 0015). An Instance before 1.5 has no answer: `NotFound`.
+    pub fn about(url: &str, allow_plain_http: bool) -> Result<About, ClientError> {
+        let client = Client::new(url, SignInSecret::new(""), allow_plain_http)?;
+        let response = client.quick.get(client.url(api::ABOUT)).call();
+        let mut response = client.answer(response)?;
+        client.json(&mut response)
     }
 
     /// Signs a User in on this machine with their name and Password.
