@@ -18,7 +18,7 @@ dirs = "7.0.0"
 keyring-core = "1.1.0"
 rpassword = "7.5.5"
 zenkumo-core = { path = "../zenkumo-core" }
-zenkumo-instance = { version = "1.4.0", path = "../zenkumo-instance" }
+zenkumo-instance = { version = "1.5.0", path = "../zenkumo-instance" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
