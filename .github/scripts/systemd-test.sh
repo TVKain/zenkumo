@@ -62,6 +62,8 @@ token=$(ZENKUMO_PASSPHRASE=pw-for-the-ci-run make_owner "$url" journalctl -u zen
 app=$(app_password "$url" "$token" curl) || fail "making an App Password"
 [ -f $home/catalog.db ] || fail "the first sign-in made no drive"
 # ProtectSystem=strict: the Instance may write only in its home.
+# One Storage Account is enough for this check.
+signed_in config replication-factor 1 >/dev/null || fail "setting the Replication Factor"
 signed_in account add disk local-dir --path $home/blobs >/dev/null || fail "adding a Storage Account"
 
 step "restarted, it is locked; the Owner unlocks it, and puts and gets a file over WebDAV"
