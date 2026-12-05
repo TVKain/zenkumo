@@ -13,6 +13,9 @@ use anyhow::{Result, bail};
 use zenkumo_instance::{About, InstanceState};
 
 pub mod machine;
+mod uninstall;
+
+pub use uninstall::uninstall;
 
 /// The port an Instance listens on unless told otherwise.
 const PORT: u16 = 7878;
@@ -239,6 +242,15 @@ pub enum Step {
         folder: PathBuf,
     },
     Systemctl(Vec<String>),
+    /// Removes a file, for `zenkumo uninstall`.
+    Remove {
+        path: PathBuf,
+    },
+    /// Removes a folder and everything in it: only the Instance folder,
+    /// for `zenkumo uninstall --purge`, once the user typed its path.
+    RemoveFolder {
+        folder: PathBuf,
+    },
 }
 
 /// The box `zenkumo install` looks at and changes.
@@ -262,6 +274,8 @@ pub trait Machine {
     fn check_format(&self, home: &Path) -> Result<(), String>;
     /// Asks the user to pick one of `choices`; `None` with no one to ask.
     fn ask(&self, question: &str, choices: &[String]) -> Option<usize>;
+    /// Asks the user to type something; `None` with no one to ask.
+    fn type_in(&self, prompt: &str) -> Option<String>;
     fn run(&self, step: &Step) -> Result<()>;
     /// Waits for the Instance at `listen` to answer as `version`.
     fn wait_for(&self, listen: SocketAddr, version: Version, within: Duration) -> Option<About>;

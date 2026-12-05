@@ -7,7 +7,9 @@
 #     the Instance folder, and the file is still there;
 #   - run again, it only reports, as `zenkumo status` does;
 #   - with no service, it sets one up and gives the Setup Code, which
-#     makes the Owner.
+#     makes the Owner;
+#   - `zenkumo uninstall` takes the service and binary away and keeps the
+#     Instance folder, which `zenkumo install` picks up again (#245).
 #
 # Usage: sudo install-test.sh NEW_BINARY OLD_BINARY
 # NEW_BINARY must be a later version than OLD_BINARY. Installs to
@@ -104,5 +106,21 @@ systemctl is-enabled zenkumo >/dev/null || fail "not enabled"
 systemd-analyze verify /etc/systemd/system/zenkumo.service 2> "$work/verify" || true
 if grep zenkumo "$work/verify"; then fail "systemd-analyze verify warns about the unit"; fi
 token=$(make_owner "$url" echo "Setup Code: $code") || fail "making the Owner with the code it gave"
+
+step "zenkumo uninstall keeps the Instance folder, which zenkumo install picks up again"
+cp /usr/local/bin/zenkumo "$work/zenkumo"
+/usr/local/bin/zenkumo uninstall > "$work/out" 2>&1 || fail "zenkumo uninstall"
+grep -q "kept at $home" "$work/out" || fail "it didn't say where the folder is"
+[ ! -e /etc/systemd/system/zenkumo.service ] || fail "the unit is still there"
+[ ! -e /usr/local/bin/zenkumo ] || fail "the binary is still there"
+! systemctl is-active --quiet zenkumo || fail "still running"
+[ -f $home/catalog.db ] || fail "the Instance folder is gone"
+"$work/zenkumo" uninstall --purge < /dev/null > "$work/out" 2>&1 && fail "uninstall --purge with no service"
+"$work/zenkumo" install --yes > "$work/out" 2>&1 || fail "zenkumo install, again"
+grep -q "State: locked" "$work/out" || fail "it didn't pick up the Instance folder"
+
+step "zenkumo uninstall --purge needs the folder's path typed"
+/usr/local/bin/zenkumo uninstall --purge < /dev/null > "$work/out" 2>&1 && fail "purged with no one to confirm"
+systemctl is-active --quiet zenkumo || fail "a refused purge stopped the service"
 
 echo "install test passed"

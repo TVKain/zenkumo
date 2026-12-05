@@ -11,7 +11,7 @@ use zenkumo_instance::{About, InstanceState};
 
 use super::{
     Asked, Found, Layout, Machine, OnPort, Scope, Step, Unit, Verdict, Version, decide, install,
-    local,
+    local, uninstall,
 };
 
 const OURS: Version = Version(1, 5, 0);
@@ -30,6 +30,8 @@ struct FakeMachine {
     env_home: Option<PathBuf>,
     unreadable: Option<String>,
     answers: RefCell<Vec<Option<usize>>>,
+    /// What the user types when asked to; `None` with no one to ask.
+    typed: Option<String>,
     asked: RefCell<Vec<String>>,
     /// Whether the new version answers once started.
     answers_once_started: Cell<bool>,
@@ -120,6 +122,10 @@ impl Machine for FakeMachine {
     fn ask(&self, question: &str, _: &[String]) -> Option<usize> {
         self.asked.borrow_mut().push(question.to_owned());
         self.answers.borrow_mut().pop().flatten()
+    }
+    fn type_in(&self, prompt: &str) -> Option<String> {
+        self.asked.borrow_mut().push(prompt.to_owned());
+        self.typed.clone()
     }
     fn run(&self, step: &Step) -> Result<()> {
         self.steps.borrow_mut().push(step.clone());
@@ -550,4 +556,139 @@ fn a_system_service_leaves_a_folder_in_a_home_folder_alone() {
 
     assert!(fake.said().contains("--user"), "{}", fake.said());
     assert!(fake.asked.borrow().is_empty());
+}
+
+#[test]
+fn uninstall_removes_the_service_and_binary_and_keeps_the_folder() {
+    let fake = FakeMachine::new().with_service(OURS);
+
+    uninstall(&fake, &Layout::system(), false).unwrap();
+
+    assert_eq!(
+        fake.steps(),
+        [
+            systemctl(&["disable", "--now", "zenkumo"]),
+            Step::Remove {
+                path: "/etc/systemd/system/zenkumo.service".into()
+            },
+            systemctl(&["daemon-reload"]),
+            Step::Remove {
+                path: "/usr/local/bin/zenkumo".into()
+            },
+        ]
+    );
+    assert!(
+        fake.said().contains("kept at /var/lib/zenkumo"),
+        "{}",
+        fake.said()
+    );
+}
+
+#[test]
+fn uninstall_works_on_a_users_own_service() {
+    let layout = Layout {
+        scope: Scope::User,
+        binary: "/home/kim/.local/bin/zenkumo".into(),
+        unit_file: "/home/kim/.config/systemd/user/zenkumo.service".into(),
+        home: "/home/kim/.local/share/zenkumo".into(),
+    };
+    let mut fake = FakeMachine::new();
+    let unit = Unit {
+        binary: layout.binary.clone(),
+        listen: local(7878),
+        home: layout.home.clone(),
+    };
+    fake.files
+        .insert(layout.unit_file.clone(), unit.render(Scope::User));
+    fake.folders.insert(layout.binary.clone());
+
+    uninstall(&fake, &layout, false).unwrap();
+
+    let steps = fake.steps();
+    assert_eq!(
+        steps[0],
+        systemctl(&["--user", "disable", "--now", "zenkumo"])
+    );
+    assert!(steps.contains(&Step::Remove {
+        path: layout.binary.clone()
+    }));
+}
+
+#[test]
+fn purge_removes_the_folder_once_its_path_is_typed() {
+    let mut fake = FakeMachine::new().with_service(OURS);
+    fake.typed = Some("/var/lib/zenkumo".into());
+
+    uninstall(&fake, &Layout::system(), true).unwrap();
+
+    assert!(fake.said().contains("zenkumo restore"), "{}", fake.said());
+    assert_eq!(
+        fake.steps().last(),
+        Some(&Step::RemoveFolder {
+            folder: "/var/lib/zenkumo".into()
+        })
+    );
+}
+
+#[test]
+fn purge_changes_nothing_unless_the_path_is_typed() {
+    let mut fake = FakeMachine::new().with_service(OURS);
+    fake.typed = Some("yes".into());
+    let err = uninstall(&fake, &Layout::system(), true).unwrap_err();
+    assert!(err.to_string().contains("Nothing was changed"), "{err}");
+    assert_eq!(fake.steps(), []);
+
+    fake.typed = None;
+    let err = uninstall(&fake, &Layout::system(), true).unwrap_err();
+    assert!(err.to_string().contains("terminal"), "{err}");
+    assert_eq!(fake.steps(), []);
+}
+
+#[test]
+fn uninstall_leaves_docker_and_units_it_didnt_write_alone() {
+    let mut fake = FakeMachine::new();
+    fake.docker = Some("zenkumo-zenkumo-1".into());
+    let err = uninstall(&fake, &Layout::system(), false).unwrap_err();
+    assert!(err.to_string().contains("docker compose down"), "{err}");
+
+    let mut theirs = FakeMachine::new();
+    theirs.files.insert(
+        "/etc/systemd/system/zenkumo.service".into(),
+        "[Service]\nExecStart=/opt/something-else --port 7878\n".into(),
+    );
+    let err = uninstall(&theirs, &Layout::system(), false).unwrap_err();
+    assert!(err.to_string().contains("by hand"), "{err}");
+
+    let none = FakeMachine::new();
+    let err = uninstall(&none, &Layout::system(), false).unwrap_err();
+    assert!(err.to_string().contains("--user"), "{err}");
+
+    for fake in [fake, theirs, none] {
+        assert_eq!(fake.steps(), []);
+    }
+}
+
+#[test]
+fn uninstall_keeps_a_binary_it_didnt_put_there() {
+    let mut fake = FakeMachine::new().with_service(OURS);
+    let unit = Unit {
+        binary: "/usr/bin/zenkumo".into(),
+        listen: local(7878),
+        home: "/var/lib/zenkumo".into(),
+    };
+    fake.files.insert(
+        "/etc/systemd/system/zenkumo.service".into(),
+        unit.render(Scope::System),
+    );
+
+    uninstall(&fake, &Layout::system(), false).unwrap();
+
+    assert!(
+        !fake
+            .steps()
+            .iter()
+            .any(|s| matches!(s, Step::Remove { path } if path.ends_with("bin/zenkumo"))),
+        "{:?}",
+        fake.steps()
+    );
 }

@@ -139,6 +139,21 @@ enum Command {
     /// the one installed, keeping its Instance folder. Says the address,
     /// and the Setup Code while the Instance has no Owner.
     Install(InstallArgs),
+    /// Stop and remove the service `zenkumo install` set up, and its
+    /// binary. The Instance folder is kept, unless --purge.
+    Uninstall(UninstallArgs),
+}
+
+#[derive(Args)]
+struct UninstallArgs {
+    /// Remove a service of your own instead of the system one.
+    #[arg(long)]
+    user: bool,
+    /// Remove the Instance folder too, after you type its path. The files
+    /// on the Storage Accounts stay, and can then be brought back only
+    /// with `zenkumo restore` and the Passphrase.
+    #[arg(long)]
+    purge: bool,
 }
 
 #[derive(Args)]
@@ -399,6 +414,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Install(args) = &cli.command {
         return run_install(args, cli.home);
     }
+    if let Command::Uninstall(args) = &cli.command {
+        let Some(layout) = service_layout(args.user, "Removing")? else {
+            return Ok(());
+        };
+        return install::uninstall(&install::machine::RealMachine, &layout, args.purge);
+    }
     if let Some(url) = cli.instance {
         return on_instance(&url, cli.allow_plain_http, &cli.command);
     }
@@ -512,34 +533,41 @@ fn writes(command: &Command) -> bool {
         | Command::Password(_)
         | Command::SignIn(_)
         | Command::AppPassword(_)
-        | Command::Install(_) => unreachable!("handled before"),
+        | Command::Install(_)
+        | Command::Uninstall(_) => unreachable!("handled before"),
     }
 }
 
-/// `zenkumo install`: as root for a system service, re-run with sudo if
-/// need be.
-fn run_install(args: &InstallArgs, home: Option<PathBuf>) -> Result<()> {
+/// Where the service is, for `--user` or not: `None` once it has run this
+/// command again through sudo, since a system service needs root.
+fn service_layout(user: bool, doing: &str) -> Result<Option<install::Layout>> {
     let root = install::machine::is_root();
-    let layout = if args.user {
+    if user {
         if root {
-            bail!("--user installs a service of your own; run it as yourself, without sudo");
+            bail!("--user is for a service of your own; run it as yourself, without sudo");
         }
-        install::Layout::user()?
-    } else {
-        if !root {
-            println!("Installing a system service needs root; asking sudo.");
-            let status = std::process::Command::new("sudo")
-                .arg("--preserve-env=ZENKUMO_HOME")
-                .arg(std::env::current_exe()?)
-                .args(std::env::args_os().skip(1))
-                .status()
-                .context("running sudo; or install your own service with --user")?;
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-            return Ok(());
-        }
-        install::Layout::system()
+        return Ok(Some(install::Layout::user()?));
+    }
+    if root {
+        return Ok(Some(install::Layout::system()));
+    }
+    println!("{doing} the system service needs root; asking sudo.");
+    let status = std::process::Command::new("sudo")
+        .arg("--preserve-env=ZENKUMO_HOME")
+        .arg(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .status()
+        .context("running sudo; or use a service of your own with --user")?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(None)
+}
+
+/// `zenkumo install`.
+fn run_install(args: &InstallArgs, home: Option<PathBuf>) -> Result<()> {
+    let Some(layout) = service_layout(args.user, "Installing")? else {
+        return Ok(());
     };
     let asked = install::Asked {
         listen: args.listen,
@@ -692,7 +720,8 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
         | Command::Password(_)
         | Command::SignIn(_)
         | Command::AppPassword(_)
-        | Command::Install(_) => {
+        | Command::Install(_)
+        | Command::Uninstall(_) => {
             unreachable!("handled before opening")
         }
         Command::Snapshot

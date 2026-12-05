@@ -131,6 +131,17 @@ impl Machine for RealMachine {
         }
     }
 
+    fn type_in(&self, prompt: &str) -> Option<String> {
+        if !io::stdin().is_terminal() {
+            return None;
+        }
+        print!("{prompt}");
+        io::stdout().flush().ok()?;
+        let mut answer = String::new();
+        io::stdin().lock().read_line(&mut answer).ok()?;
+        Some(answer.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
     fn run(&self, step: &Step) -> Result<()> {
         match step {
             Step::AddUser => {
@@ -173,6 +184,8 @@ impl Machine for RealMachine {
                 fs::create_dir_all(folder)?;
                 must("chown", &["-R", "zenkumo:zenkumo", text(folder)])
             }
+            Step::Remove { path } => Ok(fs::remove_file(path)?),
+            Step::RemoveFolder { folder } => Ok(fs::remove_dir_all(folder)?),
             Step::Systemctl(args) => {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 must("systemctl", &args)
