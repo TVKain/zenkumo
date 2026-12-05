@@ -6,16 +6,37 @@ A **Zenkumo Instance** runs on a machine you own and serves the Virtual Drive ov
 
 ## Install
 
+On Linux with systemd, one line sets up the Instance as a service:
+
+```sh
+curl -fsSL https://github.com/TVKain/zenkumo/releases/latest/download/install.sh | sh
+```
+
+It fetches the `zenkumo` binary for this box, checks it against `SHA256SUMS`, and runs `zenkumo install`, which asks for sudo, starts the Instance, and says its address and a one-time **Setup Code**. `sh -s -- --user` sets up a service of your own instead, without sudo. Run it again to upgrade. See [Installing an Instance](docs/operation/installing.md) for upgrading, `zenkumo status`, uninstalling and Tailscale.
+
+Without systemd, or in a container, run the image `ghcr.io/tvkain/zenkumo` with Docker Compose: see [`packaging/compose.yaml`](packaging/compose.yaml). Its log has the Setup Code: `docker compose logs zenkumo`.
+
+### The first sign-in
+
+Open the [desktop app](#the-desktop-app) and sign in with the Instance's address and the Setup Code. You choose your name and Password, and become the **Owner**. You also choose the drive's **Passphrase**, which creates the drive and unlocks it. Tick "Unlock automatically when the Instance starts" to have it unlock itself after a restart: the Instance then keeps the Passphrase, and whoever takes its computer gets every file. From the command line instead:
+
+```sh
+zenkumo --instance http://127.0.0.1:7878 setup
+```
+
+Then add Storage Accounts, at least two, since each file is kept on two. See [Storage Accounts](docs/user/storage-accounts.md).
+
+### Downloads
+
 Every [GitHub Release](https://github.com/TVKain/zenkumo/releases) has these files, all listed in `SHA256SUMS`:
 
 | | |
 |---|---|
+| `install.sh` | The one-liner above. |
 | `zenkumo-<version>-<target>` | The `zenkumo` binary: the Instance (`zenkumo serve`) and the command line. Linux (static, x86_64 and aarch64), macOS (Apple Silicon), Windows (x86_64). |
 | `zenkumo-desktop-<version>-x86_64.AppImage` | The desktop app for Linux. |
 | `zenkumo-desktop-<version>-aarch64-apple-darwin.dmg` | The desktop app for macOS (Apple Silicon). |
 | `zenkumo-desktop-<version>-x86_64-pc-windows-msvc.zip` | The desktop app for Windows. |
-
-The Instance also ships as a container image, `ghcr.io/tvkain/zenkumo`; to run it with Docker Compose, see [`packaging/compose.yaml`](packaging/compose.yaml). On Linux with systemd, `sudo zenkumo install` sets it up as a service, or upgrades the one there, and says its address and Setup Code; `zenkumo install --user` sets up a service of your own instead, without sudo. The unit it writes is [`packaging/zenkumo.service`](packaging/zenkumo.service).
 
 Check a download against `SHA256SUMS`:
 
@@ -23,13 +44,7 @@ Check a download against `SHA256SUMS`:
 sha256sum --ignore-missing -c SHA256SUMS
 ```
 
-### The first start
-
-`zenkumo serve` starts the Instance. A new Instance has no Users: it prints a one-time **Setup Code** in its log (`docker compose logs zenkumo`). Whoever signs in with it chooses a name and Password and becomes the Owner, and chooses the drive's Passphrase, which creates the drive. From the desktop app or the command line:
-
-```sh
-zenkumo --instance https://zenkumo.example setup
-```
+### Users
 
 Each later User is added by an Admin, with their first Password, and then signs in with `login`. Setting `ZENKUMO_INSTANCE` saves passing `--instance` each time:
 
@@ -88,5 +103,6 @@ Closing the window leaves the app in the tray, where it says how each Instance i
 
 ### Running an Instance
 
+- [docs/operation/installing.md](docs/operation/installing.md): installing, upgrading and uninstalling the Instance service, and `zenkumo status`.
 - [docs/operation/users.md](docs/operation/users.md): the Owner and Admins, Sign-ins, App Passwords, and a forgotten Password.
 - [docs/operation/benchmarks.md](docs/operation/benchmarks.md): how fast it is.
