@@ -50,6 +50,39 @@ It also counts the pins left in the channel, how many requests Discord answered 
 
 The **Bench** workflow runs it in its `discord` job, weekly and by hand, in the `discord-live` environment: the bot is `ZENKUMO_DISCORD_TOKEN`, and the channels are the `ZENKUMO_DISCORD_BENCH_CHANNEL` and `ZENKUMO_DISCORD_BENCH_CHANNEL_2` variables. It shares the `discord-live` concurrency group with the live Discord tests, so they never run at once. It empties both channels of the bot's messages at the start and at the end. The numbers are in a `bench-discord.json` artifact.
 
+### Before and after 1.6
+
+On the real bot, with a 256 MiB file and 200 small files, from GitHub's runners. The **Before** column is [`1023a3a`](https://github.com/TVKain/zenkumo/commit/1023a3a), before the slow renames (#261), parallel uploads (#262) and slow deletes (#267) were fixed. The **After** column is [`556ee3f`](https://github.com/TVKain/zenkumo/commit/556ee3f), with all three.
+
+| | Before | After |
+|---|---:|---:|
+| Put, large file | 3.77 MiB/s | 3.79 MiB/s |
+| Get, large file | 7.42 MiB/s | 6.72 MiB/s |
+| Get, time to first byte | 681 ms | 547 ms |
+| Rename during the upload | 342 ms | 2 ms |
+| Folder listing during the upload | 1579 ms | 1 ms |
+| Small download during the upload | 2219 ms | 5623 ms |
+| Delete large file, until the Instance answers | 31.94 s | 0.00 s |
+| Delete large file, until its Chunks are gone | 32.64 s | 30.82 s |
+| Put, large file, Replication Factor 2 | 1.86 MiB/s | 4.23 MiB/s |
+| Get, large file, Replication Factor 2 | 6.49 MiB/s | 6.58 MiB/s |
+| Put, 200 small files one after another | 207.72 s | 213.14 s |
+| Catalog Snapshot, 200 files | 4.34 s | 2.89 s |
+| Restore, 200 files | 8.97 s | 8.87 s |
+| Pins left in the channel | 2 | 2 |
+| Requests rate limited (429) | 5 | 4 |
+| Waited for rate limits | 44.8 s | 123.1 s |
+
+What it shows:
+
+- **Renames and folder listings** no longer wait for an upload to finish.
+- **A delete answers at once.** Its Chunks are deleted in the background, about as fast as before.
+- **A Replication Factor of 2 uploads as fast as 1**: a Chunk's Replicas go to both channels at once, so the put more than doubles.
+- **On one channel the put is no faster.** Discord's rate limit on a channel is what holds it back, not waiting for one Chunk at a time. Several Chunks in flight mean more time waiting for rate limits.
+- **A small download during a large upload is slower**: it waits behind the Chunks in flight on the same channel (#280).
+
+Each is one run, so differences of a few percent are noise.
+
 CI runs it small against two fake Discords (the `fake-discord` example of `zenkumo-core`), with latency and rate limits, so it keeps working without secrets. Those numbers mean nothing.
 
 To run it yourself, with a bot and two channels of your own:
