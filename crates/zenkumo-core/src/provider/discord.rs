@@ -200,10 +200,10 @@ struct Channel {
 }
 
 /// Posts of Chunks under way at once on an account, over all its channels.
-/// Discord lets a bot post only about one message a second, however many
-/// channels it spreads them over (#295, #296): so two keep it busy, and
-/// Chunks arriving meanwhile wait and go up together, as many to a message
-/// as fit.
+/// How many posts of Chunks a Storage Account makes at once. Chunks
+/// arriving meanwhile wait and go up together, as many to a message as
+/// fit; four at once measured no faster than two and hit more rate limits
+/// (#295, #296).
 const POSTS_AT_ONCE: usize = 2;
 /// The most attachments on a message: Discord's limit (error 30015).
 const MAX_ATTACHMENTS: usize = 10;
