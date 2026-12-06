@@ -185,6 +185,20 @@ pub fn remove_all(provider: &dyn Provider) -> Result<(), ProviderError> {
     provider.delete_blob(SNAPSHOT_INDEX, None)
 }
 
+/// The blobs of the Catalog Snapshots `provider`'s index lists, each with
+/// where it is; none if there is no readable index.
+pub(crate) fn parts(
+    provider: &dyn Provider,
+) -> Result<Vec<(String, Option<String>)>, ProviderError> {
+    Ok(match read_index(provider)? {
+        Read::Index(index) => index
+            .parts()
+            .map(|p| (p.id.clone(), p.at.clone()))
+            .collect(),
+        Read::Missing | Read::Unreadable => Vec::new(),
+    })
+}
+
 /// The Catalog Snapshots on a Storage Account.
 pub struct Found {
     /// The kept snapshots, newest first.

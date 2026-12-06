@@ -212,6 +212,14 @@ fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
         .assert()
         .success()
         .stdout(contains("disk").not());
+    // A Purge of another drive's files is confirmed only by typing the
+    // account's name: --yes does not do it.
+    as_home("two")
+        .args(add)
+        .args(["--take-over", "--purge", "--yes"])
+        .assert()
+        .failure()
+        .stderr(contains("typing its name"));
     as_home("two")
         .args(add)
         .args(["--take-over", "--yes"])

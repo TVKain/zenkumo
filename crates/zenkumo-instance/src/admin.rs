@@ -10,9 +10,10 @@
 use crate::api::RefusalKind;
 use serde::{Deserialize, Serialize};
 use zenkumo_core::{
-    Drive, Error, Login, NewStorageAccount, Prepared, Removal, RemovalInProgress, RemovalReport,
-    RepairInProgress, RepairReport, ReplicationFactor, ScrubInProgress, ScrubReport,
-    StorageAccountEdit, StorageAccountState, Takeover, UpkeepTurn, UpkeepTurnDone,
+    Drive, Error, Login, NewStorageAccount, Prepared, PurgeInProgress, PurgeReport, Removal,
+    RemovalInProgress, RemovalReport, RepairInProgress, RepairReport, ReplicationFactor,
+    ScrubInProgress, ScrubReport, StorageAccountEdit, StorageAccountState, Takeover, UpkeepTurn,
+    UpkeepTurnDone,
 };
 
 /// An administration command.
@@ -43,6 +44,10 @@ pub enum Admin {
         /// 0: the automatic Reserve.
         reserve: u64,
         take_over: bool,
+        /// With `take_over`: deletes what another drive left on it, as
+        /// upkeep afterwards (#265).
+        #[serde(default)]
+        purge: bool,
     },
     Accounts,
     EditAccount {
@@ -61,6 +66,8 @@ pub enum Admin {
     },
     Scrub,
     Repair,
+    /// Carries on the Purges asked for when accounts were taken over.
+    Purge,
 }
 
 /// What an edit does to a Storage Account's Capacity Cap.
@@ -103,6 +110,10 @@ pub enum Done {
     },
     Repaired {
         report: RepairReport,
+    },
+    /// `None`: no Purge was waiting.
+    Purged {
+        report: Option<PurgeReport>,
     },
 }
 
@@ -198,6 +209,7 @@ pub enum Job {
         name: String,
         removal: RemovalInProgress,
     },
+    Purge(PurgeInProgress),
 }
 
 impl Job {
@@ -220,6 +232,12 @@ impl Job {
                 },
                 removal.progress(),
             ),
+            Job::Purge(purge) => (
+                crate::UpkeepJob::Purge {
+                    account: purge.account().to_owned(),
+                },
+                purge.progress(),
+            ),
         };
         crate::Upkeep { job, progress }
     }
@@ -232,7 +250,7 @@ impl Admin {
     pub fn runs_in_steps(&self) -> bool {
         matches!(
             self,
-            Admin::Scrub | Admin::Repair | Admin::RemoveAccount { force: false, .. }
+            Admin::Scrub | Admin::Repair | Admin::Purge | Admin::RemoveAccount { force: false, .. }
         )
     }
 }
@@ -251,6 +269,7 @@ pub fn prepare(drive: &mut Drive, mut job: Job) -> Result<Next, Failed> {
         Job::Scrub(scrub) => drive.prepare_scrub_step(scrub)?,
         Job::Repair(repair) => drive.prepare_repair_step(repair)?,
         Job::Remove { removal, .. } => drive.prepare_drain_step(removal)?,
+        Job::Purge(purge) => drive.prepare_purge_step(purge)?,
     };
     Ok(match prepared {
         Prepared::Done(more) => Next::Step(next_or_finish(drive, job, more)?),
@@ -265,6 +284,7 @@ pub fn record(drive: &mut Drive, mut job: Job, done: UpkeepTurnDone) -> Result<S
         Job::Scrub(scrub) => drive.record_scrub_step(scrub, done)?,
         Job::Repair(repair) => drive.record_repair_step(repair, done)?,
         Job::Remove { removal, .. } => drive.record_drain_step(removal, done)?,
+        Job::Purge(purge) => drive.record_purge_step(purge, done)?,
     };
     next_or_finish(drive, job, more)
 }
@@ -284,6 +304,9 @@ fn next_or_finish(drive: &mut Drive, job: Job, more: bool) -> Result<Step, Faile
             report: drive.finish_removal(removal)?,
             name,
         },
+        Job::Purge(purge) => Done::Purged {
+            report: Some(drive.finish_purge(purge)),
+        },
     }))
 }
 
@@ -294,6 +317,7 @@ fn add_account(
     cap: Option<u64>,
     reserve: u64,
     take_over: bool,
+    purge: bool,
 ) -> Result<Done, Failed> {
     let mut account = match login {
         Some(login) => NewStorageAccount::new(name, login),
@@ -303,10 +327,10 @@ fn add_account(
     if let Some(cap) = cap {
         account = account.capacity_cap(cap);
     }
-    let rule = if take_over {
-        Takeover::Allow
-    } else {
-        Takeover::Refuse
+    let rule = match (take_over, purge) {
+        (true, true) => Takeover::Purge,
+        (true, false) => Takeover::Allow,
+        (false, _) => Takeover::Refuse,
     };
     drive.add_storage_account(account, rule)?;
     Ok(Done::Changed)
@@ -344,7 +368,8 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
             cap,
             reserve,
             take_over,
-        } => add_account(drive, name, login, cap, reserve, take_over)?,
+            purge,
+        } => add_account(drive, name, login, cap, reserve, take_over, purge)?,
         Admin::Accounts => Done::Accounts {
             accounts: drive
                 .storage_accounts()?
@@ -405,5 +430,9 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
         }
         Admin::Scrub => return Ok(Step::More(Job::Scrub(drive.begin_scrub()?))),
         Admin::Repair => return Ok(Step::More(Job::Repair(drive.begin_repair()?))),
+        Admin::Purge => match drive.begin_purge()? {
+            Some(purge) => return Ok(Step::More(Job::Purge(purge))),
+            None => Done::Purged { report: None },
+        },
     }))
 }

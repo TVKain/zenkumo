@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod in_steps;
 pub mod passphrase;
 pub mod pinned;
+pub mod purge;
 pub mod put;
 pub mod reach;
 pub mod snapshots;

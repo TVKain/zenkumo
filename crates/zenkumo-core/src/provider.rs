@@ -29,6 +29,32 @@ pub(crate) const SNAPSHOT_INDEX: &BlobId = "zenkumo-snapshots";
 /// The blobs Zenkumo looks up by ID alone, with no [`Locator`].
 pub(crate) const FOUND_BY_ID: [&BlobId; 2] = [OWNER_MARKER, SNAPSHOT_INDEX];
 
+/// Whether `name` is one Zenkumo gives the blobs [`Provider::list_blobs`]
+/// lists: a Chunk's random ID, or `zenkumo-` and more, but not a blob
+/// [found by ID](FOUND_BY_ID).
+pub(crate) fn listed_name(name: &str) -> bool {
+    let chunk = name.len() == 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    chunk || (name.starts_with("zenkumo-") && !FOUND_BY_ID.contains(&name))
+}
+
+/// One of Zenkumo's blobs, as [`Provider::list_blobs`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedBlob {
+    pub id: String,
+    pub at: Option<Locator>,
+}
+
+/// A page of [`Provider::list_blobs`].
+#[derive(Debug, Default)]
+pub struct BlobPage {
+    pub blobs: Vec<ListedBlob>,
+    /// Where the next page starts; `None` after the last.
+    pub next: Option<String>,
+}
+
 /// What Zenkumo needs to reach one Storage Account on its Provider. Stored
 /// encrypted in the Catalog.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -200,6 +226,11 @@ pub trait Provider: Send + Sync {
     fn disk_size(&self) -> Result<Option<u64>, ProviderError> {
         Ok(None)
     }
+    /// The blobs on the account named as Zenkumo names them, but for the
+    /// Owner Marker and the Catalog Snapshot index, a page at a time (#265):
+    /// from the first with `from` `None`, then from each page's `next`.
+    /// Only what Zenkumo wrote: nothing else on the account is listed.
+    fn list_blobs(&self, from: Option<&str>) -> Result<BlobPage, ProviderError>;
 }
 
 /// Stores blobs as files in a local folder. A test/dev Provider.
@@ -302,6 +333,42 @@ impl Provider for LocalDirProvider {
         self.reachable()?;
         Ok(Some(fs4::total_space(&self.root)?))
     }
+
+    /// In name order, a thousand at a time; `next` is the last name listed.
+    fn list_blobs(&self, from: Option<&str>) -> Result<BlobPage, ProviderError> {
+        const PAGE: usize = 1000;
+        self.reachable()?;
+        let mut folders: Vec<String> = fs::read_dir(&self.root)?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().into_string().ok()?;
+                entry.file_type().ok()?.is_dir().then_some(name)
+            })
+            .collect();
+        folders.sort();
+        let mut page = BlobPage::default();
+        for folder in folders {
+            // A blob's folder is named after its first two characters.
+            if from.is_some_and(|from| folder.as_str() < from.get(..2).unwrap_or(from)) {
+                continue;
+            }
+            let mut names: Vec<String> = fs::read_dir(self.root.join(&folder))?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter(|name| listed_name(name))
+                .filter(|name| name.get(..2).unwrap_or("__") == folder)
+                .filter(|name| from.is_none_or(|from| name.as_str() > from))
+                .collect();
+            names.sort();
+            for id in names {
+                if page.blobs.len() == PAGE {
+                    page.next = page.blobs.last().map(|b| b.id.clone());
+                    return Ok(page);
+                }
+                page.blobs.push(ListedBlob { id, at: None });
+            }
+        }
+        Ok(page)
+    }
 }
 
 /// A local folder posing as another Provider, for tests. Its free space is
@@ -341,6 +408,10 @@ impl Provider for FakeProvider {
 
     fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError> {
         self.inner.delete_blob(id, at)
+    }
+
+    fn list_blobs(&self, from: Option<&str>) -> Result<BlobPage, ProviderError> {
+        self.inner.list_blobs(from)
     }
 
     fn free_space(&self) -> Result<Option<u64>, ProviderError> {

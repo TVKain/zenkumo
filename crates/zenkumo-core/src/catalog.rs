@@ -1,6 +1,7 @@
 //! The local Catalog (ADR 0003): every file's path, its Chunks, where each
 //! Replica lives, and the Storage Accounts.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -706,6 +707,45 @@ impl Catalog {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    /// The Purges not yet finished, as [`Catalog::set_purges`] stored them
+    /// (#265).
+    pub fn purges(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'purges'", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_purges(&self, purges: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('purges', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![purges],
+        )?;
+        Ok(())
+    }
+
+    /// Which of `blobs` this Catalog knows of: a Chunk's, or one waiting to
+    /// be deleted or to be claimed by its Chunk once uploaded.
+    pub fn known_blobs<'a>(
+        &self,
+        blobs: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        let mut known = HashSet::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM chunks WHERE id = ?1)
+                 OR EXISTS (SELECT 1 FROM garbage WHERE blob_id = ?1)",
+        )?;
+        for blob in blobs {
+            if stmt.query_row([blob], |r| r.get::<_, bool>(0))? {
+                known.insert(blob.to_owned());
+            }
+        }
+        Ok(known)
     }
 
     /// The last Scrub, as [`Catalog::set_last_scrub`] stored it.

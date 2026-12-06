@@ -44,7 +44,7 @@ pub struct Overview {
 pub enum Loaded {
     /// It serves nothing until it is unlocked with the Passphrase.
     Locked,
-    Ready(Overview),
+    Ready(Box<Overview>),
 }
 
 /// Asks the Instance for everything the Overview shows.
@@ -66,7 +66,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         .try_fold(0u64, |total, a| a.room.map(|r| total.saturating_add(r)))
         .map_or(Room::Unlimited, Room::Bytes);
     let count = |state| accounts.iter().filter(|a| a.state == state).count();
-    Ok(Loaded::Ready(Overview {
+    Ok(Loaded::Ready(Box::new(Overview {
         replication_factor: status.replication_factor,
         under_replicated_files: status.under_replicated_files,
         last_scrub: status.last_scrub,
@@ -80,7 +80,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         upkeep: status.upkeep,
         unlocks_itself: status.unlocks_itself,
         garbage_left: status.garbage_left,
-    }))
+    })))
 }
 
 /// How long after the last Scrub a Scrub is overdue: the Instance Scrubs

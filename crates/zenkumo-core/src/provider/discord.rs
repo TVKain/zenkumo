@@ -13,14 +13,16 @@
 //! pins.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use ureq::Body;
 use ureq::http::Response;
 
-use super::{BlobId, FOUND_BY_ID, Locator, Provider, ProviderError};
+use super::{
+    BlobId, BlobPage, FOUND_BY_ID, ListedBlob, Locator, Provider, ProviderError, listed_name,
+};
 
 pub(super) const API: &str = "https://discord.com/api/v10";
 
@@ -74,6 +76,10 @@ pub(super) struct DiscordProvider {
     channel_url: String,
     channel: String,
     auth: String,
+    /// `.../users/@me`: the bot.
+    me_url: String,
+    /// The bot's user ID, once asked for.
+    me: OnceLock<String>,
     /// Until when Discord asked for no more requests.
     blocked_until: Mutex<Option<Instant>>,
 }
@@ -88,6 +94,13 @@ struct Message {
     /// For a pin notice, the message that was pinned.
     #[serde(rename = "message_reference")]
     reference: Option<Reference>,
+    #[serde(default)]
+    author: Option<Author>,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +165,8 @@ impl DiscordProvider {
         DiscordProvider {
             agent,
             channel_url: format!("{}/channels/{channel}", api.trim_end_matches('/')),
+            me_url: format!("{}/users/@me", api.trim_end_matches('/')),
+            me: OnceLock::new(),
             channel: channel.to_owned(),
             auth: format!("Bot {token}"),
             blocked_until: Mutex::default(),
@@ -370,6 +385,15 @@ impl DiscordProvider {
             .collect())
     }
 
+    /// The bot's user ID.
+    fn me(&self) -> Result<&str, ProviderError> {
+        if let Some(me) = self.me.get() {
+            return Ok(me);
+        }
+        let me: Author = Self::json(&self.get("the bot", &self.me_url, &[])?)?;
+        Ok(self.me.get_or_init(|| me.id))
+    }
+
     /// The messages holding blob `id`, oldest first.
     fn messages_holding(
         &self,
@@ -431,6 +455,38 @@ impl Provider for DiscordProvider {
 
     fn free_space(&self) -> Result<Option<u64>, ProviderError> {
         Ok(None)
+    }
+
+    /// The bot's own messages, newest first, a hundred at a time, Discord's
+    /// most; `next` is the oldest message read.
+    fn list_blobs(&self, from: Option<&str>) -> Result<BlobPage, ProviderError> {
+        const PAGE: usize = 100;
+        let me = self.me()?.to_owned();
+        let url = format!("{}/messages", self.channel_url);
+        let limit = PAGE.to_string();
+        let mut query = vec![("limit", limit.as_str())];
+        if let Some(from) = from {
+            query.push(("before", from));
+        }
+        let messages: Vec<Message> = Self::json(&self.get("the channel", &url, &query)?)?;
+        let next = (messages.len() == PAGE)
+            .then(|| messages.last().map(|m| m.id.clone()))
+            .flatten();
+        let blobs = messages
+            .into_iter()
+            .filter(|m| m.author.as_ref().is_some_and(|a| a.id == me))
+            .flat_map(|m| {
+                let at = Locator(m.id);
+                m.attachments
+                    .into_iter()
+                    .filter(|a| listed_name(&a.filename))
+                    .map(move |a| ListedBlob {
+                        id: a.filename,
+                        at: Some(at.clone()),
+                    })
+            })
+            .collect();
+        Ok(BlobPage { blobs, next })
     }
 }
 

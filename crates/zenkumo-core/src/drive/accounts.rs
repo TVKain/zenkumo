@@ -74,6 +74,8 @@ pub(crate) fn automatic_reserve(disk_size: Option<u64>) -> u64 {
 pub enum Takeover {
     Refuse,
     Allow,
+    /// Take it over, and Purge what another drive left on it (#265).
+    Purge,
 }
 
 /// Changes to a Storage Account's settings; anything left unset is kept.
@@ -357,7 +359,7 @@ impl Drive {
                 // Left behind by an earlier add that never reached the
                 // Catalog: the account is ours to reuse.
             }
-            _ if takeover == Takeover::Allow => {}
+            _ if takeover != Takeover::Refuse => {}
             _ => {
                 return Err(Error::OwnedByAnotherInstance {
                     name: account.name,
@@ -393,6 +395,9 @@ impl Drive {
             lost: false,
             provider: Ok(Arc::from(provider)),
         }));
+        if takeover == Takeover::Purge {
+            self.ask_purge(id)?;
+        }
         self.snapshot_after_change();
         Ok(())
     }

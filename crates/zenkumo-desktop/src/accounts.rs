@@ -64,7 +64,30 @@ pub struct OwnedElsewhere {
     pub holds_another_drive: bool,
 }
 
+/// Whether a Storage Account another Zenkumo Instance owns is taken over,
+/// and what becomes of what that Instance left on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeOver {
+    /// Not taken over: the Instance refuses, and says another owns it.
+    No,
+    /// Taken over; what the other Instance left stays where it is.
+    KeepItsFiles,
+    /// Taken over, then Purged: what the other Instance left is deleted, in
+    /// the background, as upkeep (#265).
+    Purge,
+}
+
 impl OwnedElsewhere {
+    /// What a Purge deletes, to confirm it.
+    #[must_use]
+    pub fn purge_consequences(self) -> String {
+        let mut said = "A Purge also deletes everything that Instance stored on this account, in the background. Files Zenkumo did not write are left alone.".to_owned();
+        if self.holds_another_drive {
+            said.push_str(" That drive can then never be restored from this account.");
+        }
+        said
+    }
+
     /// What taking it over means, to confirm it.
     #[must_use]
     pub fn consequences(self) -> String {
@@ -238,13 +261,13 @@ pub fn list(client: &Client) -> Result<Vec<Account>, ClientError> {
 
 /// Adds the Storage Account the form describes. A folder account is kept
 /// where the Instance chooses, on its own disk. One another Zenkumo
-/// Instance owns is taken over only if `take_over`.
+/// Instance owns is taken over only as `take_over` says.
 ///
 /// # Errors
 ///
 /// What is missing or wrong, next to its field, or what the Instance
 /// refused.
-pub fn add(client: &Client, form: &AccountForm, take_over: bool) -> Result<(), FormError> {
+pub fn add(client: &Client, form: &AccountForm, take_over: TakeOver) -> Result<(), FormError> {
     let name = form.name()?;
     let login = form.login()?;
     if login.is_none() && form.provider == Provider::Discord {
@@ -259,7 +282,8 @@ pub fn add(client: &Client, form: &AccountForm, take_over: bool) -> Result<(), F
         // The Instance's own: on a disk, some of it kept free.
         reserve: 0,
         login,
-        take_over,
+        take_over: take_over != TakeOver::No,
+        purge: take_over == TakeOver::Purge,
     };
     client.admin(&admin)?;
     Ok(())
