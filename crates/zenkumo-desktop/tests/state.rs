@@ -188,6 +188,7 @@ fn scrubbed(at: Option<SystemTime>) -> Overview {
         accounts: Vec::new(),
         upkeep: None,
         unlocks_itself: false,
+        garbage_left: 0,
     }
 }
 

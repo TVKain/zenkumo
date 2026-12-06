@@ -87,32 +87,17 @@ pub(super) fn render(main: &Main, cx: &mut Context<InstanceView>) -> AnyElement 
         )
         .into_any_element()
     } else {
-        let offline = main.unreachable.is_some();
-        h_flex()
-            .gap_2()
-            .child(
-                button("run-scrub")
-                    .outline()
-                    .label("Run Scrub")
-                    .tooltip("Check every Replica is still there and intact")
-                    .off_when(offline)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_upkeep(Upkeep::Scrub, window, cx);
-                    })),
-            )
-            .child(
-                button("run-repair")
-                    .outline()
-                    .label("Run Repair")
-                    .tooltip("Bring every file to the Replication Factor")
-                    .off_when(offline)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_upkeep(Upkeep::Repair, window, cx);
-                    })),
-            )
-            .into_any_element()
+        run_buttons(main.unreachable.is_some(), cx)
     };
     panel = panel.child(controls);
+    if let Some(left) = main
+        .overview
+        .as_ref()
+        .map(|o| o.garbage_left)
+        .filter(|&n| n > 0)
+    {
+        panel = panel.child(freeing_space_row(left, cx));
+    }
     if let Some(done) = &main.upkeep_done {
         panel = panel.child(notice("upkeep-done", Kind::Done, done.clone(), cx));
     }
@@ -122,10 +107,62 @@ pub(super) fn render(main: &Main, cx: &mut Context<InstanceView>) -> AnyElement 
     panel.into_any_element()
 }
 
+/// The Run Scrub and Run Repair buttons.
+fn run_buttons(offline: bool, cx: &mut Context<InstanceView>) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .child(
+            button("run-scrub")
+                .outline()
+                .label("Run Scrub")
+                .tooltip("Check every Replica is still there and intact")
+                .off_when(offline)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.run_upkeep(Upkeep::Scrub, window, cx);
+                })),
+        )
+        .child(
+            button("run-repair")
+                .outline()
+                .label("Run Repair")
+                .tooltip("Bring every file to the Replication Factor")
+                .off_when(offline)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.run_upkeep(Upkeep::Repair, window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
+/// Says the Instance is deleting `left` blobs of Garbage.
+fn freeing_space_row(left: u64, cx: &mut Context<InstanceView>) -> AnyElement {
+    let said = freeing_space(left);
+    h_flex()
+        .id("freeing-space")
+        .role(Role::Status)
+        .test_support()
+        .aria_label(SharedString::from(said.clone()))
+        .gap_2()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(Spinner::new())
+        .child(said)
+        .into_any_element()
+}
+
+/// What the Instance is doing about its Garbage, in words.
+fn freeing_space(left: u64) -> String {
+    format!(
+        "Freeing space: {left} blob{} left",
+        if left == 1 { "" } else { "s" }
+    )
+}
+
 impl InstanceView {
     /// Asks the Instance, every few seconds, what upkeep it is running and
-    /// how far it has got, for the progress bars; until it runs none and
-    /// none started here is still waiting on it.
+    /// how far it has got, for the progress bars, and how much Garbage it
+    /// has left; until it runs none, has none left, and none started here
+    /// is still waiting on it.
     pub(super) fn watch_upkeep(&mut self, cx: &mut Context<Self>) {
         let (Screen::Main(main), Some(client)) = (&mut self.screen, self.client.clone()) else {
             return;
@@ -145,9 +182,10 @@ impl InstanceView {
                     };
                     let running = match status {
                         Ok(status) => {
-                            let running = status.upkeep.is_some();
+                            let running = status.upkeep.is_some() || status.garbage_left > 0;
                             if let Some(overview) = &mut main.overview {
                                 overview.upkeep = status.upkeep;
+                                overview.garbage_left = status.garbage_left;
                             }
                             cx.notify();
                             running

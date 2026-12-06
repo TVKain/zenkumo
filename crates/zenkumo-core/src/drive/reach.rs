@@ -167,6 +167,8 @@ pub(super) struct Placing {
 /// What [`Placing::run`] did, for [`Drive::record_placed`].
 pub(super) struct Placed {
     id: String,
+    /// The blob's size in bytes.
+    size: u64,
     new_holders: Result<Vec<i64>>,
     /// Where each new Replica went.
     locators: Vec<(i64, Option<Locator>)>,
@@ -248,10 +250,10 @@ impl Drive {
         let id = &placed.id;
         for (account_id, locator) in &placed.locators {
             self.catalog
-                .blob_uploaded(id, *account_id, locator.as_ref())?;
+                .blob_uploaded(id, *account_id, locator.as_ref(), placed.size)?;
         }
         for &account_id in &placed.cleared {
-            self.catalog.blob_uploaded(id, account_id, None)?;
+            self.catalog.blob_uploaded(id, account_id, None, 0)?;
         }
         for &account_id in &placed.untouched {
             self.catalog.forget_garbage(&Garbage {
@@ -360,6 +362,7 @@ impl Placing {
         drop(targets);
         Placed {
             id: self.id,
+            size: blob.len() as u64,
             new_holders,
             locators,
             untouched,
@@ -383,6 +386,7 @@ impl Placing {
             .collect();
         Placed {
             id: self.id,
+            size: 0,
             new_holders: Ok(Vec::new()),
             locators: Vec::new(),
             untouched,
@@ -522,6 +526,18 @@ pub struct DeletedGarbage {
     _holds: Vec<Hold>,
 }
 
+impl DeletedGarbage {
+    /// Whether it deleted no blob at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.deleted.is_empty()
+    }
+}
+
+/// The most blobs one [`GarbageDeletion`] deletes, so that a long backlog
+/// is worked through, and recorded, a batch at a time.
+pub const GARBAGE_BATCH: usize = 64;
+
 impl std::fmt::Debug for GarbageDeletion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GarbageDeletion")
@@ -531,14 +547,42 @@ impl std::fmt::Debug for GarbageDeletion {
 }
 
 impl Drive {
-    /// The garbage to delete now, if any: blobs no file refers to any more,
-    /// except those still being read or written, or being deleted by
-    /// another deletion.
+    /// From now on, changes leave their Garbage to be deleted by
+    /// [`Drive::garbage_deletion`] alone, outside the drive: for a
+    /// long-running Instance, which runs a worker for it.
+    pub fn defer_garbage(&mut self) {
+        self.defer_garbage = true;
+    }
+
+    /// How many blobs of Garbage are still to be deleted.
+    ///
+    /// # Errors
+    ///
+    /// When the Catalog cannot be read.
+    pub fn garbage_left(&self) -> Result<u64> {
+        self.catalog.garbage_left()
+    }
+
+    /// The garbage to delete now, if any, at most `GARBAGE_BATCH` blobs:
+    /// blobs no file refers to any more, except those still being read or
+    /// written, or being deleted by another deletion.
     pub fn garbage_deletion(&self) -> Option<GarbageDeletion> {
+        self.garbage_deletion_on(None)
+    }
+
+    /// As [`Drive::garbage_deletion`], of one Storage Account's alone when
+    /// `account_id` is given.
+    pub(super) fn garbage_deletion_on(&self, account_id: Option<i64>) -> Option<GarbageDeletion> {
         let garbage = self.catalog.garbage().ok()?;
         let mut holds: HashMap<String, Hold> = HashMap::new();
         let mut blobs = Vec::new();
         for g in garbage {
+            if blobs.len() == GARBAGE_BATCH {
+                break;
+            }
+            if account_id.is_some_and(|id| id != g.account_id) {
+                continue;
+            }
             if !holds.contains_key(&g.blob_id) && self.pins.holds(&g.blob_id) {
                 continue;
             }

@@ -2,7 +2,9 @@
 
 use std::time::{Duration, SystemTime};
 
-use zenkumo_desktop::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
+use zenkumo_desktop::files::{
+    Column, Pick, Selection, Sort, child, crumbs, deleted, deleting, parent, sorted,
+};
 use zenkumo_instance::files::{Entry, Kind};
 
 fn entry(name: &str, kind: Kind, size: u64, age_secs: u64) -> Entry {
@@ -161,4 +163,26 @@ fn rows_gone_from_the_folder_are_no_longer_selected() {
     s.keep_only(&["A".to_owned(), "C".to_owned()]);
     assert_eq!(picked(&s), ["C"]);
     assert_eq!(s.cursor(), None);
+}
+
+#[test]
+fn a_delete_of_several_items_says_how_far_it_has_got() {
+    assert_eq!(deleting(0, 1), None, "the greyed row says enough");
+    assert_eq!(deleting(0, 40).as_deref(), Some("Deleting 1 of 40"));
+    assert_eq!(deleting(2, 40).as_deref(), Some("Deleting 3 of 40"));
+    assert_eq!(deleting(40, 40).as_deref(), Some("Deleting 40 of 40"));
+}
+
+#[test]
+fn a_finished_delete_says_what_it_deleted() {
+    let names = |n: &[&str]| n.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+    assert_eq!(deleted(&[]), None);
+    assert_eq!(
+        deleted(&names(&["a.txt"])).as_deref(),
+        Some("Deleted a.txt")
+    );
+    assert_eq!(
+        deleted(&names(&["a", "b", "c"])).as_deref(),
+        Some("Deleted 3 items")
+    );
 }

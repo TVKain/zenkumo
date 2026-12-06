@@ -721,7 +721,7 @@ impl InstanceView {
                     let mut running = false;
                     match result {
                         Ok(Loaded::Ready(overview)) => {
-                            running = overview.upkeep.is_some();
+                            running = overview.upkeep.is_some() || overview.garbage_left > 0;
                             main.overview = Some(overview);
                             main.as_of = Some(SystemTime::now());
                             main.unreachable = None;

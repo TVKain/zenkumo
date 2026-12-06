@@ -14,7 +14,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever `SCHEMA` changes incompatibly, with a migration from the
 /// version before it added to `MIGRATIONS`.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// The oldest schema version this build upgrades. Older Catalogs are
 /// refused. Users replaced Devices in 9 (#209), with no migration: 1.3's
@@ -26,7 +26,21 @@ const OLDEST_SCHEMA_VERSION: i64 = 9;
 /// released format, so a format change without its migration fails there.
 // Both versions are small and the range check below keeps found ≥ OLDEST.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-const MIGRATIONS: [&str; (SCHEMA_VERSION - OLDEST_SCHEMA_VERSION) as usize] = [];
+const MIGRATIONS: [&str; (SCHEMA_VERSION - OLDEST_SCHEMA_VERSION) as usize] = [
+    // 10: Garbage keeps its size, counted against its account's Room until
+    // deleted (#267). Garbage recorded before then counts nothing.
+    "ALTER TABLE garbage ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER garbage_added AFTER INSERT ON garbage BEGIN
+    UPDATE storage_accounts SET used_bytes = used_bytes + NEW.size WHERE id = NEW.account_id;
+END;
+CREATE TRIGGER garbage_removed AFTER DELETE ON garbage BEGIN
+    UPDATE storage_accounts SET used_bytes = used_bytes - OLD.size WHERE id = OLD.account_id;
+END;
+CREATE TRIGGER garbage_resized AFTER UPDATE OF size ON garbage BEGIN
+    UPDATE storage_accounts SET used_bytes = used_bytes - OLD.size + NEW.size
+    WHERE id = NEW.account_id;
+END;",
+];
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -104,8 +118,21 @@ CREATE TABLE garbage (
     account_id INTEGER NOT NULL REFERENCES storage_accounts(id),
     -- As for replicas; NULL too until the upload says where it went.
     locator    TEXT,
+    -- Bytes it takes, counted in its account's used_bytes until deleted; 0
+    -- until the upload says how many.
+    size       INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (blob_id, account_id)
 );
+CREATE TRIGGER garbage_added AFTER INSERT ON garbage BEGIN
+    UPDATE storage_accounts SET used_bytes = used_bytes + NEW.size WHERE id = NEW.account_id;
+END;
+CREATE TRIGGER garbage_removed AFTER DELETE ON garbage BEGIN
+    UPDATE storage_accounts SET used_bytes = used_bytes - OLD.size WHERE id = OLD.account_id;
+END;
+CREATE TRIGGER garbage_resized AFTER UPDATE OF size ON garbage BEGIN
+    UPDATE storage_accounts SET used_bytes = used_bytes - OLD.size + NEW.size
+    WHERE id = NEW.account_id;
+END;
 -- Storage Accounts whose Owner Marker still names the Instance this one was
 -- restored from (ADR 0003); each is taken over the next time it is reachable.
 CREATE TABLE pending_takeovers (
@@ -1175,8 +1202,8 @@ impl Catalog {
     pub fn discard_replica(&self, replica: ReplicaRef<'_>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
-             SELECT chunk_id, account_id, locator FROM replicas
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator, size)
+             SELECT chunk_id, account_id, locator, size FROM replicas
              WHERE chunk_id = ?1 AND account_id = ?2",
             params![replica.chunk_id, replica.account_id],
         )?;
@@ -1201,8 +1228,8 @@ impl Catalog {
     pub fn discard_replicas_on(&mut self, account_id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
-             SELECT chunk_id, account_id, locator FROM replicas WHERE account_id = ?1",
+            "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator, size)
+             SELECT chunk_id, account_id, locator, size FROM replicas WHERE account_id = ?1",
             [account_id],
         )?;
         tx.execute("DELETE FROM replicas WHERE account_id = ?1", [account_id])?;
@@ -1248,19 +1275,28 @@ impl Catalog {
             }))
     }
 
-    /// Notes where an expected blob was uploaded to, so it can be deleted
-    /// even if nothing claims it.
+    /// Notes where an expected blob was uploaded to and how many bytes it
+    /// takes, so it can be deleted even if nothing claims it, and counts
+    /// until then.
     pub fn blob_uploaded(
         &self,
         blob_id: &str,
         account_id: i64,
         locator: Option<&Locator>,
+        size: u64,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE garbage SET locator = ?3 WHERE blob_id = ?1 AND account_id = ?2",
-            params![blob_id, account_id, locator.map(|l| &l.0)],
+            "UPDATE garbage SET locator = ?3, size = ?4 WHERE blob_id = ?1 AND account_id = ?2",
+            params![blob_id, account_id, locator.map(|l| &l.0), size],
         )?;
         Ok(())
+    }
+
+    /// How many blobs are waiting to be deleted, on every Storage Account.
+    pub fn garbage_left(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM garbage", [], |r| r.get(0))?)
     }
 
     /// How many blobs on the Storage Account are still waiting to be deleted.
@@ -1430,8 +1466,8 @@ fn remove_file_in(tx: &Transaction, path: &str) -> Result<bool> {
 /// Removes the file `file_id`, moving its blobs to garbage.
 fn remove_file_id(tx: &Transaction, file_id: i64) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator)
-         SELECT r.chunk_id, r.account_id, r.locator FROM chunks c JOIN replicas r ON r.chunk_id = c.id
+        "INSERT OR IGNORE INTO garbage (blob_id, account_id, locator, size)
+         SELECT r.chunk_id, r.account_id, r.locator, r.size FROM chunks c JOIN replicas r ON r.chunk_id = c.id
          WHERE c.file_id = ?1",
         [file_id],
     )?;

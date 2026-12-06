@@ -19,7 +19,7 @@ use super::manage::{Renaming, on_app};
 use super::moves::Dragged;
 use super::notice::{Kind, notice};
 use super::{InstanceView, Main, Page, Screen, muted, unreachable};
-use crate::files::{Column, Pick, Selection, Sort, child, crumbs, parent, sorted};
+use crate::files::{Column, Pick, Selection, Sort, child, crumbs, deleting, parent, sorted};
 use crate::overview::no_room;
 use crate::words::{modified, size};
 
@@ -80,6 +80,17 @@ pub(super) struct Browser {
     pub renaming: Option<Renaming>,
     /// The row to select once the folder is listed again.
     pub then_select: Option<String>,
+    /// The Delete under way in this folder, if any (#267).
+    pub deleting: Option<Deleting>,
+    /// What the last Delete in this folder deleted, in words.
+    pub deleted: Option<String>,
+}
+
+/// The rows being deleted, greyed until the Instance answers, and how many
+/// it has answered for.
+pub(super) struct Deleting {
+    pub names: Vec<String>,
+    pub done: usize,
 }
 
 impl Default for Browser {
@@ -92,6 +103,8 @@ impl Default for Browser {
             problem: None,
             renaming: None,
             then_select: None,
+            deleting: None,
+            deleted: None,
         }
     }
 }
@@ -148,6 +161,9 @@ pub(super) fn render(
     if let Some(problem) = &browser.problem {
         page = page.child(notice("files-problem", Kind::Problem, problem.clone(), cx));
     }
+    if let Some(status) = delete_status(browser, cx) {
+        page = page.child(status);
+    }
     let Some(listing) = &browser.listing else {
         if main.unreachable.is_none() && browser.problem.is_none() {
             page = page.child(muted("Loading\u{2026}", cx));
@@ -179,27 +195,56 @@ pub(super) fn render(
             if listing.len() == 1 { "" } else { "s" }
         )));
     for entry in listing {
-        let selected = browser.selection.contains(&entry.name);
-        let renaming = browser
-            .renaming
-            .as_ref()
-            .filter(|r| r.name == entry.name)
-            .map(|r| &r.input);
-        // A selected row takes the other selected rows along.
-        let dragged = Dragged {
-            from: browser.folder.clone(),
-            names: if selected {
-                browser.selection.names().to_vec()
-            } else {
-                vec![entry.name.clone()]
-            },
-        };
-        list = list.child(row(entry, selected, renaming, dragged, cx));
+        list = list.child(entry_row(browser, entry, cx));
     }
     if main.unreachable.is_some() {
         list = list.opacity(0.6);
     }
     page.child(list).into_any_element()
+}
+
+/// How a delete under way has got on, or what the last one deleted.
+fn delete_status(browser: &Browser, cx: &mut Context<InstanceView>) -> Option<AnyElement> {
+    if let Some(said) = browser
+        .deleting
+        .as_ref()
+        .and_then(|d| deleting(d.done, d.names.len()))
+    {
+        return Some(
+            div()
+                .id("deleting")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(SharedString::from(said.clone()))
+                .child(muted(said, cx))
+                .into_any_element(),
+        );
+    }
+    let done = browser.deleted.as_ref()?;
+    Some(notice("files-deleted", Kind::Done, done.clone(), cx).into_any_element())
+}
+
+fn entry_row(browser: &Browser, entry: &Entry, cx: &mut Context<InstanceView>) -> AnyElement {
+    let selected = browser.selection.contains(&entry.name);
+    let renaming = browser
+        .renaming
+        .as_ref()
+        .filter(|r| r.name == entry.name)
+        .map(|r| &r.input);
+    // A selected row takes the other selected rows along.
+    let dragged = Dragged {
+        from: browser.folder.clone(),
+        names: if selected {
+            browser.selection.names().to_vec()
+        } else {
+            vec![entry.name.clone()]
+        },
+    };
+    let being_deleted = browser
+        .deleting
+        .as_ref()
+        .is_some_and(|d| d.names.contains(&entry.name));
+    row(entry, selected, renaming, being_deleted, dragged, cx).into_any_element()
 }
 
 /// Says uploads will fail for want of Storage Accounts, with a way to add one.
@@ -405,10 +450,22 @@ fn header(sort: Sort, cx: &mut Context<InstanceView>) -> AnyElement {
         .into_any_element()
 }
 
+/// What a row shows in its Size column.
+fn size_column(entry: &Entry, being_deleted: bool) -> String {
+    if being_deleted {
+        "Deleting\u{2026}".to_owned()
+    } else if entry.kind == EntryKind::Folder {
+        "\u{2014}".to_owned()
+    } else {
+        size(entry.size)
+    }
+}
+
 fn row(
     entry: &Entry,
     selected: bool,
     renaming: Option<&Entity<InputState>>,
+    being_deleted: bool,
     dragged: Dragged,
     cx: &mut Context<InstanceView>,
 ) -> AnyElement {
@@ -419,7 +476,11 @@ fn row(
     } else {
         (size(entry.size), IconName::File)
     };
-    let label = format!("{}, {what}, modified {when}", entry.name);
+    let label = if being_deleted {
+        format!("{}, deleting", entry.name)
+    } else {
+        format!("{}, {what}, modified {when}", entry.name)
+    };
     let name = entry.name.clone();
     let theme = cx.theme();
     let mut row = h_flex()
@@ -451,11 +512,7 @@ fn row(
                 .w(px(110.))
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(if folder {
-                    "\u{2014}".to_owned()
-                } else {
-                    size(entry.size)
-                }),
+                .child(size_column(entry, being_deleted)),
         )
         .child(
             div()
@@ -473,6 +530,9 @@ fn row(
             .border_color(theme.list_active_border);
     } else {
         row = row.border_1().border_color(gpui_kit::transparent_black());
+    }
+    if being_deleted {
+        row = row.opacity(0.5);
     }
     if folder {
         row = drop_into(row, child(&dragged.from, &name), cx);

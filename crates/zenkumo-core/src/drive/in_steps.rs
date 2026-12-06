@@ -711,7 +711,8 @@ impl Drive {
                 false
             }
         };
-        self.collect_garbage();
+        // Deferred or not: what is left on the account is counted next.
+        self.delete_garbage_on(Some(id));
         let account = &self.accounts[index];
         let ownership = account.ownership(&self.instance_id);
         // Blobs left on a Taken Over account are no longer ours to delete

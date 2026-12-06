@@ -11,8 +11,9 @@ use gpui_kit::{
 use zenkumo_instance::ClientError;
 use zenkumo_instance::files::Kind as EntryKind;
 
+use super::files_page::Deleting;
 use super::{InstanceView, Screen, field, muted};
-use crate::files::{child, kept_both};
+use crate::files::{child, deleted, kept_both};
 
 /// The row being renamed, and the field its new name is typed in.
 pub(super) struct Renaming {
@@ -302,10 +303,7 @@ impl InstanceView {
             return;
         }
         let warning = delete_warning(&picked);
-        let paths: Vec<String> = picked
-            .iter()
-            .map(|(name, _)| child(&browser.folder, name))
-            .collect();
+        let paths: Vec<String> = picked.iter().map(|(name, _)| name.clone()).collect();
         let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let (app, paths) = (app.clone(), paths.clone());
@@ -341,20 +339,57 @@ impl InstanceView {
         });
     }
 
-    fn delete(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
+    /// Deletes `names` from the folder shown, one at a time; their rows
+    /// stay, greyed, until the Instance answers for each, and the page says
+    /// how far it has got, then what was deleted.
+    fn delete(&mut self, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Screen::Main(main)) = (self.client.clone(), &mut self.screen) else {
             return;
         };
+        let browser = &mut main.files;
+        if browser.deleting.is_some() {
+            return;
+        }
+        let folder = browser.folder.clone();
+        browser.deleting = Some(Deleting {
+            names: names.clone(),
+            done: 0,
+        });
+        browser.deleted = None;
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let failed = cx
-                .background_spawn(async move {
-                    paths
-                        .iter()
-                        .filter_map(|p| client.delete(p).err().map(|e| (p.clone(), e)))
-                        .collect::<Vec<_>>()
-                })
-                .await;
+            let mut gone = Vec::new();
+            let mut failed = Vec::new();
+            for name in names {
+                let (asked, path) = (client.clone(), child(&folder, &name));
+                let result = cx
+                    .background_spawn(async move { asked.delete(&path) })
+                    .await;
+                match result {
+                    Ok(()) => gone.push(name),
+                    Err(e) => failed.push((child(&folder, &name), e)),
+                }
+                let still = this.update(cx, |this, cx| {
+                    let Screen::Main(main) = &mut this.screen else {
+                        return false;
+                    };
+                    if let Some(d) = &mut main.files.deleting {
+                        d.done += 1;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(still, Ok(true)) {
+                    return;
+                }
+            }
             this.update_in(cx, |this, window, cx| {
+                if let Screen::Main(main) = &mut this.screen
+                    && main.files.folder == folder
+                {
+                    main.files.deleting = None;
+                    main.files.deleted = deleted(&gone);
+                }
                 if let Some((path, e)) = failed.first() {
                     let others = failed.len() - 1;
                     let more = if others == 0 {

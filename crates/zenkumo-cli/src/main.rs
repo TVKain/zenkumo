@@ -773,6 +773,7 @@ fn command(drive: &mut Drive, command: Command) -> Result<()> {
             last_scrub: drive.last_scrub()?,
             upkeep: None,
             unlocks_itself: drive.unlocks_itself(),
+            garbage_left: drive.garbage_left()?,
         }),
     }
     Ok(())
@@ -1283,6 +1284,9 @@ fn print_status(status: &Status) {
             "Running: {what}, {} of {} {done}",
             progress.done, progress.of
         );
+    }
+    if status.garbage_left > 0 {
+        println!("Freeing space: {} blob(s) left", status.garbage_left);
     }
 }
 
