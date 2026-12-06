@@ -14,6 +14,18 @@ zenkumo account ls
 
 In the desktop app, use Storage Accounts → Add Storage Account.
 
+## An account another Instance uses
+
+An account another Zenkumo Instance already uses is refused at first. Taking it over lets this Instance use it instead: the other Instance can never write to it again, and it no longer looks after the files it keeps there.
+
+```sh
+zenkumo account add <name> discord … --take-over
+```
+
+In the desktop app, the Add Storage Account form says the account is in use and offers **Take over…**.
+
+If the account holds another drive's files, you're warned first: taking it over won't bring them here, and the account can then no longer restore that drive. The CLI asks you to confirm, or pass `--yes`.
+
 ## How much Zenkumo stores
 
 - A **Capacity Cap** is the most Zenkumo may store on an account, such as `--cap 15GB`. Without one, Discord counts as unlimited.

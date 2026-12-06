@@ -199,9 +199,22 @@ fn a_second_instance_needs_take_over_and_then_the_first_stops_writing() {
         .assert()
         .failure()
         .stderr(contains("another Zenkumo Instance").and(contains("--take-over")));
+    // It holds the first drive's Catalog Snapshot: taking it over is
+    // confirmed first, and with no terminal to ask on, only by --yes.
     as_home("two")
         .args(add)
         .arg("--take-over")
+        .assert()
+        .failure()
+        .stderr(contains("holds another drive's files").and(contains("pass --yes")));
+    as_home("two")
+        .args(["account", "ls"])
+        .assert()
+        .success()
+        .stdout(contains("disk").not());
+    as_home("two")
+        .args(add)
+        .args(["--take-over", "--yes"])
         .assert()
         .success();
 

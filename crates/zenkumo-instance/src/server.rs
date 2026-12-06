@@ -25,8 +25,9 @@ use zenkumo_core::{
 use crate::admin::{self, Admin, Done, Failed};
 use crate::api::{
     self, About, AppPassword, AppPasswords, ChangePassword, HandOver, InstanceState,
-    MadeAppPassword, NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword,
-    SetupRequest, SignIn, SignInRequest, SignIns, Status, UnlockRequest, Upkeep, User, Users,
+    MadeAppPassword, NewAppPasswordRequest, NewSignIn, NewUser, Refusal, RefusalKind,
+    ResetPassword, SetupRequest, SignIn, SignInRequest, SignIns, Status, UnlockRequest, Upkeep,
+    User, Users,
 };
 use crate::locks::ExpiringLocks;
 use crate::webdav::DriveFs;
@@ -504,26 +505,31 @@ impl UnlockGuard {
 }
 
 /// A request the Instance refused, with words for the user.
-struct Refused(StatusCode, String);
+struct Refused(StatusCode, String, Option<RefusalKind>);
 
 impl Refused {
     fn locked() -> Refused {
         Refused(
             StatusCode::LOCKED,
             "the Instance is locked; run `zenkumo unlock`".into(),
+            None,
         )
     }
 }
 
 impl From<Error> for Refused {
     fn from(e: Error) -> Refused {
-        Refused(status_for(&e), e.to_string())
+        Refused(status_for(&e), e.to_string(), admin::refusal_kind(&e))
     }
 }
 
 impl From<Failed> for Refused {
     fn from(failed: Failed) -> Refused {
-        Refused(status_for(&failed.error), failed.to_string())
+        Refused(
+            status_for(&failed.error),
+            failed.to_string(),
+            admin::refusal_kind(&failed.error),
+        )
     }
 }
 
@@ -547,7 +553,7 @@ fn status_for(e: &Error) -> StatusCode {
         | Error::NotSetUp
         | Error::StorageAccountExists(_)
         | Error::StorageAccountAlreadyAdded { .. }
-        | Error::OwnedByAnotherInstance(_)
+        | Error::OwnedByAnotherInstance { .. }
         | Error::NotThisStorageAccount(_)
         | Error::NoRoomToDrain { .. }
         | Error::RemovalWouldLoseFiles { .. }
@@ -559,7 +565,14 @@ fn status_for(e: &Error) -> StatusCode {
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let unauthorized = self.0 == StatusCode::UNAUTHORIZED;
-        let mut response = (self.0, Json(Refusal { error: self.1 })).into_response();
+        let mut response = (
+            self.0,
+            Json(Refusal {
+                error: self.1,
+                kind: self.2,
+            }),
+        )
+            .into_response();
         if unauthorized {
             // WebDAV clients ask for a password only when told to; an App
             // Password is the password.
@@ -621,7 +634,7 @@ async fn as_user<T: Send + 'static>(
         let Some(signed_in) = signed_in else {
             return Err(Refused(
                 StatusCode::UNAUTHORIZED,
-                "this machine isn't signed in to this Instance; sign in with your name and Password".into(),
+                "this machine isn't signed in to this Instance; sign in with your name and Password".into(), None,
             ));
         };
         work(&instance, &mut phase, signed_in)
@@ -637,6 +650,7 @@ async fn blocking<T: Send + 'static>(
         Err(Refused(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("the Instance failed: {e}"),
+            None,
         ))
     })
 }
@@ -654,6 +668,7 @@ fn guarded<T>(
         return Err(Refused(
             StatusCode::TOO_MANY_REQUESTS,
             format!("too many {what}; try again in {}s", wait.as_secs() + 1),
+            None,
         ));
     }
     match attempt() {
@@ -717,6 +732,7 @@ async fn make_owner(
             return Err(Refused(
                 StatusCode::GONE,
                 "this Instance has its Owner already; sign in with your name and Password".into(),
+                None,
             ));
         };
         if let Some(wait) = guard.wait() {
@@ -726,6 +742,7 @@ async fn make_owner(
                     "too many wrong Setup Codes; try again in {}s",
                     wait.as_secs() + 1
                 ),
+                None,
             ));
         }
         if !expected.matches(&request.code) {
@@ -733,6 +750,7 @@ async fn make_owner(
             return Err(Refused(
                 StatusCode::FORBIDDEN,
                 "that is not this Instance's Setup Code; it is in the Instance's log".into(),
+                None,
             ));
         }
         let SignInRequest {
@@ -889,6 +907,7 @@ async fn webdav(State(app): State<Arc<App>>, request: Request) -> Response {
             return Err(Refused(
                 StatusCode::UNAUTHORIZED,
                 "use your name and one of your App Passwords; make one from the desktop app".into(),
+                None,
             ));
         }
         match &*phase {
@@ -971,6 +990,7 @@ async fn administer(
                                 Refused(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     format!("the Instance failed: {e}"),
+                                    None,
                                 )
                             })?;
                         on_drive(&app, &headers, Some(Act::Administer), move |drive| {

@@ -3,7 +3,7 @@
 
 use zenkumo_core::{BotToken, Login, parse_size};
 use zenkumo_instance::admin::{Account, Admin, CapEdit, Done};
-use zenkumo_instance::{Client, ClientError};
+use zenkumo_instance::{Client, ClientError, RefusalKind};
 
 /// The Providers a Storage Account can be added on from the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,6 +51,29 @@ pub enum Field {
 pub struct FormError {
     pub field: Option<Field>,
     pub message: String,
+    /// Another Zenkumo Instance owns the account: the form offers to take
+    /// it over (#258).
+    pub owned_elsewhere: Option<OwnedElsewhere>,
+}
+
+/// A Storage Account another Zenkumo Instance owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnedElsewhere {
+    /// It holds another drive's Catalog Snapshot: that drive's files stay
+    /// behind, and the account can no longer restore it.
+    pub holds_another_drive: bool,
+}
+
+impl OwnedElsewhere {
+    /// What taking it over means, to confirm it.
+    #[must_use]
+    pub fn consequences(self) -> String {
+        let mut said = "That Instance can never write to this account again, and no longer looks after the files it keeps there.".to_owned();
+        if self.holds_another_drive {
+            said.push_str(" This account holds another drive's files. Taking it over won't bring them here, and the account can then no longer restore that drive.");
+        }
+        said
+    }
 }
 
 impl FormError {
@@ -58,15 +81,32 @@ impl FormError {
         FormError {
             field: Some(field),
             message: message.into(),
+            owned_elsewhere: None,
         }
     }
 }
 
 impl From<ClientError> for FormError {
     fn from(e: ClientError) -> FormError {
-        FormError {
-            field: None,
-            message: e.to_string(),
+        match e {
+            ClientError::RefusedFor {
+                kind:
+                    RefusalKind::OwnedByAnotherInstance {
+                        holds_another_drive,
+                    },
+                ..
+            } => FormError {
+                field: None,
+                message: "Another Zenkumo Instance uses this account. Take it over to use it here instead.".to_owned(),
+                owned_elsewhere: Some(OwnedElsewhere {
+                    holds_another_drive,
+                }),
+            },
+            e => FormError {
+                field: None,
+                message: e.to_string(),
+                owned_elsewhere: None,
+            },
         }
     }
 }
@@ -197,13 +237,14 @@ pub fn list(client: &Client) -> Result<Vec<Account>, ClientError> {
 }
 
 /// Adds the Storage Account the form describes. A folder account is kept
-/// where the Instance chooses, on its own disk.
+/// where the Instance chooses, on its own disk. One another Zenkumo
+/// Instance owns is taken over only if `take_over`.
 ///
 /// # Errors
 ///
 /// What is missing or wrong, next to its field, or what the Instance
 /// refused.
-pub fn add(client: &Client, form: &AccountForm) -> Result<(), FormError> {
+pub fn add(client: &Client, form: &AccountForm, take_over: bool) -> Result<(), FormError> {
     let name = form.name()?;
     let login = form.login()?;
     if login.is_none() && form.provider == Provider::Discord {
@@ -218,7 +259,7 @@ pub fn add(client: &Client, form: &AccountForm) -> Result<(), FormError> {
         // The Instance's own: on a disk, some of it kept free.
         reserve: 0,
         login,
-        take_over: false,
+        take_over,
     };
     client.admin(&admin)?;
     Ok(())
