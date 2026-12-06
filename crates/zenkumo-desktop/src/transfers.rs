@@ -490,8 +490,21 @@ impl Transfers {
         if running().all(|t| t.rate.samples.is_empty()) {
             return None;
         }
-        let speeds: Vec<f64> = running().filter_map(|t| t.rate.speed()).collect();
-        let speed = (!speeds.is_empty()).then(|| speeds.iter().sum());
+        let speeds: Vec<Speed> = running().map(|t| t.rate.speed()).collect();
+        let moving: Vec<f64> = speeds
+            .iter()
+            .filter_map(|s| match s {
+                Speed::Moving(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        let speed = if !moving.is_empty() {
+            Speed::Moving(moving.iter().sum())
+        } else if speeds.iter().all(|s| *s == Speed::Stalled) {
+            Speed::Stalled
+        } else {
+            Speed::WorkingOut
+        };
         let left = running()
             .map(|t| t.progress.total().saturating_sub(t.progress.done()))
             .sum();
@@ -508,13 +521,27 @@ impl Transfers {
     }
 }
 
-/// How many one-second slices back a [`Rate`] looks.
-const SLICES: usize = 5;
+/// How far back a [`Rate`] looks, and how long nothing moves before a
+/// transfer is [`Speed::Stalled`].
+const WINDOW: Duration = Duration::from_secs(30);
+
+/// How fast a transfer goes, as far as its samples tell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Speed {
+    /// Nothing has moved yet, for less than [`WINDOW`].
+    WorkingOut,
+    /// Nothing has moved for [`WINDOW`].
+    Stalled,
+    /// Bytes a second.
+    Moving(f64),
+}
 
 /// How fast a transfer goes, from samples of how far it has got (#203).
 ///
-/// The speed is the median of the last few one-second slices, so a brief
-/// spike doesn't swing it, and a stall brings it to nothing.
+/// The speed is the average over the last 30 seconds, or since the start
+/// while that is shorter (#263): uploads to Discord move a Chunk at once
+/// and then nothing for seconds, so any shorter look would often see
+/// nothing.
 #[derive(Debug, Default)]
 pub struct Rate {
     /// When, since the transfer started, and how many bytes had moved by
@@ -526,59 +553,48 @@ impl Rate {
     /// Notes that `done` bytes had moved by `at`.
     pub fn sample(&mut self, at: Duration, done: u64) {
         self.samples.push_back((at, done));
-        // Keeps one sample from before the window, where its first slice starts.
-        let from = at.saturating_sub(Duration::from_secs(SLICES as u64));
+        // Keeps one sample from where the window starts, or before.
+        let from = at.saturating_sub(WINDOW);
         while self.samples.len() > 1 && self.samples[1].0 <= from {
             self.samples.pop_front();
         }
     }
 
-    /// Bytes a second, once there are two seconds to go on and while
-    /// anything moves.
     #[must_use]
-    pub fn speed(&self) -> Option<f64> {
-        const SECOND: Duration = Duration::from_secs(1);
-        let (first, _) = *self.samples.front()?;
-        let (last, _) = *self.samples.back()?;
-        let mut slices = Vec::new();
-        let mut end = last;
-        while slices.len() < SLICES {
-            let Some(start) = end.checked_sub(SECOND).filter(|start| *start >= first) else {
-                break;
-            };
-            #[allow(clippy::cast_precision_loss)]
-            slices.push(self.done_at(end).saturating_sub(self.done_at(start)) as f64);
-            end = start;
-        }
-        if slices.len() < 2 {
-            return None;
-        }
-        slices.sort_by(f64::total_cmp);
-        let middle = slices.len() / 2;
-        let median = if slices.len() % 2 == 0 {
-            f64::midpoint(slices[middle - 1], slices[middle])
-        } else {
-            slices[middle]
+    pub fn speed(&self) -> Speed {
+        let (Some(&(first, first_done)), Some(&(last, done))) =
+            (self.samples.front(), self.samples.back())
+        else {
+            return Speed::WorkingOut;
         };
-        (median > 0.0).then_some(median)
-    }
-
-    /// How many bytes had moved by `at`, from the last sample then.
-    fn done_at(&self, at: Duration) -> u64 {
-        self.samples
-            .iter()
-            .take_while(|(when, _)| *when <= at)
-            .last()
-            .map_or(0, |(_, done)| *done)
+        // The front sample is the window's start, or the transfer's while
+        // it has run less than the window.
+        if done == first_done {
+            return if last.saturating_sub(first) >= WINDOW {
+                Speed::Stalled
+            } else {
+                Speed::WorkingOut
+            };
+        }
+        let took = last.saturating_sub(first);
+        if took.is_zero() {
+            return Speed::WorkingOut;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let moved = done.saturating_sub(first_done) as f64;
+        Speed::Moving(moved / took.as_secs_f64())
     }
 }
 
 /// `4.8 MB/s · about 1 min left`, from a speed in bytes a second and the
-/// bytes left; without a speed, `Working out time left…`.
+/// bytes left; `Working out time left…` before anything moves, and
+/// `Stalled` once nothing has for a while.
 #[must_use]
-pub fn pace(speed: Option<f64>, left: u64) -> String {
-    let Some(speed) = speed.filter(|s| *s > 0.0) else {
-        return "Working out time left\u{2026}".to_owned();
+pub fn pace(speed: Speed, left: u64) -> String {
+    let speed = match speed {
+        Speed::Moving(speed) if speed > 0.0 => speed,
+        Speed::Stalled => return "Stalled".to_owned(),
+        _ => return "Working out time left\u{2026}".to_owned(),
     };
     #[allow(
         clippy::cast_precision_loss,
