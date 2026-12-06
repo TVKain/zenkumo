@@ -18,7 +18,7 @@ use gpui_kit::{
     ParentElement, Render, Role, SharedString, Styled, TestSupportExt, WeakEntity, Window, div,
     prelude::*, px,
 };
-use zenkumo_core::StorageAccountState;
+use zenkumo_core::{DISCORD_CHANNELS, DISCORD_MAX_CHANNELS, StorageAccountState};
 use zenkumo_instance::admin::Account;
 use zenkumo_instance::{Client, Upkeep, UpkeepJob};
 
@@ -502,6 +502,7 @@ struct AccountDialog {
     bot_token: Entity<InputState>,
     server: Entity<InputState>,
     channel: Entity<InputState>,
+    channels: Entity<InputState>,
     cap: Entity<InputState>,
     checks: Checks<Field>,
     busy: bool,
@@ -548,6 +549,7 @@ impl AccountDialog {
             bot_token: input("", "Bot token", true),
             server: input("", "e.g. 1234567890123456789", false),
             channel: input("", "Optional", false),
+            channels: input(&start.channels, &DISCORD_CHANNELS.to_string(), false),
             cap: input(&start.cap, "e.g. 50 GB", false),
             provider: start.provider,
             app,
@@ -581,6 +583,7 @@ impl AccountDialog {
             bot_token: text(&self.bot_token),
             server: text(&self.server),
             channel: text(&self.channel),
+            channels: text(&self.channels),
             cap: text(&self.cap),
         }
     }
@@ -613,18 +616,21 @@ impl AccountDialog {
                 .background_spawn(async move {
                     match current {
                         Some(current) => accounts::edit(&client, &current, &form),
-                        None => accounts::add(&client, &form, take_over),
+                        None => accounts::add(&client, &form, take_over).map(|()| false),
                     }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(()) => {
+                    Ok(moves) => {
                         window.close_dialog(cx);
                         this.app
                             .update(cx, |app, cx| app.load_overview(window, cx))
                             .ok();
+                        if moves {
+                            this.move_chunks(window, cx);
+                        }
                     }
                     Err(e) => {
                         this.owned_elsewhere = e.owned_elsewhere;
@@ -638,12 +644,29 @@ impl AccountDialog {
         .detach();
     }
 
+    /// Moves the Chunks off channels an account stopped using, in the
+    /// background; the overview shows how far it has got.
+    fn move_chunks(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (client, app) = (self.client.clone(), self.app.clone());
+        cx.spawn_in(window, async move |_, cx| {
+            let moved = cx
+                .background_spawn(async move { accounts::move_chunks(&client) })
+                .await;
+            if let Err(e) = moved {
+                eprintln!("zenkumo: moving Chunks off channels failed: {e}");
+            }
+            app.update_in(cx, super::InstanceView::load_overview).ok();
+        })
+        .detach();
+    }
+
     fn input(&self, field: Field) -> &Entity<InputState> {
         match field {
             Field::Name => &self.name,
             Field::BotToken => &self.bot_token,
             Field::Server => &self.server,
             Field::Channel => &self.channel,
+            Field::Channels => &self.channels,
             Field::Cap => &self.cap,
         }
     }
@@ -729,9 +752,40 @@ impl AccountDialog {
                             cx,
                         )),
                 )
+                .when(self.shows_channels(), |c| c.child(self.channels_field(cx)))
                 .when(keeps, |c| c.child(keep_note(cx)))
                 .into_any_element(),
         }
+    }
+}
+
+impl AccountDialog {
+    /// Whether the form asks how many channels: adding a Discord account,
+    /// or editing one with a category of them.
+    fn shows_channels(&self) -> bool {
+        match &self.editing {
+            None => self.provider == Provider::Discord,
+            Some(account) => account.channels.is_some(),
+        }
+    }
+
+    fn channels_field(&self, cx: &App) -> AnyElement {
+        let said = format!(
+            "1 to {DISCORD_MAX_CHANNELS}, a Discord server's most. More channels, more uploads at once. With fewer, the Chunks on the channels dropped are moved onto the rest, in the background, then those channels are deleted; the home channel stays."
+        );
+        v_flex()
+            .gap_1()
+            .child(field(
+                "Channels",
+                Input::new(&self.channels)
+                    .id("account-channels")
+                    .aria_label("Channels"),
+                self.error_on(Field::Channels, cx),
+                "account-channels-error",
+                cx,
+            ))
+            .child(muted(said, cx))
+            .into_any_element()
     }
 }
 

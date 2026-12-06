@@ -5,8 +5,9 @@
 //! A Storage Account's channels are the text channels of a category
 //! Zenkumo made, or found, in the server (#285): Discord limits posting per
 //! channel, so Chunks spread over them. The home channel, the category's
-//! oldest, holds the pins, and a Locator naming no channel means it. An
-//! account from before 1.7 has no category: its one channel is home.
+//! oldest, holds the pins and the Catalog Snapshots, and a Locator naming
+//! no channel means it. An account from before 1.7 has no category: its
+//! one channel is home. Channels being retired (#286) take no new Chunks.
 //!
 //! Attachment download links are signed and expire. Each link seen, when
 //! posting, listing or reading a message, is kept in memory until a minute
@@ -87,6 +88,7 @@ const DOWNLOAD: &str = "GET cdn";
 
 const GUILD_CHANNELS: &str = "GET /guilds/:id/channels";
 const CREATE_CHANNEL: &str = "POST /guilds/:id/channels";
+const DELETE_CHANNEL: &str = "DELETE /channels/:id";
 
 /// Pins listed per request; Discord's maximum.
 const PINS_PAGE: u32 = 50;
@@ -130,6 +132,9 @@ pub(super) struct DiscordProvider {
     /// Counts uploads, to take channels in turn when equally busy.
     turn: AtomicUsize,
 }
+
+/// Discord's error code for a server with no room for another channel.
+const MAX_CHANNELS_REACHED: u64 = 30013;
 
 struct Listed {
     at: Instant,
@@ -390,6 +395,13 @@ struct Reply {
     body: Vec<u8>,
 }
 
+/// An error Discord answered with.
+#[derive(Deserialize)]
+struct Refused {
+    #[serde(default)]
+    code: u64,
+}
+
 /// A server's channel, as listing them gives it.
 #[derive(Deserialize)]
 struct GuildChannel {
@@ -577,6 +589,15 @@ impl DiscordProvider {
         channels
     }
 
+    /// The channels new Chunks go to: all but those being retired.
+    fn active(&self) -> Vec<Arc<Channel>> {
+        let mut channels = self.channels();
+        if let Some(category) = &self.category {
+            channels.retain(|c| !category.leaving.contains(&c.id));
+        }
+        channels
+    }
+
     /// The text channels in `category`, oldest first.
     fn category_channels(&self, category: &DiscordCategory) -> Result<Vec<String>, ProviderError> {
         let all = self.server_channels(&category.server)?;
@@ -624,21 +645,30 @@ impl DiscordProvider {
         }
         let body = body.to_string();
         let url = format!("{}/guilds/{server}/channels", self.api);
-        let reply = self.api_elsewhere(
-            CREATE_CHANNEL,
+        let reply = Self::send(&self.limits, CREATE_CHANNEL, || {
+            self.agent
+                .post(&url)
+                .header("Authorization", &self.auth)
+                .content_type("application/json")
+                .send(body.as_bytes())
+        })?;
+        if reply.status == 400
+            && Self::json::<Refused>(&reply.body).is_ok_and(|r| r.code == MAX_CHANNELS_REACHED)
+        {
+            return Err(ProviderError::Unavailable(format!(
+                "Discord server {server} has no room for another channel: \
+                 a server holds at most {} (error 30013)",
+                super::DISCORD_MAX_CHANNELS
+            )));
+        }
+        let reply = succeeded(
+            reply,
             &format!("Discord server {server}"),
             &format!(
                 "the bot may not make channels in Discord server {server}: \
                  it needs Manage Channels, and to view channels, send messages, \
                  attach files, read message history and pin messages"
             ),
-            |auth| {
-                self.agent
-                    .post(&url)
-                    .header("Authorization", auth)
-                    .content_type("application/json")
-                    .send(body.as_bytes())
-            },
         )?;
         Ok(Self::json::<GuildChannel>(&reply)?.id)
     }
@@ -848,7 +878,7 @@ impl DiscordProvider {
     /// The channel to post a Chunk on: the one with fewest uploads under
     /// way, taking equals in turn.
     fn quietest(&self) -> Arc<Channel> {
-        let mut channels = self.channels();
+        let mut channels = self.active();
         if channels.is_empty() {
             return self.home.clone();
         }
@@ -934,6 +964,7 @@ pub(super) fn settle_category(
     let category = DiscordCategory {
         server: server.to_owned(),
         id: category,
+        leaving: Vec::new(),
     };
     let mut channels = discord.category_channels(&category)?;
     if channels.is_empty() {
@@ -955,6 +986,82 @@ pub(super) fn settle_category(
     Ok((channels.swap_remove(0), category.id))
 }
 
+/// Puts `channels` channels of `category` in use, `home` among them:
+/// channels being retired are taken back first, oldest first, then new
+/// ones made; or the newest in use but home are marked leaving. Returns
+/// the channels leaving.
+pub(super) fn resize(
+    api: &str,
+    token: &str,
+    home: &str,
+    category: &DiscordCategory,
+    channels: u32,
+) -> Result<Vec<String>, ProviderError> {
+    let discord = DiscordProvider::connect(api, token, home, Some(category.clone()));
+    let all = discord.server_channels(&category.server)?;
+    let mut ids = discord.category_channels(category)?;
+    ids.retain(|id| id != home);
+    let mut leaving: Vec<String> = category
+        .leaving
+        .iter()
+        .filter(|l| ids.contains(l))
+        .cloned()
+        .collect();
+    oldest_first(&mut leaving);
+    // Home, then the others in use, oldest first.
+    let mut in_use: Vec<String> = std::iter::once(home.to_owned())
+        .chain(ids.into_iter().filter(|id| !leaving.contains(id)))
+        .collect();
+    let wanted = channels.max(1) as usize;
+    while in_use.len() < wanted && !leaving.is_empty() {
+        in_use.push(leaving.remove(0));
+    }
+    let mut next = all
+        .iter()
+        .filter_map(|c| c.name.strip_prefix(ZENKUMO)?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    while in_use.len() < wanted {
+        next += 1;
+        in_use.push(discord.create_channel(
+            &category.server,
+            TEXT_CHANNEL,
+            &format!("{ZENKUMO}{next}"),
+            Some(&category.id),
+        )?);
+    }
+    oldest_first(&mut in_use[1..]);
+    leaving.extend(in_use.drain(wanted..));
+    oldest_first(&mut leaving);
+    Ok(leaving)
+}
+
+/// Deletes the channels `ids`, with every message on them. One already
+/// gone is no failure.
+pub(super) fn delete_channels(api: &str, token: &str, ids: &[String]) -> Result<(), ProviderError> {
+    let discord = DiscordProvider::connect(api, token, "", None);
+    for id in ids {
+        let url = format!("{}/channels/{id}", discord.api);
+        let deleted = discord.api_elsewhere(
+            DELETE_CHANNEL,
+            &format!("channel {id}"),
+            &format!("the bot may not delete channel {id}: it needs Manage Channels"),
+            |auth| {
+                discord
+                    .agent
+                    .delete(&url)
+                    .header("Authorization", auth)
+                    .call()
+            },
+        );
+        match deleted {
+            Ok(_) | Err(ProviderError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn succeeded(reply: Reply, missing: &str, forbidden: &str) -> Result<Vec<u8>, ProviderError> {
     Err(match reply.status {
         200..=299 => return Ok(reply.body),
@@ -971,13 +1078,17 @@ fn succeeded(reply: Reply, missing: &str, forbidden: &str) -> Result<Vec<u8>, Pr
 
 impl Provider for DiscordProvider {
     fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
-        if !FOUND_BY_ID.contains(&id) {
+        if !id.starts_with(ZENKUMO) {
             let channel = self.quietest();
             let _uploading = Uploading::begin(&channel);
             let message = self.post(&channel, id, data)?;
             return Ok(Some(self.locator(&channel, message)));
         }
         let home = &self.home;
+        // Catalog Snapshot parts stay home, which is never retired.
+        if !FOUND_BY_ID.contains(&id) {
+            return Ok(Some(Locator(self.post(home, id, data)?)));
+        }
         // Pinned before the old copy goes, so a failure leaves one in place.
         let (old, stale) = self.pins(id)?;
         let message = self.post(home, id, data)?;
@@ -1029,7 +1140,13 @@ impl Provider for DiscordProvider {
 
     /// Two at a time per channel: Discord limits posting per channel.
     fn uploads_at_once(&self) -> usize {
-        2 * self.channels().len()
+        2 * self.active().len()
+    }
+
+    fn channel_count(&self) -> Option<u32> {
+        self.category
+            .as_ref()
+            .map(|_| u32::try_from(self.active().len()).unwrap_or(u32::MAX))
     }
 
     /// The bot's own messages, channel by channel, home first, each newest

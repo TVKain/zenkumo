@@ -23,6 +23,7 @@ pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
+pub use drive::channels::{MoveInProgress, MoveReport};
 pub use drive::in_steps::{
     Prepared, Progress, RemovalInProgress, RepairInProgress, ScrubInProgress, UpkeepTurn,
     UpkeepTurnDone,
@@ -44,6 +45,6 @@ pub use error::{Error, Result};
 pub use home_lock::{LocalWriteLock, ServingLock};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;
-pub use provider::{BotToken, DISCORD_CHANNELS, DiscordCategory, Login};
+pub use provider::{BotToken, DISCORD_CHANNELS, DISCORD_MAX_CHANNELS, DiscordCategory, Login};
 pub use secret::{MIN_SECRET_CHARS, Weakness, weakness};
 pub use size::parse_size;

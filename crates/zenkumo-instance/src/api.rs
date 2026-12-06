@@ -83,6 +83,12 @@ pub enum UpkeepJob {
     Purge {
         account: String,
     },
+    /// Moving a Discord account's Chunks off the channels it stops using,
+    /// before they are deleted (#286).
+    Move {
+        account: String,
+        channels: u32,
+    },
 }
 
 /// Why the Instance refused a request, in words for the user.

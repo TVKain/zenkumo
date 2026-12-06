@@ -603,6 +603,14 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
     let Some(channel) = major.parse::<u64>().ok().filter(text_channel) else {
         return error(404, 10003);
     };
+    if path == format!("/api/channels/{channel}") && *request.method() == Method::Delete {
+        state.channels.remove(&channel);
+        state.messages.retain(|_, m| m.channel != channel);
+        return with_bucket(
+            json(200, &serde_json::json!({ "id": channel.to_string() })),
+            bucket,
+        );
+    }
     let prefix = format!("/api/channels/{channel}/");
     let Some(route) = path.strip_prefix(&prefix) else {
         return error(404, 0);

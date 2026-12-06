@@ -32,6 +32,7 @@ pub fn how_far(upkeep: &zenkumo_instance::Upkeep) -> (String, f32) {
     let (thing, did) = match job {
         UpkeepJob::Scrub | UpkeepJob::Repair => ("Chunk", "checked"),
         UpkeepJob::Drain { .. } => ("Replica", "moved"),
+        UpkeepJob::Move { .. } => ("Chunk", "moved"),
         // A Purge does not know how much is left until it has listed it
         // all, so it says only what it has deleted.
         UpkeepJob::Purge { account } => {

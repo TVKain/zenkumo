@@ -1195,6 +1195,36 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Each Replica on `account_id`, by its Chunk, with where its blob is.
+    pub fn replica_locators_on(&self, account_id: i64) -> Result<Vec<(String, Option<Locator>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT chunk_id, locator FROM replicas WHERE account_id = ?1")?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.map(Locator)))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records that the Replica's blob is now at `locator`, as when it moved
+    /// within its Storage Account. A Replica forgotten meanwhile left its
+    /// blob as garbage: that is then pointed at the new blob, so the new
+    /// one is deleted. Returns whether the Replica is still there.
+    pub fn set_replica_locator(&self, replica: ReplicaRef<'_>, locator: &Locator) -> Result<bool> {
+        let args = params![replica.chunk_id, replica.account_id, locator.0];
+        let moved = self.conn.execute(
+            "UPDATE replicas SET locator = ?3 WHERE chunk_id = ?1 AND account_id = ?2",
+            args,
+        )?;
+        if moved == 0 {
+            self.conn.execute(
+                "UPDATE garbage SET locator = ?3 WHERE blob_id = ?1 AND account_id = ?2",
+                args,
+            )?;
+        }
+        Ok(moved > 0)
+    }
+
     /// Records a new Replica of an existing Chunk, claiming its blob from
     /// garbage.
     pub fn add_replica(&self, replica: ReplicaRef<'_>, size: u64) -> Result<()> {

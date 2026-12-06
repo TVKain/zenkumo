@@ -13,6 +13,13 @@ The bot makes a category named after the account, which only the bot and the ser
 
 If the bot is missing a permission, adding the account says which ones it needs.
 
+## Changing how many channels
+
+Edit the account in the app and change **Channels**, or run `zenkumo account channels <name> <n>`. It is 1 to 500, the most a Discord server holds. Zenkumo never changes it by itself.
+
+- **More channels** are made at once, and new Chunks spread over them.
+- **Fewer channels**: the newest go first, never `zenkumo-1`. They take no new Chunks straight away. Zenkumo then moves the Chunks on them onto the channels left, one at a time, and deletes those channels once nothing of the drive is on them. The command line waits and says what it moved; the app does it in the background. Either way it shows how far it has got, such as "Moving Chunks off 2 channel(s) of discord: 120 of 400 Chunks moved", and carries on after a restart.
+
 ## One channel of your own
 
 Instead of a server, the account can use one channel you made: give its Channel ID in the app, or `--channel <channel ID>` on the command line. The bot then needs no Manage Channels, but uploads are slower.
