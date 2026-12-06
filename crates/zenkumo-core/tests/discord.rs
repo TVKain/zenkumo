@@ -926,3 +926,39 @@ fn three_full_chunks_waiting_go_up_in_one_message() {
     discord.set_latency(std::time::Duration::ZERO);
     assert_eq!(get(&f, "/full-4"), full);
 }
+
+#[test]
+fn uploads_at_once_share_owner_marker_checks() {
+    // Discord answers a channel's pins about once a second, so a check
+    // each would hold uploads to one a second (#295, #296).
+    let (mut f, discord) = with_discord_server(4);
+    discord.set_latency(std::time::Duration::from_millis(100));
+    let files = small_files(8);
+    let uploads: Vec<_> = files
+        .iter()
+        .map(|(path, data)| {
+            let mut put = f.drive.begin_put(path).unwrap();
+            let upload = f.drive.prepare_chunk(&mut put, data.len()).unwrap();
+            (put, upload, data)
+        })
+        .collect();
+    let before = discord.pin_listings();
+
+    let done: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = uploads
+            .into_iter()
+            .map(|(put, upload, data)| (put, scope.spawn(move || upload.run(data))))
+            .collect();
+        running
+            .into_iter()
+            .map(|(put, run)| (put, run.join().unwrap()))
+            .collect()
+    });
+
+    let listings = discord.pin_listings() - before;
+    assert!(listings < 8, "{listings} pin listings for 8 Chunks");
+    for (mut put, uploaded) in done {
+        f.drive.record_chunk(&mut put, uploaded).unwrap();
+        f.drive.finish_put(put).unwrap();
+    }
+}
