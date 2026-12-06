@@ -2,7 +2,7 @@
 //! enforced through each account's Owner Marker: an Instance only ever
 //! writes to accounts whose marker names it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::{Drive, MAX_BLOB_SIZE};
 use crate::catalog::{Catalog, StorageAccountRecord};
@@ -164,10 +164,67 @@ pub(super) struct StorageAccount {
     lost: bool,
     /// `Err` holds why the account's storage could not be reached.
     provider: Result<Arc<dyn Provider>, String>,
+    /// Its Owner Marker checks, shared by the uploads that ask at once.
+    checks: Arc<OwnerChecks>,
+}
+
+/// One account's Owner Marker checks. A check asked for while another is
+/// under way waits for the next one to start and shares it: each upload
+/// still rests on a check begun after it asked, so a takeover stops the
+/// next Chunk, yet uploads at once make one request, not one each. Discord
+/// answers a channel's pins about once a second (#295, #296).
+#[derive(Default)]
+struct OwnerChecks {
+    state: Mutex<CheckState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct CheckState {
+    /// Checks begun so far.
+    begun: u64,
+    running: bool,
+    /// The last check's number, the Instance it was for, and its answer.
+    last: Option<(u64, String, Ownership)>,
+}
+
+impl OwnerChecks {
+    /// What a check of `instance_id`'s ownership begun after this call
+    /// found, running `check` unless one is starting anyway.
+    fn shared(&self, instance_id: &str, check: impl FnOnce() -> Ownership) -> Ownership {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = state.begun;
+        loop {
+            if let Some((number, of, ownership)) = &state.last
+                && *number > asked
+                && of == instance_id
+            {
+                return *ownership;
+            }
+            if !state.running {
+                state.running = true;
+                state.begun += 1;
+                let number = state.begun;
+                drop(state);
+                let ownership = check();
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.running = false;
+                state.last = Some((number, instance_id.to_owned(), ownership));
+                drop(state);
+                self.done.notify_all();
+                return ownership;
+            }
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// Whose Storage Account this is, according to its Owner Marker, unless
 /// it was declared Lost.
+#[derive(Clone, Copy)]
 pub(super) enum Ownership {
     Ours,
     TakenOver,
@@ -208,17 +265,21 @@ impl StorageAccount {
         if self.is_lost() {
             return Ownership::Lost;
         }
-        match self.provider().and_then(owner_marker::read) {
-            Err(_) => Ownership::Unavailable,
-            Ok(owner) if owner.is(instance_id, &self.uid) => Ownership::Ours,
-            // A missing or unreadable marker is treated like another
-            // Instance's: never write to an account we cannot prove is ours.
-            Ok(_) => Ownership::TakenOver,
-        }
+        self.checks.shared(instance_id, || {
+            match self.provider().and_then(owner_marker::read) {
+                Err(_) => Ownership::Unavailable,
+                Ok(owner) if owner.is(instance_id, &self.uid) => Ownership::Ours,
+                // A missing or unreadable marker is treated like another
+                // Instance's: never write to an account we cannot prove is
+                // ours.
+                Ok(_) => Ownership::TakenOver,
+            }
+        })
     }
 
     /// Whether this Instance may write to the account: its Owner Marker
-    /// names us. Reads the marker from the Provider every time.
+    /// names us. Reads the marker from the Provider every time, or shares
+    /// a read begun since with uploads asking at once.
     pub(super) fn is_ours(&self, instance_id: &str) -> bool {
         matches!(self.ownership(instance_id), Ownership::Ours)
     }
@@ -318,6 +379,7 @@ pub(super) fn load(catalog: &Catalog, key: &MasterKey) -> Result<Vec<Arc<Storage
                     reserve: r.reserve,
                 },
                 lost: r.lost,
+                checks: Arc::default(),
                 provider,
             }))
         })
@@ -401,6 +463,7 @@ impl Drive {
             settings,
             lost: false,
             provider: Ok(Arc::from(provider)),
+            checks: Arc::default(),
         }));
         if takeover == Takeover::Purge {
             self.ask_purge(id)?;

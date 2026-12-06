@@ -885,3 +885,129 @@ fn a_shared_message_is_deleted_only_with_its_last_chunk() {
     assert_eq!(chunk_messages(&discord), 0);
     assert_eq!(f.drive.garbage_left().unwrap(), 0);
 }
+
+#[test]
+fn small_files_put_at_once_share_messages_over_a_category() {
+    // Posting is limited across channels, so eight uploads over four
+    // channels still wait and share (#296).
+    let (mut f, discord) = with_discord_server(4);
+    discord.set_latency(std::time::Duration::from_millis(100));
+    let files = small_files(8);
+
+    put_at_once(&mut f, &files);
+
+    let messages = chunk_messages(&discord);
+    assert!(messages < 8, "{messages} messages for 8 files");
+    discord.set_latency(std::time::Duration::ZERO);
+    for (path, data) in &files {
+        assert_eq!(&get(&f, path), data, "{path}");
+    }
+}
+
+#[test]
+fn three_full_chunks_waiting_go_up_in_one_message() {
+    // Two post alone; the three waiting fit one message of 25 MiB (#295).
+    // Slow enough that the three are sealed and waiting even when sealing
+    // is slow, as under coverage.
+    let (mut f, discord) = with_discord_server(4);
+    let full = common::content(2)[..zenkumo_core::CHUNK_SIZE].to_vec();
+    let files: Vec<(String, Vec<u8>)> = (0..5)
+        .map(|i| (format!("/full-{i}"), full.clone()))
+        .collect();
+
+    upload_at_once(
+        &mut f,
+        &files,
+        || discord.set_latency(std::time::Duration::from_millis(1500)),
+        || discord.set_latency(std::time::Duration::ZERO),
+    );
+
+    let most = discord
+        .messages()
+        .iter()
+        .filter(|m| holds_a_chunk(m))
+        .map(|m| m.filenames.len())
+        .max();
+    assert_eq!(most, Some(3), "the most Chunks in a message");
+    assert_eq!(get(&f, "/full-4"), full);
+}
+
+#[test]
+fn uploads_at_once_share_owner_marker_checks() {
+    // Discord answers a channel's pins about once a second, so a check
+    // each would hold uploads to one a second (#295, #296).
+    let (mut f, discord) = with_discord_server(4);
+    let before = std::cell::Cell::new(0);
+    let listings = std::cell::Cell::new(0);
+    upload_at_once(
+        &mut f,
+        &small_files(8),
+        || {
+            discord.set_latency(std::time::Duration::from_millis(100));
+            before.set(discord.pin_listings());
+        },
+        || {
+            listings.set(discord.pin_listings() - before.get());
+            discord.set_latency(std::time::Duration::ZERO);
+        },
+    );
+    let listings = listings.get();
+    assert!(listings < 8, "{listings} pin listings for 8 Chunks");
+}
+
+/// Puts `files` of a Chunk each, uploading their Chunks at once: `begin`
+/// runs once all are prepared, and `uploaded` once all are uploaded, before
+/// the puts finish.
+fn upload_at_once(
+    f: &mut Fixture,
+    files: &[(String, Vec<u8>)],
+    begin: impl FnOnce(),
+    uploaded: impl FnOnce(),
+) {
+    let uploads: Vec<_> = files
+        .iter()
+        .map(|(path, data)| {
+            let mut put = f.drive.begin_put(path).unwrap();
+            let upload = f.drive.prepare_chunk(&mut put, data.len()).unwrap();
+            (put, upload, data)
+        })
+        .collect();
+    begin();
+    let done: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = uploads
+            .into_iter()
+            .map(|(put, upload, data)| (put, scope.spawn(move || upload.run(data))))
+            .collect();
+        running
+            .into_iter()
+            .map(|(put, run)| (put, run.join().unwrap()))
+            .collect()
+    });
+    uploaded();
+    for (mut put, uploaded) in done {
+        f.drive.record_chunk(&mut put, uploaded).unwrap();
+        f.drive.finish_put(put).unwrap();
+    }
+}
+
+#[test]
+fn owner_marker_checks_download_the_marker_once() {
+    // The pins are listed each check, but an unchanged marker's bytes are
+    // kept: a download each check slowed every upload (#296).
+    let (mut f, discord) = with_discord_server(1);
+    let mut downloads = Vec::new();
+    for (path, data) in small_files(3) {
+        let mut put = f.drive.begin_put(&path).unwrap();
+        let upload = f.drive.prepare_chunk(&mut put, data.len()).unwrap();
+        let before = discord.downloads();
+        let uploaded = upload.run(&data);
+        downloads.push(discord.downloads() - before);
+        f.drive.record_chunk(&mut put, uploaded).unwrap();
+        f.drive.finish_put(put).unwrap();
+    }
+    assert_eq!(
+        downloads[1..],
+        [0, 0],
+        "downloads per upload: {downloads:?}"
+    );
+}

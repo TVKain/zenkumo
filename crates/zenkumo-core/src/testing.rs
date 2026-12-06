@@ -74,6 +74,10 @@ struct State {
     link_lifetime: Option<Duration>,
     /// Requests to read one message.
     message_reads: u32,
+    /// Requests to list a channel's pins.
+    pin_listings: u32,
+    /// Downloads by a signed link.
+    downloads: u32,
 }
 
 /// Discord's per-route rate limits: each route, such as posting a message
@@ -234,8 +238,11 @@ impl FakeDiscord {
             let (server, state, hold, base) =
                 (server.clone(), state.clone(), hold.clone(), base.clone());
             std::thread::spawn(move || {
+                // Each on its own thread, as Discord answers requests at
+                // once.
                 for request in server.incoming_requests() {
-                    handle(&state, &hold, &base, request);
+                    let (state, hold, base) = (state.clone(), hold.clone(), base.clone());
+                    std::thread::spawn(move || handle(&state, &hold, &base, request));
                 }
             })
         };
@@ -250,7 +257,7 @@ impl FakeDiscord {
 
     /// Stops answering the `nth` upload from now whose file name starts with
     /// `prefix` (`""` for any), until the returned [`HeldUpload`] is dropped.
-    /// Meanwhile the fake answers nothing else either.
+    /// Other requests are still answered.
     ///
     /// # Panics
     /// If `nth` is 0.
@@ -378,6 +385,19 @@ impl FakeDiscord {
         self.state().message_reads
     }
 
+    /// How many requests listed a channel's pins, as each Owner Marker
+    /// check does.
+    #[must_use]
+    pub fn pin_listings(&self) -> u32 {
+        self.state().pin_listings
+    }
+
+    /// How many blobs were downloaded by a signed link.
+    #[must_use]
+    pub fn downloads(&self) -> u32 {
+        self.state().downloads
+    }
+
     /// Rate limits the next `n` API requests.
     pub fn rate_limit_next(&self, n: u32) {
         self.state().rate_limit_next = n;
@@ -469,8 +489,8 @@ impl FakeDiscord {
         );
     }
 
-    /// Takes `latency` to answer each request. Requests are answered one
-    /// at a time.
+    /// Takes `latency` to answer each request. Requests are answered at
+    /// once, each on its own thread.
     pub fn set_latency(&self, latency: Duration) {
         self.state().latency = latency;
     }
@@ -568,6 +588,7 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     if let Some(link) = path.strip_prefix("/cdn/") {
+        state.downloads += 1;
         return download(state, link);
     }
     if request_header(request, "Authorization") != Some(&format!("Bot {TOKEN}")) {
@@ -625,7 +646,10 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
     let reply = match (method, route.as_slice()) {
         (Method::Post, ["messages"]) => post(state, base, request, body, channel),
         (Method::Get, ["messages"]) => list_messages(state, base, query, channel),
-        (Method::Get, ["messages", "pins"]) => pins(state, base, query, channel),
+        (Method::Get, ["messages", "pins"]) => {
+            state.pin_listings += 1;
+            pins(state, base, query, channel)
+        }
         (Method::Put, ["messages", "pins", _]) if state.deny_pins => error(403, 50013),
         (Method::Delete, ["messages", id]) if state.undeletable == id.parse().ok() => error(500, 0),
         (Method::Put, ["messages", "pins", id]) => pin(state, id, channel),

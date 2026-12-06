@@ -176,17 +176,29 @@ pub fn serve(
             tokio::task::spawn_blocking(move || on_unlocked(&instance, Drive::snapshot_pending))
                 .await
                 .map_err(io::Error::other)?;
-            let limits = zenkumo_core::provider::discord_rate_limits();
-            if limits.rate_limited > 0 || !limits.waited.is_zero() {
-                eprintln!(
-                    "zenkumo: Discord rate limited {} request(s); waited {:.1}s in all",
-                    limits.rate_limited,
-                    limits.waited.as_secs_f64()
-                );
-            }
+            log_rate_limits();
             io::Result::Ok(())
         })?;
     Ok(())
+}
+
+/// Logs how Discord's rate limits held the Instance up, if they did; the
+/// Discord bench reads it (#297).
+fn log_rate_limits() {
+    let limits = zenkumo_core::provider::discord_rate_limits();
+    if limits.rate_limited > 0 || !limits.waited.is_zero() {
+        eprintln!(
+            "zenkumo: Discord rate limited {} request(s); waited {:.1}s in all; \
+             scope user {}, shared {}, global {}, unstated {}; longest asked {:.1}s",
+            limits.rate_limited,
+            limits.waited.as_secs_f64(),
+            limits.scope_user,
+            limits.scope_shared,
+            limits.scope_global,
+            limits.scope_unstated,
+            limits.longest_asked.as_secs_f64()
+        );
+    }
 }
 
 /// What the drive in `home` is at start: none yet, locked, or unlocked
@@ -502,6 +514,9 @@ pub(crate) struct Instance {
 /// four full Chunks, or many small ones, which a Discord account posts
 /// several to a message (#287). Each Chunk counts as a MiB at least. An
 /// upload at the limit reads no more from its client until one is placed.
+/// On Discord 64 put a large file at 19.4 MiB/s rather than 10.4, but 48
+/// already took the Instance about 100 MiB past a small upload's peak
+/// (#295).
 pub(crate) const MIB_IN_FLIGHT: u32 = 32;
 
 pub(crate) enum Phase {
