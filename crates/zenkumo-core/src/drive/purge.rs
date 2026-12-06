@@ -265,10 +265,19 @@ impl Drive {
         let known = self
             .catalog
             .known_blobs(page.blobs.iter().map(|b| b.id.as_str()))?;
+        // Blobs may share a Locator, as Chunks on one Discord message do:
+        // one the Catalog knows keeps the rest there.
+        let kept: HashSet<String> = page
+            .blobs
+            .iter()
+            .filter(|b| known.contains(&b.id))
+            .filter_map(|b| b.at.as_ref().map(|at| at.0.clone()))
+            .collect();
         let (chunks, others): (Vec<ListedBlob>, Vec<ListedBlob>) = page
             .blobs
             .into_iter()
             .filter(|b| !known.contains(&b.id))
+            .filter(|b| b.at.as_ref().is_none_or(|at| !kept.contains(&at.0)))
             .partition(|b| !b.id.starts_with("zenkumo-"));
         if !others.is_empty() {
             // A Catalog Snapshot's parts may be overwritten in place, so

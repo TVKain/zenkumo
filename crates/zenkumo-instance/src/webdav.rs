@@ -14,7 +14,7 @@
 //! Drive is taken to prepare the upload or download and to record it, so a
 //! rename or a listing is answered while Chunks are on their way. A Put
 //! reads its next Chunks while earlier ones are on their way, up to
-//! [`CHUNKS_IN_FLIGHT`](crate::server::CHUNKS_IN_FLIGHT) across the Instance (#262).
+//! [`MIB_IN_FLIGHT`](crate::server::MIB_IN_FLIGHT) across the Instance (#262).
 
 use std::fmt;
 use std::io::{self, SeekFrom};
@@ -31,7 +31,7 @@ use dav_server::fs::{
 use futures_util::{FutureExt, stream};
 use zenkumo_core::{CHUNK_SIZE, Drive, Error, PinnedFile, PutInProgress, Stat};
 
-use crate::server::{Instance, Phase};
+use crate::server::{Instance, MIB_IN_FLIGHT, Phase};
 
 /// The Instance's Virtual Drive, seen as a filesystem.
 #[derive(Clone)]
@@ -493,8 +493,8 @@ impl Drop for Upload {
 struct Pipeline {
     fs: DriveFs,
     put: Arc<Mutex<PutInProgress>>,
-    /// The Chunks on their way, each holding a place among
-    /// [`CHUNKS_IN_FLIGHT`](crate::server::CHUNKS_IN_FLIGHT).
+    /// The Chunks on their way, each holding its MiB among
+    /// [`MIB_IN_FLIGHT`](crate::server::MIB_IN_FLIGHT).
     storing: Vec<tokio::task::JoinHandle<FsResult<()>>>,
 }
 
@@ -509,11 +509,12 @@ impl Pipeline {
     }
 
     /// Sends `chunk` on its way as the Put's next Chunk, once there is a
-    /// place among [`CHUNKS_IN_FLIGHT`](crate::server::CHUNKS_IN_FLIGHT). Fails if an earlier Chunk did.
+    /// place among [`MIB_IN_FLIGHT`]. Fails if an earlier Chunk did.
     async fn store(&mut self, chunk: Vec<u8>) -> FsResult<()> {
         self.check_stored().await?;
+        let mib = u32::try_from(chunk.len().div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
         let permit = Arc::clone(&self.fs.instance.chunks_in_flight)
-            .acquire_owned()
+            .acquire_many_owned(mib.clamp(1, MIB_IN_FLIGHT))
             .await
             .map_err(|_| FsError::GeneralFailure)?;
         let put = Arc::clone(&self.put);
