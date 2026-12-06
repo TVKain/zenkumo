@@ -3,7 +3,7 @@
 //! rate limits on demand, and uploads held unanswered on demand, so a test
 //! can kill the process that made one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -43,9 +43,9 @@ struct State {
     /// The next this many API requests are rate limited.
     rate_limit_next: u32,
     rate_limited: u32,
-    /// Requests left in the current bucket, if buckets are on.
-    bucket: Option<Bucket>,
-    /// Requests made while the bucket was empty.
+    /// Each route's bucket, if buckets are on.
+    buckets: Option<Buckets>,
+    /// Requests made while their bucket was empty.
     ignored_limits: u32,
     pins_page: Option<usize>,
     next_pin: u64,
@@ -59,9 +59,17 @@ struct State {
     latency: Duration,
 }
 
+/// Discord's per-route rate limits: each route, such as posting a message
+/// or reading one, has a bucket of its own.
+struct Buckets {
+    size: u32,
+    /// How long a spent bucket takes to refill.
+    refill: Duration,
+    by_route: HashMap<String, Bucket>,
+}
+
 #[derive(Clone, Copy)]
 struct Bucket {
-    size: u32,
     left: u32,
     refills: Instant,
 }
@@ -261,16 +269,22 @@ impl FakeDiscord {
         self.state().rate_limited
     }
 
-    /// Lets `size` requests through per bucket, announcing when one is
-    /// spent.
+    /// Lets `size` requests through per route's bucket, announcing when
+    /// one is spent.
     ///
-    /// Requests made before a spent bucket refills, or before a 429's
+    /// Requests made before their spent bucket refills, or before a 429's
     /// `retry_after` passes, are counted by [`FakeDiscord::ignored_limits`].
     pub fn use_buckets(&self, size: u32) {
-        self.state().bucket = Some(Bucket {
+        self.use_buckets_refilling(size, Duration::from_millis(50));
+    }
+
+    /// As [`FakeDiscord::use_buckets`], with a spent bucket taking `refill`
+    /// to refill.
+    pub fn use_buckets_refilling(&self, size: u32, refill: Duration) {
+        self.state().buckets = Some(Buckets {
             size,
-            left: size,
-            refills: Instant::now(),
+            refill,
+            by_route: HashMap::new(),
         });
     }
 
@@ -455,7 +469,7 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
             }),
         );
     }
-    let bucket = spend_bucket(state);
+    let bucket = spend_bucket(state, &route_of(request.method(), path));
     if path == "/api/users/@me" {
         return json(200, &serde_json::json!({ "id": BOT }));
     }
@@ -525,31 +539,63 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
         },
         _ => error(404, 0),
     };
+    with_bucket(reply, bucket)
+}
+
+/// Says in `reply`'s headers what is left of the bucket it counted against.
+fn with_bucket(reply: Reply, bucket: Option<(String, Bucket, Duration)>) -> Reply {
     match bucket {
-        Some(b) => reply
+        Some((name, b, reset_after)) => reply
+            .with_header(header("X-RateLimit-Bucket", &name))
             .with_header(header("X-RateLimit-Remaining", &b.left.to_string()))
-            .with_header(header("X-RateLimit-Reset-After", "0.05")),
+            .with_header(header(
+                "X-RateLimit-Reset-After",
+                &reset_after.as_secs_f64().to_string(),
+            )),
         None => reply,
     }
 }
 
-/// Spends one request from the bucket, if buckets are on.
-fn spend_bucket(state: &mut State) -> Option<Bucket> {
-    let mut bucket = state.bucket?;
+/// The route a request counts against: its method and path, with IDs left
+/// out, as `GET /api/channels/:id/messages/:id`.
+fn route_of(method: &Method, path: &str) -> String {
+    let path: Vec<&str> = path
+        .split('/')
+        .map(|part| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                ":id"
+            } else {
+                part
+            }
+        })
+        .collect();
+    format!("{method} {}", path.join("/"))
+}
+
+/// Spends one request from `route`'s bucket, if buckets are on; returns the
+/// bucket's name, what is left, and how long until it refills.
+fn spend_bucket(state: &mut State, route: &str) -> Option<(String, Bucket, Duration)> {
+    let buckets = state.buckets.as_mut()?;
     let now = Instant::now();
+    let bucket = buckets.by_route.entry(route.to_owned()).or_insert(Bucket {
+        left: buckets.size,
+        refills: now,
+    });
     if bucket.left == 0 && now >= bucket.refills {
-        bucket.left = bucket.size;
+        bucket.left = buckets.size;
     }
     if bucket.left == 0 {
         state.ignored_limits += 1;
     } else {
         bucket.left -= 1;
         if bucket.left == 0 {
-            bucket.refills = now + Duration::from_millis(50);
+            bucket.refills = now + buckets.refill;
         }
     }
-    state.bucket = Some(bucket);
-    Some(bucket)
+    let bucket = *bucket;
+    // Discord names a bucket with an opaque hash; any unique string does.
+    let name = hex::encode(route);
+    Some((name, bucket, bucket.refills.saturating_duration_since(now)))
 }
 
 fn find(state: &State, id: &str) -> Option<u64> {
