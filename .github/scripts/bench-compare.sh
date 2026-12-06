@@ -4,7 +4,8 @@
 # Only reports: runners vary too much from run to run to fail on it.
 #
 # Usage: bench-compare.sh RESULTS
-#   RESULTS  this run's bench.json
+#   RESULTS  this run's bench.json, or another job's file of the same kind;
+#            the last run's file of the same name is compared
 # Needs gh (with GH_TOKEN) and jq. GITHUB_RUN_ID is left out of the search.
 set -euo pipefail
 
@@ -16,7 +17,7 @@ prev_run=$(gh run list --workflow bench.yml --branch main --status success --lim
   --json databaseId -q ".[] | select(.databaseId != ${GITHUB_RUN_ID:-0}) | .databaseId" | head -1)
 prev=/dev/null
 if [ -n "$prev_run" ] && gh run download "$prev_run" --pattern 'bench-*' --dir "$prev_dir" 2>/dev/null; then
-  prev=$(find "$prev_dir" -name bench.json | head -1)
+  prev=$(find "$prev_dir" -name "$(basename "$results")" | head -1)
   [ -n "$prev" ] || prev=/dev/null
 fi
 

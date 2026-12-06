@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 mod discord;
 
+pub use discord::{RateLimits, rate_limits as discord_rate_limits};
+
 /// The opaque name of a blob on a Storage Account. For data blobs this is the
 /// Chunk's random ID.
 pub type BlobId = str;

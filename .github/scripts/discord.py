@@ -5,8 +5,13 @@ bot itself posted.
     discord.py wait-day-old CHANNEL   wait until the bot's oldest upload is
                                       over a day old, so its download links
                                       have expired
+    discord.py count CHANNEL          how many of the bot's messages hold a
+                                      Chunk (an attachment not named
+                                      zenkumo-...)
+    discord.py pins CHANNEL           how many messages are pinned
 
-The bot token comes from ZENKUMO_DISCORD_TOKEN.
+The bot token comes from ZENKUMO_DISCORD_TOKEN. ZENKUMO_DISCORD_API, when
+set, points it at a fake Discord instead.
 """
 
 import json
@@ -14,9 +19,10 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-API = "https://discord.com/api/v10"
+API = os.environ.get("ZENKUMO_DISCORD_API") or "https://discord.com/api/v10"
 # Snowflake IDs count milliseconds from 2015-01-01.
 DISCORD_EPOCH_MS = 1420070400000
 # Download links last a day; a little more makes sure they have expired.
@@ -66,6 +72,27 @@ def clear(channel):
     print(f"deleted {len(doomed)} bot messages")
 
 
+def count(channel):
+    print(
+        sum(
+            1
+            for m in bot_messages(channel)
+            if any(not a["filename"].startswith("zenkumo-") for a in m.get("attachments", []))
+        )
+    )
+
+
+def pins(channel):
+    n, before = 0, ""
+    while True:
+        page = call("GET", f"/channels/{channel}/messages/pins?limit=50{before}")
+        n += len(page["items"])
+        if not page.get("has_more") or not page["items"]:
+            break
+        before = "&before=" + urllib.parse.quote(page["items"][-1]["pinned_at"])
+    print(n)
+
+
 def age_seconds(message_id):
     posted_ms = (int(message_id) >> 22) + DISCORD_EPOCH_MS
     return time.time() - posted_ms / 1000
@@ -86,7 +113,7 @@ def wait_day_old(channel):
 
 
 if __name__ == "__main__":
-    commands = {"clear": clear, "wait-day-old": wait_day_old}
+    commands = {"clear": clear, "wait-day-old": wait_day_old, "count": count, "pins": pins}
     if len(sys.argv) != 3 or sys.argv[1] not in commands:
         raise SystemExit(__doc__)
     commands[sys.argv[1]](sys.argv[2])
