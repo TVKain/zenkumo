@@ -511,13 +511,13 @@ pub(crate) struct Instance {
 }
 
 /// MiB of Chunks of Puts on their way at once across the Instance (#262):
-/// six full Chunks, or many small ones, which a Discord account posts
-/// several to a message (#287): enough for its two posts at once of three
-/// full Chunks each (#295). Each Chunk counts as a MiB at least. An
+/// four full Chunks, or many small ones, which a Discord account posts
+/// several to a message (#287). Each Chunk counts as a MiB at least. An
 /// upload at the limit reads no more from its client until one is placed.
-/// On Discord, 32 put a large file at 10.4 MiB/s and 64 at 19.4 MiB/s, but
-/// 64 broke the image's memory bound.
-pub(crate) const MIB_IN_FLIGHT: u32 = 48;
+/// On Discord 64 put a large file at 19.4 MiB/s rather than 10.4, but 48
+/// already took the Instance about 100 MiB past a small upload's peak
+/// (#295).
+pub(crate) const MIB_IN_FLIGHT: u32 = 32;
 
 pub(crate) enum Phase {
     /// No drive yet: the Owner's first sign-in creates it (ADR 0014).

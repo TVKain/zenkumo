@@ -92,40 +92,41 @@ The same, on the real bot. **Before** is [`v1.6.0`](https://github.com/TVKain/ze
 
 | | Before | First cut | After |
 |---|---:|---:|---:|
-| Put, large file | 5.99 MiB/s | 9.26 MiB/s | 19.39 MiB/s |
-| Get, large file | 7.17 MiB/s | 14.81 MiB/s | 19.77 MiB/s |
-| Get, time to first byte | 928 ms | 594 ms | 336 ms |
+| Put, large file | 5.99 MiB/s | 9.26 MiB/s | 10.40 MiB/s |
+| Get, large file | 7.17 MiB/s | 14.81 MiB/s | 14.85 MiB/s |
+| Get, time to first byte | 928 ms | 594 ms | 478 ms |
 | Rename during the upload | 2 ms | 2 ms | 2 ms |
 | Folder listing during the upload | 1 ms | 1 ms | 1 ms |
-| Small download during the upload | 2881 ms | 200 ms | 64 ms |
-| Messages for the large file's Chunks | | | 16 |
+| Small download during the upload | 2881 ms | 200 ms | 210 ms |
+| Messages for the large file's Chunks | | | 26 |
 | Delete large file, until the Instance answers | 0.00 s | 0.00 s | 0.00 s |
-| Delete large file, until its Chunks are gone | 36.13 s | 15.74 s | 6.60 s |
-| Put, large file, Replication Factor 2 | 4.85 MiB/s | 9.51 MiB/s | 13.77 MiB/s |
-| Get, large file, Replication Factor 2 | 6.60 MiB/s | 14.20 MiB/s | 12.76 MiB/s |
-| Put, 200 small files one after another | 213.75 s | 177.13 s | 176.54 s |
-| Put, 200 small files eight at a time | | 172.11 s | 75.38 s |
-| Messages for 200 small files eight at a time | | 200 | 98 |
-| Catalog Snapshot, 200 files | 3.41 s | 2.84 s | 2.82 s |
-| Restore, 200 files | 8.20 s | 7.47 s | 11.61 s |
+| Delete large file, until its Chunks are gone | 36.13 s | 15.74 s | 7.96 s |
+| Put, large file, Replication Factor 2 | 4.85 MiB/s | 9.51 MiB/s | 8.87 MiB/s |
+| Get, large file, Replication Factor 2 | 6.60 MiB/s | 14.20 MiB/s | 13.04 MiB/s |
+| Put, 200 small files one after another | 213.75 s | 177.13 s | 174.79 s |
+| Put, 200 small files eight at a time | | 172.11 s | 74.41 s |
+| Messages for 200 small files eight at a time | | 200 | 101 |
+| Catalog Snapshot, 200 files | 3.41 s | 2.84 s | 3.38 s |
+| Restore, 200 files | 8.20 s | 7.47 s | 11.57 s |
 | Pins left in the channel | 2 | 2 | 2 |
-| Requests rate limited (429) | 5 | 75 | 1 |
-| Waited for rate limits | 100.4 s | 1194.0 s | 103.2 s |
+| Requests rate limited (429) | 5 | 75 | 0 |
+| Waited for rate limits | 100.4 s | 1194.0 s | 74.2 s |
 
 Against the targets of #288:
 
 | Measure | Target | After | |
 |---|---|---:|---|
-| Small download during the upload | ≤ 2.5 s | 0.06 s | met |
-| Get, large file | ≥ 10 MiB/s | 19.77 MiB/s | met |
-| Put, large file, 4 channels | ≥ 12 MiB/s | 19.39 MiB/s | met |
-| Put, 200 small files eight at a time | ≤ 60 s | 75.38 s | missed |
-| Waited for rate limits | ≤ 45 s | 103.2 s | missed |
+| Small download during the upload | ≤ 2.5 s | 0.21 s | met |
+| Get, large file | ≥ 10 MiB/s | 14.85 MiB/s | met |
+| Put, large file, 4 channels | ≥ 12 MiB/s | 10.40 MiB/s | missed |
+| Put, 200 small files eight at a time | ≤ 60 s | 74.41 s | missed |
+| Waited for rate limits | ≤ 45 s | 74.2 s | missed |
 
 What it shows:
 
-- **The limit was the Owner Marker check, not posting.** Every Chunk listed the home channel's pins and downloaded the marker before it went up, and Discord answers a channel's pins about once a second: the first cut put about a Chunk a second however its posts were packed, with 91 requests rate limited. Writes waiting together now share one check, and the marker is downloaded only when its pin changes. Rate limiting fell to one request.
+- **The limit was the Owner Marker check, not posting.** Every Chunk listed the home channel's pins and downloaded the marker before it went up, and Discord answers a channel's pins about once a second: the first cut put about a Chunk a second however its posts were packed, with 75 requests rate limited. Writes waiting together now share one check, and the marker is downloaded only when its pin changes. No request was rate limited.
 - **Posting more at once does not help.** Four posts at once per Storage Account instead of two put the 200 small files in 74 s in 145 messages, against 75 s in 98, and halved the Replication Factor 2 put. Small files are held by something per file other than posting.
+- **The large put is held by memory.** With 64 MiB of Chunks in flight instead of 32 it went at 19.4 MiB/s, but that took the Instance about 100 MiB past a small upload's peak, so 32 stays.
 - **A small file one after another still takes about 0.9 s**: a pins listing, a post, and its round trips.
 - **Waiting for rate limits is summed over every request waiting at once**, so it can exceed the run's length. Faster puts meet the buckets Discord reports more often.
 
