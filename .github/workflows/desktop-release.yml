@@ -73,7 +73,7 @@ jobs:
         run: cargo build --release --locked
       - name: Bundle
         run: echo "BUNDLE=$(.github/scripts/desktop-bundle.sh ${{ matrix.os }} "$VERSION")" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: zenkumo-desktop-${{ matrix.os }}
           path: dist/${{ env.BUNDLE }}
@@ -116,7 +116,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/zenkumo-desktop/Cargo.toml | head -1)
           .github/scripts/desktop-bundle-check.sh bundle/* "$version"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux' && always()
         with:
           name: desktop-bundle-screenshot
