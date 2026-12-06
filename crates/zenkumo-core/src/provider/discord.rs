@@ -12,6 +12,7 @@
 //! permissions anyway: writing the Owner Marker reads the pins, posts and
 //! pins.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,31 @@ const ZENKUMO: &str = "zenkumo-";
 
 /// Rate-limited this many times in a row, a request gives up.
 const MAX_RATE_LIMITED: u32 = 5;
+
+/// Requests Discord answered 429, in this process.
+static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds spent waiting out rate limits, announced or answered, in
+/// this process.
+static WAITED_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// How Discord's rate limits held up every Discord Storage Account in this
+/// process so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RateLimits {
+    /// Requests Discord answered 429 Too Many Requests.
+    pub rate_limited: u64,
+    /// Time spent waiting before sending, for a 429 or a spent bucket.
+    pub waited: Duration,
+}
+
+/// See [`RateLimits`].
+#[must_use]
+pub fn rate_limits() -> RateLimits {
+    RateLimits {
+        rate_limited: RATE_LIMITED.load(Ordering::Relaxed),
+        waited: Duration::from_micros(WAITED_MICROS.load(Ordering::Relaxed)),
+    }
+}
 
 /// A rate limit asking for a longer wait than this fails the request
 /// instead.
@@ -175,6 +201,7 @@ impl DiscordProvider {
                 return Ok(Reply { status, body });
             }
             rate_limited += 1;
+            RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
             if rate_limited >= MAX_RATE_LIMITED {
                 return Err(ProviderError::Unavailable(
                     "Discord keeps rate limiting Zenkumo; try again later".into(),
@@ -417,6 +444,10 @@ fn wait(how_long: Duration) -> Result<(), ProviderError> {
             "Discord asks Zenkumo to wait {}s; try again later",
             how_long.as_secs()
         )));
+    }
+    if !how_long.is_zero() {
+        let micros = u64::try_from(how_long.as_micros()).unwrap_or(u64::MAX);
+        WAITED_MICROS.fetch_add(micros, Ordering::Relaxed);
     }
     std::thread::sleep(how_long);
     Ok(())
