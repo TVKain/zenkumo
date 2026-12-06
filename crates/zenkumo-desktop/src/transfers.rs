@@ -528,9 +528,9 @@ const WINDOW: Duration = Duration::from_secs(30);
 /// How fast a transfer goes, as far as its samples tell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Speed {
-    /// Nothing has moved yet, for less than [`WINDOW`].
+    /// Nothing has moved yet, for less than 30 seconds.
     WorkingOut,
-    /// Nothing has moved for [`WINDOW`].
+    /// Nothing has moved for 30 seconds.
     Stalled,
     /// Bytes a second.
     Moving(f64),
