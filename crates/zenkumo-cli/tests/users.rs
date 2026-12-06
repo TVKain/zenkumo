@@ -123,6 +123,50 @@ fn without_a_sign_in_the_cli_says_to_log_in() {
 }
 
 #[test]
+fn with_no_keychain_the_sign_in_is_kept_in_a_file_only_the_user_can_read() {
+    let tmp = TempDir::new().unwrap();
+    let (instance, _) = served(&tmp);
+    let file = tmp.path().join("sign-ins.json");
+
+    let said = stdout(
+        not_signed_in(&tmp, &instance.url)
+            .args(["login", "--user", OWNER, "--machine", "server"])
+            .env("ZENKUMO_PASSWORD", OWNER_PASSWORD),
+    );
+    assert!(said.contains("readable only by you"), "{said}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let listed = stdout(not_signed_in(&tmp, &instance.url).args(["sign-in", "list"]));
+    assert!(listed.contains("server"), "{listed}");
+
+    stdout(not_signed_in(&tmp, &instance.url).arg("logout"));
+    assert!(!file.exists(), "the file goes with its last Sign-in");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_ins_file_others_can_read_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (instance, _) = served(&tmp);
+    stdout(
+        not_signed_in(&tmp, &instance.url)
+            .args(["login", "--user", OWNER])
+            .env("ZENKUMO_PASSWORD", OWNER_PASSWORD),
+    );
+    let file = tmp.path().join("sign-ins.json");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let said = stderr_of_failure(not_signed_in(&tmp, &instance.url).args(["sign-in", "list"]));
+
+    assert!(said.contains("chmod 600"), "{said}");
+}
+
+#[test]
 fn an_admin_adds_and_removes_users_but_nothing_they_do_reaches_the_owner() {
     let tmp = TempDir::new().unwrap();
     let (instance, owner) = served(&tmp);

@@ -606,9 +606,10 @@ fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<(
         Command::Login(args) => return sign_in(url, allow_plain_http, args, None),
         _ => {}
     }
-    let Some(token) = std::env::var(TOKEN_ENV)
-        .ok()
-        .or_else(|| keychain::kept(url))
+    let Some(token) = std::env::var(TOKEN_ENV).ok().map_or_else(
+        || keychain::kept(url).map_err(anyhow::Error::msg),
+        |t| Ok(Some(t)),
+    )?
     else {
         bail!(
             "this machine isn't signed in to {url}: sign in with `zenkumo login`, or set {TOKEN_ENV}"
@@ -806,14 +807,23 @@ fn sign_in(
         println!("{}", secret.expose());
         return Ok(());
     }
-    if let Err(why) = keychain::keep(url, secret.expose()) {
-        // A Sign-in this machine can't keep is ended at once.
-        let _ = Client::new(url, secret, allow_plain_http).and_then(|c| {
-            let this = c.sign_ins()?.this_sign_in;
-            c.sign_out(&this)
-        });
-        bail!(
-            "this machine has no keychain to keep the Sign-in in ({why}); sign in with --print-token and give the secret in {TOKEN_ENV}"
+    let kept = match keychain::keep(url, secret.expose()) {
+        Ok(kept) => kept,
+        Err(why) => {
+            // A Sign-in this machine can't keep is ended at once.
+            let _ = Client::new(url, secret, allow_plain_http).and_then(|c| {
+                let this = c.sign_ins()?.this_sign_in;
+                c.sign_out(&this)
+            });
+            bail!(
+                "this machine could not keep the Sign-in: {why}; sign in with --print-token and give the secret in {TOKEN_ENV}"
+            );
+        }
+    };
+    if let keychain::Kept::InFile(path) = kept {
+        println!(
+            "No keychain on this machine: the Sign-in is kept in {}, readable only by you.",
+            path.display()
         );
     }
     let made = if setup.is_some() {

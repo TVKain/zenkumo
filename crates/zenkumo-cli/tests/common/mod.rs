@@ -165,12 +165,15 @@ pub fn signed_in(tmp: &TempDir, url: &str, secret: &str, passphrase: &str) -> Co
 }
 
 /// The CLI on a machine that has not signed in: `ZENKUMO_INSTANCE` is
-/// set, but no `ZENKUMO_TOKEN`.
+/// set, but no `ZENKUMO_TOKEN`, and Sign-ins are kept in a file of the
+/// test's own.
 pub fn not_signed_in(tmp: &TempDir, url: &str) -> Command {
     let mut cmd = zenkumo();
     cmd.env("ZENKUMO_HOME", tmp.path().join("no-home-here"))
         .env("ZENKUMO_INSTANCE", url)
         .env_remove("ZENKUMO_TOKEN")
+        // Never this computer's keychain, nor its own file.
+        .env("ZENKUMO_SIGN_INS_FILE", tmp.path().join("sign-ins.json"))
         .env("ZENKUMO_PASSPHRASE", "pw for the tests")
         .current_dir(tmp.path());
     cmd

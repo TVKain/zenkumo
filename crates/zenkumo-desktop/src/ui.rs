@@ -937,10 +937,16 @@ impl InstanceView {
         }
         card = card.child(Self::plain_http_choice(form, cx));
         if let Some(why) = &self.remembered.no_keychain {
-            card = card.child(muted(
-                format!("This computer has no keychain to keep its Sign-in in ({why}), so you will sign in again at each launch."),
-                cx,
-            ));
+            let notice = match &self.remembered.secrets_file {
+                Some(path) => format!(
+                    "This computer has no keychain ({why}), so its Sign-in is kept in {}, readable only by you.",
+                    path.display()
+                ),
+                None => format!(
+                    "This computer has no keychain to keep its Sign-in in ({why}), so you will sign in again at each launch."
+                ),
+            };
+            card = card.child(muted(notice, cx));
         }
         card = card.child(
             button("sign-in")
