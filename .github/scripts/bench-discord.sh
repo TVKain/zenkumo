@@ -345,5 +345,14 @@ read -r limited waited < <(sed -n 's/.*Discord rate limited \([0-9]*\) request(s
   "$work/all-serve.log" | awk '{ n += $1; s += $2 } END { printf "%d %.1f\n", n, s }')
 record "rate limited (429)" "$limited" requests
 record "waited for rate limits" "$waited" s
+# Which limits they were, by the scope Discord gave (#297).
+for scope in user shared global unstated; do
+  n=$(sed -n "s/.*Discord rate limited.* $scope \([0-9]*\)[,;].*/\1/p" "$work/all-serve.log" |
+    awk '{ n += $1 } END { printf "%d\n", n }')
+  record "429s of scope $scope" "$n" requests
+done
+longest=$(sed -n 's/.*longest asked \([0-9.]*\)s.*/\1/p' "$work/all-serve.log" |
+  awk 'BEGIN { m = 0 } $1 > m { m = $1 } END { printf "%.1f\n", m }')
+record "longest wait a 429 asked for" "$longest" s
 
 echo "Discord bench passed"

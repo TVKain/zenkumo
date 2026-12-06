@@ -234,8 +234,11 @@ impl FakeDiscord {
             let (server, state, hold, base) =
                 (server.clone(), state.clone(), hold.clone(), base.clone());
             std::thread::spawn(move || {
+                // Each on its own thread, as Discord answers requests at
+                // once.
                 for request in server.incoming_requests() {
-                    handle(&state, &hold, &base, request);
+                    let (state, hold, base) = (state.clone(), hold.clone(), base.clone());
+                    std::thread::spawn(move || handle(&state, &hold, &base, request));
                 }
             })
         };
@@ -469,8 +472,8 @@ impl FakeDiscord {
         );
     }
 
-    /// Takes `latency` to answer each request. Requests are answered one
-    /// at a time.
+    /// Takes `latency` to answer each request. Requests are answered at
+    /// once, each on its own thread.
     pub fn set_latency(&self, latency: Duration) {
         self.state().latency = latency;
     }

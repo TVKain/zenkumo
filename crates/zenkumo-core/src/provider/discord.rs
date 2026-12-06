@@ -56,6 +56,13 @@ static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 /// Microseconds spent waiting out rate limits, announced or answered, in
 /// this process.
 static WAITED_MICROS: AtomicU64 = AtomicU64::new(0);
+// The 429s by the scope Discord gave, its `X-RateLimit-Scope`.
+static SCOPE_USER: AtomicU64 = AtomicU64::new(0);
+static SCOPE_SHARED: AtomicU64 = AtomicU64::new(0);
+static SCOPE_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static SCOPE_UNSTATED: AtomicU64 = AtomicU64::new(0);
+/// The longest wait a 429 asked for, in microseconds.
+static LONGEST_ASKED_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// How Discord's rate limits held up every Discord Storage Account in this
 /// process so far.
@@ -63,8 +70,20 @@ static WAITED_MICROS: AtomicU64 = AtomicU64::new(0);
 pub struct RateLimits {
     /// Requests Discord answered 429 Too Many Requests.
     pub rate_limited: u64,
-    /// Time spent waiting before sending, for a 429 or a spent bucket.
+    /// Time spent waiting before sending, for a 429 or a spent bucket,
+    /// summed over the requests that waited at once.
     pub waited: Duration,
+    /// The 429s Discord said were of the bot's own limit on the route
+    /// (`X-RateLimit-Scope: user`).
+    pub scope_user: u64,
+    /// The 429s of a limit shared with others on the resource (`shared`).
+    pub scope_shared: u64,
+    /// The 429s of the bot's global limit (`global`).
+    pub scope_global: u64,
+    /// The 429s Discord gave no scope for.
+    pub scope_unstated: u64,
+    /// The longest wait a 429 asked for.
+    pub longest_asked: Duration,
 }
 
 /// See [`RateLimits`].
@@ -73,6 +92,11 @@ pub fn rate_limits() -> RateLimits {
     RateLimits {
         rate_limited: RATE_LIMITED.load(Ordering::Relaxed),
         waited: Duration::from_micros(WAITED_MICROS.load(Ordering::Relaxed)),
+        scope_user: SCOPE_USER.load(Ordering::Relaxed),
+        scope_shared: SCOPE_SHARED.load(Ordering::Relaxed),
+        scope_global: SCOPE_GLOBAL.load(Ordering::Relaxed),
+        scope_unstated: SCOPE_UNSTATED.load(Ordering::Relaxed),
+        longest_asked: Duration::from_micros(LONGEST_ASKED_MICROS.load(Ordering::Relaxed)),
     }
 }
 
@@ -135,6 +159,13 @@ pub(super) struct DiscordProvider {
     /// The rate limits of requests on no channel: downloads, the bot, the
     /// server.
     limits: Mutex<Limits>,
+    /// The rate limits Discord applies to posting on any of the account's
+    /// channels, as learned from its 429s (#297).
+    posts: Mutex<Limits>,
+    /// Chunks waiting to post, and how many posts are under way.
+    queue: Mutex<Queue>,
+    /// A post of Chunks ended.
+    posted: Condvar,
     /// The signed download links seen and not yet near expiry.
     links: Mutex<Links>,
     /// Counts uploads, to take channels in turn when equally busy.
@@ -157,17 +188,15 @@ struct Channel {
     /// Discord's rate limits on it, as met so far: Discord limits each
     /// channel apart.
     limits: Mutex<Limits>,
-    /// Uploads to it under way, posting or waiting to.
+    /// Posts of Chunks on it under way.
     uploading: AtomicUsize,
-    /// Chunks waiting to post on it, and how many posts are under way.
-    queue: Mutex<Queue>,
-    /// A post on it ended.
-    posted: Condvar,
 }
 
-/// Posts under way on a channel at once. Discord answers each post in
-/// well under a second but lets a channel have about one a second, so two
-/// keep it busy; Chunks arriving meanwhile wait and go up together.
+/// Posts of Chunks under way at once on an account, over all its channels.
+/// Discord lets a bot post only about one message a second, however many
+/// channels it spreads them over (#295, #296): so two keep it busy, and
+/// Chunks arriving meanwhile wait and go up together, as many to a message
+/// as fit.
 const POSTS_AT_ONCE: usize = 2;
 /// The most attachments on a message: Discord's limit (error 30015).
 const MAX_ATTACHMENTS: usize = 10;
@@ -175,16 +204,19 @@ const MAX_ATTACHMENTS: usize = 10;
 /// up to 25 MiB, and the rest of the request is well under the margin.
 const MAX_MESSAGE: usize = 25 * 1024 * 1024 - 64 * 1024;
 
-/// The Chunks waiting to post on a channel, each by its ticket.
+/// The Chunks waiting to post on an account, each by its ticket.
 #[derive(Default)]
 struct Queue {
     posting: usize,
     next_ticket: u64,
     waiting: VecDeque<Waiting>,
-    /// What became of the Chunks posted along with another's, until
-    /// their uploads take it.
-    posted: HashMap<u64, Result<String, ProviderError>>,
+    /// Where the Chunks posted along with another's went, until their
+    /// uploads take it.
+    posted: HashMap<u64, Result<Posted, ProviderError>>,
 }
+
+/// The channel and message a Chunk was posted in.
+type Posted = (Arc<Channel>, String);
 
 struct Waiting {
     ticket: u64,
@@ -220,8 +252,6 @@ impl Channel {
             url: format!("{api}/channels/{id}"),
             limits: Mutex::default(),
             uploading: AtomicUsize::new(0),
-            queue: Mutex::default(),
-            posted: Condvar::new(),
         }
     }
 
@@ -503,6 +533,9 @@ impl DiscordProvider {
             category,
             listed: Mutex::default(),
             limits: Mutex::default(),
+            posts: Mutex::default(),
+            queue: Mutex::default(),
+            posted: Condvar::new(),
             links: Mutex::default(),
             turn: AtomicUsize::new(0),
         }
@@ -515,13 +548,16 @@ impl DiscordProvider {
     /// Sends a request on `route`, waiting out the rate `limits` it counts
     /// against.
     fn send(
-        limits: &Mutex<Limits>,
+        limits: &[&Mutex<Limits>],
         route: &'static str,
         request: impl Fn() -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Reply, ProviderError> {
         let mut rate_limited = 0;
         loop {
-            let blocked_until = lock(limits).blocked_until(route);
+            let blocked_until = limits
+                .iter()
+                .filter_map(|l| lock(l).blocked_until(route))
+                .max();
             if let Some(until) = blocked_until {
                 wait(until.saturating_duration_since(Instant::now()))?;
             }
@@ -538,11 +574,12 @@ impl DiscordProvider {
             let global = text("x-ratelimit-global").is_some_and(|g| g == "true");
             let spent = number("x-ratelimit-remaining") == Some(0.0);
             let reset_after = number("x-ratelimit-reset-after");
-            {
-                let mut limits = lock(limits);
-                limits.learn(route, text("x-ratelimit-bucket"));
+            let scope = text("x-ratelimit-scope");
+            if let Some(own) = limits.first() {
+                let mut own = lock(own);
+                own.learn(route, text("x-ratelimit-bucket"));
                 if spent && let Some(reset_after) = reset_after {
-                    limits.block(route, Instant::now() + seconds(reset_after), false);
+                    own.block(route, Instant::now() + seconds(reset_after), false);
                 }
             }
             let status = response.status().as_u16();
@@ -557,6 +594,13 @@ impl DiscordProvider {
             }
             rate_limited += 1;
             RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+            match scope.as_deref() {
+                Some("user") => &SCOPE_USER,
+                Some("shared") => &SCOPE_SHARED,
+                Some("global") => &SCOPE_GLOBAL,
+                _ => &SCOPE_UNSTATED,
+            }
+            .fetch_add(1, Ordering::Relaxed);
             if rate_limited >= MAX_RATE_LIMITED {
                 return Err(ProviderError::Unavailable(
                     "Discord keeps rate limiting Zenkumo; try again later".into(),
@@ -565,7 +609,13 @@ impl DiscordProvider {
             let said = serde_json::from_slice::<RateLimited>(&body).ok();
             let global = global || said.as_ref().is_some_and(|r| r.global);
             let retry_after = said.map(|r| r.retry_after).or(retry_after).unwrap_or(1.0);
-            lock(limits).block(route, Instant::now() + seconds(retry_after), global);
+            let micros = u64::try_from(seconds(retry_after).as_micros()).unwrap_or(u64::MAX);
+            LONGEST_ASKED_MICROS.fetch_max(micros, Ordering::Relaxed);
+            // Each limit it is sent under holds back the route: a 429 can
+            // come of a limit wider than the channel's own.
+            for l in limits {
+                lock(l).block(route, Instant::now() + seconds(retry_after), global);
+            }
         }
     }
 
@@ -578,7 +628,14 @@ impl DiscordProvider {
         missing: &str,
         request: impl Fn(&str) -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Vec<u8>, ProviderError> {
-        let reply = Self::send(&channel.limits, route, || request(&self.auth))?;
+        let posts = [&channel.limits, &self.posts];
+        // Discord limits a bot's posts across channels too.
+        let limits = if route == POST_MESSAGE {
+            &posts[..]
+        } else {
+            &posts[..1]
+        };
+        let reply = Self::send(limits, route, || request(&self.auth))?;
         succeeded(reply, missing, &channel.forbidden())
     }
 
@@ -609,7 +666,7 @@ impl DiscordProvider {
         forbidden: &str,
         request: impl Fn(&str) -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Vec<u8>, ProviderError> {
-        let reply = Self::send(&self.limits, route, || request(&self.auth))?;
+        let reply = Self::send(&[&self.limits], route, || request(&self.auth))?;
         succeeded(reply, missing, forbidden)
     }
 
@@ -707,7 +764,7 @@ impl DiscordProvider {
         }
         let body = body.to_string();
         let url = format!("{}/guilds/{server}/channels", self.api);
-        let reply = Self::send(&self.limits, CREATE_CHANNEL, || {
+        let reply = Self::send(&[&self.limits], CREATE_CHANNEL, || {
             self.agent
                 .post(&url)
                 .header("Authorization", &self.auth)
@@ -908,7 +965,7 @@ impl DiscordProvider {
 
     /// Downloads by a signed `link`, which takes no token.
     fn download(&self, link: &str) -> Result<Reply, ProviderError> {
-        Self::send(&self.limits, DOWNLOAD, || self.agent.get(link).call())
+        Self::send(&[&self.limits], DOWNLOAD, || self.agent.get(link).call())
     }
 
     /// The bot's user ID.
@@ -948,22 +1005,15 @@ impl DiscordProvider {
         Ok(found)
     }
 
-    /// Posts Chunk `id` on `channel`: at once, along with any Chunks
-    /// waiting there, if fewer than [`POSTS_AT_ONCE`] posts are under way;
-    /// otherwise it waits, to go up with the next post. Returns the message
-    /// ID.
-    fn post_chunk(
-        &self,
-        channel: &Channel,
-        id: &BlobId,
-        data: &[u8],
-    ) -> Result<String, ProviderError> {
-        let mut queue = lock(&channel.queue);
+    /// Posts Chunk `id`: at once, along with any Chunks waiting, if fewer
+    /// than [`POSTS_AT_ONCE`] posts are under way; otherwise it waits, to
+    /// go up with the next post. Returns where it went.
+    fn post_chunk(&self, id: &BlobId, data: &[u8]) -> Result<Posted, ProviderError> {
+        let mut queue = lock(&self.queue);
         if queue.posting < POSTS_AT_ONCE {
             queue.posting += 1;
-            let others = queue.take_fitting(data.len());
             drop(queue);
-            return self.post_together(channel, (id, data), others);
+            return self.post_together((id, data));
         }
         let ticket = queue.next_ticket;
         queue.next_ticket += 1;
@@ -973,7 +1023,7 @@ impl DiscordProvider {
             data: data.to_vec(),
         });
         loop {
-            queue = channel
+            queue = self
                 .posted
                 .wait(queue)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -985,35 +1035,41 @@ impl DiscordProvider {
             {
                 let mine = queue.waiting.remove(at).expect("found");
                 queue.posting += 1;
-                let others = queue.take_fitting(mine.data.len());
                 drop(queue);
-                return self.post_together(channel, (id, &mine.data), others);
+                return self.post_together((id, &mine.data));
             }
         }
     }
 
-    /// Posts `first` and `others` as one message on `channel`, ends the
-    /// post, and tells the others what became of it.
-    fn post_together(
-        &self,
-        channel: &Channel,
-        first: (&BlobId, &[u8]),
-        others: Vec<Waiting>,
-    ) -> Result<String, ProviderError> {
-        let mut files = vec![first];
-        files.extend(others.iter().map(|w| (w.id.as_str(), &w.data[..])));
-        let posted = self.post_files(channel, &files);
-        let mut queue = lock(&channel.queue);
+    /// Posts `first`, with the Chunks waiting that fit beside it, as one
+    /// message on the quietest channel; ends the post, and tells the others
+    /// where they went. A rate limit on posting is waited out first, so
+    /// the Chunks arriving meanwhile go up too.
+    fn post_together(&self, first: (&BlobId, &[u8])) -> Result<Posted, ProviderError> {
+        let held = lock(&self.posts).blocked_until(POST_MESSAGE);
+        let waited = held.map_or(Ok(()), |until| {
+            wait(until.saturating_duration_since(Instant::now()))
+        });
+        let others = lock(&self.queue).take_fitting(first.1.len());
+        let posted = waited.and_then(|()| {
+            let channel = self.quietest();
+            let _uploading = Uploading::begin(&channel);
+            let mut files = vec![first];
+            files.extend(others.iter().map(|w| (w.id.as_str(), &w.data[..])));
+            let message = self.post_files(&channel, &files)?;
+            Ok((channel.clone(), message))
+        });
+        let mut queue = lock(&self.queue);
         queue.posting -= 1;
         for other in others {
             let theirs = match &posted {
-                Ok(message) => Ok(message.clone()),
+                Ok(posted) => Ok(posted.clone()),
                 Err(e) => Err(e.again()),
             };
             queue.posted.insert(other.ticket, theirs);
         }
         drop(queue);
-        channel.posted.notify_all();
+        self.posted.notify_all();
         posted
     }
 
@@ -1221,9 +1277,7 @@ fn succeeded(reply: Reply, missing: &str, forbidden: &str) -> Result<Vec<u8>, Pr
 impl Provider for DiscordProvider {
     fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
         if !id.starts_with(ZENKUMO) {
-            let channel = self.quietest();
-            let _uploading = Uploading::begin(&channel);
-            let message = self.post_chunk(&channel, id, data)?;
+            let (channel, message) = self.post_chunk(id, data)?;
             return Ok(Some(self.locator(&channel, message)));
         }
         let home = &self.home;
@@ -1280,10 +1334,10 @@ impl Provider for DiscordProvider {
         Ok(None)
     }
 
-    /// Per channel, the posts under way and a message's worth waiting to
-    /// go up together next.
+    /// A message's worth for each post under way, and another waiting to
+    /// go up next.
     fn uploads_at_once(&self) -> usize {
-        (POSTS_AT_ONCE + MAX_ATTACHMENTS) * self.active().len()
+        (POSTS_AT_ONCE + 1) * MAX_ATTACHMENTS
     }
 
     fn shares_locators(&self) -> bool {

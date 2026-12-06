@@ -885,3 +885,44 @@ fn a_shared_message_is_deleted_only_with_its_last_chunk() {
     assert_eq!(chunk_messages(&discord), 0);
     assert_eq!(f.drive.garbage_left().unwrap(), 0);
 }
+
+#[test]
+fn small_files_put_at_once_share_messages_over_a_category() {
+    // Posting is limited across channels, so eight uploads over four
+    // channels still wait and share (#296).
+    let (mut f, discord) = with_discord_server(4);
+    discord.set_latency(std::time::Duration::from_millis(100));
+    let files = small_files(8);
+
+    put_at_once(&mut f, &files);
+
+    let messages = chunk_messages(&discord);
+    assert!(messages < 8, "{messages} messages for 8 files");
+    discord.set_latency(std::time::Duration::ZERO);
+    for (path, data) in &files {
+        assert_eq!(&get(&f, path), data, "{path}");
+    }
+}
+
+#[test]
+fn three_full_chunks_waiting_go_up_in_one_message() {
+    // Two post alone; the three waiting fit one message of 25 MiB (#295).
+    let (mut f, discord) = with_discord_server(4);
+    discord.set_latency(std::time::Duration::from_millis(300));
+    let full = common::content(2)[..zenkumo_core::CHUNK_SIZE].to_vec();
+    let files: Vec<(String, Vec<u8>)> = (0..5)
+        .map(|i| (format!("/full-{i}"), full.clone()))
+        .collect();
+
+    put_at_once(&mut f, &files);
+
+    let most = discord
+        .messages()
+        .iter()
+        .filter(|m| holds_a_chunk(m))
+        .map(|m| m.filenames.len())
+        .max();
+    assert_eq!(most, Some(3), "the most Chunks in a message");
+    discord.set_latency(std::time::Duration::ZERO);
+    assert_eq!(get(&f, "/full-4"), full);
+}
