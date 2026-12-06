@@ -463,12 +463,6 @@ impl Drive {
             .collect()
     }
 
-    /// Reads a Chunk from the first of `holders` with a Replica that can
-    /// be fetched and passes its integrity check.
-    fn read_chunk(&self, chunk_id: &str, holders: &[i64]) -> Result<FetchedChunk, ChunkFailure> {
-        self.sources(chunk_id, holders).read()
-    }
-
     /// How many files have a Chunk with fewer Replicas than the Replication
     /// Factor.
     pub fn under_replicated_files(&self) -> Result<u64> {
@@ -485,48 +479,6 @@ impl Drive {
                     .map_err(|e| Error::CorruptCatalog(format!("the last Scrub: {e}")))
             })
             .transpose()
-    }
-
-    /// Gives a drained Replica's Chunk the Replicas it lacks without
-    /// `account_id`, then discards the drained one. Returns how many were
-    /// added.
-    fn move_replica(
-        &self,
-        excluded: &HashSet<i64>,
-        failed: &mut HashSet<i64>,
-        factor: ReplicationFactor,
-        account_id: i64,
-        replica: &HeldReplica,
-        other_holders: &[i64],
-    ) -> Result<u64> {
-        let mut added = 0;
-        if other_holders.len() < factor.get() as usize {
-            let sources: Vec<i64> = std::iter::once(account_id)
-                .chain(other_holders.iter().copied())
-                .collect();
-            let FetchedChunk { blob, .. } = self
-                .read_chunk(&replica.chunk_id, &sources)
-                .map_err(|failure| failure.for_chunk(replica.path.clone(), replica.index))?;
-            let mut excluded: HashMap<i64, Option<ProviderError>> =
-                excluded.iter().map(|&id| (id, None)).collect();
-            excluded.insert(account_id, None);
-            let placing = self.placing(
-                replica.chunk_id.clone(),
-                other_holders,
-                excluded,
-                factor,
-                Shortfall::Fail,
-            )?;
-            let placed = self.record_placed(placing.run(&blob))?;
-            failed.extend(placed.excluded.iter().map(|(id, _)| *id));
-            let new_holders = placed.new_holders?;
-            added = self.record_replicas(&replica.chunk_id, &new_holders, &blob)?;
-        }
-        self.catalog.discard_replica(ReplicaRef {
-            chunk_id: &replica.chunk_id,
-            account_id,
-        })?;
-        Ok(added)
     }
 
     /// Records the Replicas of a Chunk just uploaded to `new_holders`.
