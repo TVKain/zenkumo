@@ -1,0 +1,7 @@
+# With no keychain, Sign-ins are kept in a file only the user can read
+
+ADR 0012 and 0013 keep each Sign-in's secret in the OS keychain, never in a file. A server or a desktop with no Secret Service running has no keychain, so the CLI could not keep a Sign-in there at all, and the desktop app asked for the Password again at each launch. Those are the machines most likely to run `zenkumo` unattended.
+
+Where there is no keychain, the secret is now kept in a file in the user's config folder: `cli-sign-ins.json` for the CLI and `desktop-sign-ins.json` for the desktop app, one each so the two never write the same file. The file is made readable and writable by its user alone (mode 0600). A file that others can read or change is refused, with the `chmod 600` that fixes it, rather than trusted. The CLI says where it kept the Sign-in, and the desktop app says so on its sign-in page. `ZENKUMO_SIGN_INS_FILE` names a file for the CLI to use instead of the keychain.
+
+The file protects a Sign-in only as well as the user's account does: anyone who can read the user's files can use it. We accept that, because a Sign-in is revocable on its own from any other machine, and because the alternatives were worse: asking at each launch, or `--print-token` scripts that leave the same secret in a shell profile with no permission check. The Password is still never kept. This amends ADR 0012 and 0013 where they say "never in a file".

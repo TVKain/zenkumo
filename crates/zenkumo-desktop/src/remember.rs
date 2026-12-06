@@ -1,7 +1,8 @@
 //! What the app remembers between launches: the Instances it is signed
 //! in to, each as one User, in a settings file; and each one's Sign-in
-//! secret and file manager's App Password, in the OS keychain only (ADR
-//! 0012, #201).
+//! secret and file manager's App Password, in the OS keychain (ADR 0012,
+//! #201), or with no keychain in a file only the user can read (#259, ADR
+//! 0017).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,6 +12,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
+
+use zenkumo_instance::SecretsFile;
 
 use crate::sign_in::InstanceAddress;
 use crate::theme::ThemeChoice;
@@ -153,6 +156,45 @@ impl TokenStore for ForThisRunEntry {
 
     fn forget(&self) {
         self.kept.borrow_mut().remove(&self.account);
+    }
+}
+
+/// No keychain: a file in the config folder only the user can read.
+pub struct InFile(SecretsFile);
+
+impl InFile {
+    #[must_use]
+    pub fn at(path: PathBuf) -> InFile {
+        InFile(SecretsFile::at(path))
+    }
+}
+
+impl Secrets for InFile {
+    fn entry(&self, account: &str) -> Box<dyn TokenStore> {
+        Box::new(InFileEntry {
+            file: self.0.clone(),
+            account: account.to_owned(),
+        })
+    }
+}
+
+struct InFileEntry {
+    file: SecretsFile,
+    account: String,
+}
+
+impl TokenStore for InFileEntry {
+    fn get(&self) -> Option<String> {
+        // A file others can read is not used: the app signs in again.
+        self.file.get(&self.account).ok().flatten()
+    }
+
+    fn set(&self, token: &str) -> Result<(), String> {
+        self.file.set(&self.account, token)
+    }
+
+    fn forget(&self) {
+        let _ = self.file.forget(&self.account);
     }
 }
 
@@ -343,24 +385,43 @@ impl Settings {
 pub struct Remembered {
     pub settings: Settings,
     pub secrets: Box<dyn Secrets>,
-    /// Why the secrets cannot be kept, when there is no keychain.
+    /// Why there is no keychain, when there is none.
     pub no_keychain: Option<String>,
+    /// The file the secrets are kept in instead, if any.
+    pub secrets_file: Option<PathBuf>,
 }
 
 impl Remembered {
     /// The settings file in the config folder, and the OS keychain if
-    /// there is one.
+    /// there is one, else a secrets file beside the settings.
     #[must_use]
     pub fn on_this_computer() -> Remembered {
+        let folder = dirs::config_dir().map(|d| d.join("zenkumo"));
         let settings = Settings::in_config_folder()
             .unwrap_or_else(|| Settings::at(PathBuf::from("zenkumo-desktop.json")));
-        match Keychain::open() {
-            Ok(keychain) => Remembered {
+        match (Keychain::open(), folder) {
+            (Ok(keychain), _) => Remembered {
                 settings,
                 secrets: Box::new(keychain),
                 no_keychain: None,
+                secrets_file: None,
             },
-            Err(why) => Remembered::for_this_run(settings, Some(why)),
+            (Err(why), Some(folder)) => {
+                Remembered::in_file(settings, folder.join("desktop-sign-ins.json"), why)
+            }
+            (Err(why), None) => Remembered::for_this_run(settings, Some(why)),
+        }
+    }
+
+    /// `settings`, with secrets kept in the file at `path`, as when there
+    /// is no keychain, for `why`.
+    #[must_use]
+    pub fn in_file(settings: Settings, path: PathBuf, why: String) -> Remembered {
+        Remembered {
+            settings,
+            secrets: Box::new(InFile::at(path.clone())),
+            no_keychain: Some(why),
+            secrets_file: Some(path),
         }
     }
 
@@ -371,6 +432,7 @@ impl Remembered {
             settings,
             secrets: Box::new(ForThisRun::default()),
             no_keychain,
+            secrets_file: None,
         }
     }
 
