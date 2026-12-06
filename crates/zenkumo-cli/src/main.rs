@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use zenkumo_core::{
     BotToken, Drive, Entry, InitOptions, KdfCost, LocalWriteLock, LockedDrive, Login,
     ReplicationFactor, RestoreOptions, SignInSecret, StorageAccountState,
 };
 use zenkumo_instance::admin::{self, Admin, CapEdit, Done};
-use zenkumo_instance::{Client, SetupDetails, SignInDetails, Status, Upkeep, UpkeepJob};
+use zenkumo_instance::{
+    Client, ClientError, RefusalKind, SetupDetails, SignInDetails, Status, Upkeep, UpkeepJob,
+};
 
 mod install;
 mod keychain;
@@ -305,6 +307,10 @@ enum AccountCommand {
         /// That Instance can no longer write to it.
         #[arg(long)]
         take_over: bool,
+        /// Take it over without asking, though it holds another drive's
+        /// files.
+        #[arg(long, requires = "take_over")]
+        yes: bool,
     },
     /// List Storage Accounts with their state and usage.
     Ls,
@@ -617,7 +623,13 @@ fn on_instance(url: &str, allow_plain_http: bool, command: &Command) -> Result<(
     };
     let instance = Client::new(url, SignInSecret::new(token), allow_plain_http)?;
     if let Some(request) = admin_request(command)? {
-        return print_done(instance.admin(&request)?);
+        let done = administer(&request, confirmed_take_over(command), |request| {
+            instance.admin(request).map_err(|e| match e {
+                ClientError::RefusedFor { why, kind } => (why, Some(kind)),
+                e => (e.to_string(), None),
+            })
+        })?;
+        return print_done(done);
     }
     match command {
         Command::Unlock => {
@@ -707,7 +719,10 @@ fn warn_of_snapshot_problem(drive: &Drive) {
 
 fn command(drive: &mut Drive, command: Command) -> Result<()> {
     if let Some(request) = admin_request(&command)? {
-        return print_done(admin::run(drive, request)?);
+        let done = administer(&request, confirmed_take_over(&command), |request| {
+            admin::run(drive, request.clone()).map_err(|f| (f.to_string(), f.kind()))
+        })?;
+        return print_done(done);
     }
     match command {
         Command::Init { .. }
@@ -1047,6 +1062,7 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             cap,
             reserve,
             take_over,
+            yes: _,
         }) => Admin::AddAccount {
             name: name.clone(),
             login: login.added(*provider)?,
@@ -1089,6 +1105,67 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
         Command::Repair => Admin::Repair,
         _ => return Ok(None),
     }))
+}
+
+/// Whether `command` takes a Storage Account over without asking.
+fn confirmed_take_over(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Account(AccountCommand::Add { yes: true, .. })
+    )
+}
+
+/// Runs `request` with `run`, saying what to do when it is refused. A
+/// take-over is first asked for without one, so taking over an account
+/// that holds another drive's files is confirmed first, unless `yes`
+/// (#258).
+fn administer(
+    request: &Admin,
+    yes: bool,
+    mut run: impl FnMut(&Admin) -> Result<Done, (String, Option<RefusalKind>)>,
+) -> Result<Done> {
+    let refused = |(why, kind): (String, Option<RefusalKind>)| {
+        anyhow!(
+            "{why}{}",
+            match kind {
+                Some(RefusalKind::OwnedByAnotherInstance { .. }) => {
+                    "; pass --take-over if it should use this one instead"
+                }
+                Some(RefusalKind::NeedsForce) => ", or pass --force to remove it anyway",
+                None => "",
+            }
+        )
+    };
+    let Admin::AddAccount {
+        take_over: true, ..
+    } = request
+    else {
+        return run(request).map_err(refused);
+    };
+    let mut asked = request.clone();
+    if let Admin::AddAccount { take_over, .. } = &mut asked {
+        *take_over = false;
+    }
+    match run(&asked) {
+        Err((
+            _,
+            Some(RefusalKind::OwnedByAnotherInstance {
+                holds_another_drive,
+            }),
+        )) => {
+            if holds_another_drive && !yes {
+                eprintln!(
+                    "This account holds another drive's files. Taking it over won't bring them here, and the account can then no longer restore that drive."
+                );
+                let answer = ask_plainly("Take it over anyway? [y/N] ", "a confirmation", "--yes")?;
+                if !matches!(answer.as_str(), "y" | "Y" | "yes") {
+                    bail!("nothing was changed");
+                }
+            }
+            run(request).map_err(refused)
+        }
+        answer => answer.map_err(refused),
+    }
 }
 
 fn print_done(done: Done) -> Result<()> {

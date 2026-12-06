@@ -81,6 +81,26 @@ pub enum UpkeepJob {
 #[derive(Serialize, Deserialize)]
 pub struct Refusal {
     pub error: String,
+    /// What the refusal is, when whoever asked may offer a way past it in
+    /// their own words: the CLI a flag, the app a button (#258).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RefusalKind>,
+}
+
+/// A refusal that asking again differently can get past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RefusalKind {
+    /// The Storage Account belongs to another Zenkumo Instance: adding it
+    /// again with `take_over` takes it over.
+    OwnedByAnotherInstance {
+        /// It holds another drive's Catalog Snapshot: that drive's files
+        /// stay behind, and the account can no longer restore it.
+        holds_another_drive: bool,
+    },
+    /// Removing the Storage Account could not Drain it: removing it with
+    /// `force` removes it anyway.
+    NeedsForce,
 }
 
 /// The Instance's version, and how far it is set up.

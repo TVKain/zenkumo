@@ -451,7 +451,16 @@ fn a_second_instance_is_refused_unless_it_takes_the_account_over() {
     let err = second
         .add_storage_account(local("disk", &shared), Takeover::Refuse)
         .unwrap_err();
-    assert!(matches!(err, Error::OwnedByAnotherInstance(_)), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            Error::OwnedByAnotherInstance {
+                holds_another_drive: true,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
     assert_eq!(second.storage_accounts().unwrap().len(), 0);
     first.put("/still-mine", &b"yes"[..]).unwrap();
 
@@ -639,6 +648,32 @@ fn a_catalog_from_another_schema_version_is_refused_clearly() {
     let err = Drive::check_format(&home).unwrap_err();
     assert!(
         matches!(err, Error::UnsupportedCatalog { found: 1, .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn an_account_owned_elsewhere_without_a_catalog_snapshot_holds_no_other_drive() {
+    let f = Fixture::new();
+    let (home1, home2, shared) = (f.path("home1"), f.path("home2"), f.path("shared"));
+    new_drive(&home1)
+        .add_storage_account(local("disk", &shared), Takeover::Refuse)
+        .unwrap();
+    // Whatever Catalog Snapshot it stored, gone: the Owner Marker alone.
+    std::fs::remove_file(shared.join("ze").join("zenkumo-snapshots")).unwrap();
+
+    let err = new_drive(&home2)
+        .add_storage_account(local("disk", &shared), Takeover::Refuse)
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::OwnedByAnotherInstance {
+                holds_another_drive: false,
+                ..
+            }
+        ),
         "{err:?}"
     );
 }

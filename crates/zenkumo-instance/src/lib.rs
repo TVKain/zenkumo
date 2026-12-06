@@ -13,7 +13,9 @@ mod secrets_file;
 mod server;
 mod webdav;
 
-pub use api::{About, AppPassword, InstanceState, SignIn, SignIns, Status, Upkeep, UpkeepJob};
+pub use api::{
+    About, AppPassword, InstanceState, RefusalKind, SignIn, SignIns, Status, Upkeep, UpkeepJob,
+};
 pub use client::{Client, ClientError, NewAppPassword, SetupDetails, SignInDetails, files};
 pub use secrets_file::SecretsFile;
 pub use server::{Options, serve};

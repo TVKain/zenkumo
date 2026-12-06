@@ -22,9 +22,11 @@ use zenkumo_core::StorageAccountState;
 use zenkumo_instance::admin::Account;
 use zenkumo_instance::{Client, Upkeep, UpkeepJob};
 
-use super::notice::{Kind, notice};
+use super::notice::{Kind, notice, titled};
 use super::{InstanceView, Main, field, muted, unreachable, watch};
-use crate::accounts::{self, AccountForm, Field, Provider, force_remove, mark_lost, names_match};
+use crate::accounts::{
+    self, AccountForm, Field, OwnedElsewhere, Provider, force_remove, mark_lost, names_match,
+};
 use crate::form::{Checks, first_wrong};
 use crate::upkeep::how_far;
 use crate::words::size;
@@ -501,6 +503,11 @@ struct AccountDialog {
     cap: Entity<InputState>,
     checks: Checks<Field>,
     busy: bool,
+    /// The Instance refused because another Instance owns the account: the
+    /// form offers to take it over (#258).
+    owned_elsewhere: Option<OwnedElsewhere>,
+    /// Asking to confirm taking it over.
+    confirming_take_over: bool,
 }
 
 #[allow(
@@ -540,6 +547,8 @@ impl AccountDialog {
             editing,
             checks: Checks::default(),
             busy: false,
+            owned_elsewhere: None,
+            confirming_take_over: false,
         };
         for f in AccountForm::FIELDS {
             watch(dialog.input(f), f, account_checks, Self::save, window, cx);
@@ -560,9 +569,19 @@ impl AccountDialog {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_or_save(false, window, cx);
+    }
+
+    fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_or_save(true, window, cx);
+    }
+
+    fn add_or_save(&mut self, take_over: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
+        self.owned_elsewhere = None;
+        self.confirming_take_over = false;
         let form = self.form(cx);
         self.checks.submitted();
         cx.notify();
@@ -581,7 +600,7 @@ impl AccountDialog {
                 .background_spawn(async move {
                     match current {
                         Some(current) => accounts::edit(&client, &current, &form),
-                        None => accounts::add(&client, &form),
+                        None => accounts::add(&client, &form, take_over),
                     }
                 })
                 .await;
@@ -594,7 +613,10 @@ impl AccountDialog {
                             .update(cx, |app, cx| app.load_overview(window, cx))
                             .ok();
                     }
-                    Err(e) => this.checks.refused(e.field, e.message),
+                    Err(e) => {
+                        this.owned_elsewhere = e.owned_elsewhere;
+                        this.checks.refused(e.field, e.message);
+                    }
                 }
                 cx.notify();
             })
@@ -715,6 +737,22 @@ impl Render for AccountDialog {
                 cx,
             ));
         }
+        if let Some(owned) = self.owned_elsewhere {
+            if self.confirming_take_over {
+                return form.child(self.confirm_take_over(owned, cx));
+            }
+            form = form.child(
+                h_flex().justify_end().child(
+                    button("take-over-account")
+                        .outline()
+                        .label("Take over\u{2026}")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirming_take_over = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
         form.child(
             h_flex()
                 .gap_2()
@@ -741,6 +779,46 @@ impl Render for AccountDialog {
 }
 
 impl AccountDialog {
+    /// What taking the account over means, read in full, with the choice to
+    /// go ahead or keep the form as it is.
+    fn confirm_take_over(&self, owned: OwnedElsewhere, cx: &mut Context<Self>) -> AnyElement {
+        let name = self.name.read(cx).value().trim().to_owned();
+        v_flex()
+            .gap_3()
+            .child(titled(
+                "take-over-consequences",
+                Kind::Warning,
+                Some(format!("Taking over {name}").into()),
+                owned.consequences(),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(button("cancel-take-over").ghost().label("Cancel").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.confirming_take_over = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        button("confirm-take-over")
+                            .danger()
+                            .label(if owned.holds_another_drive {
+                                "Take over anyway"
+                            } else {
+                                "Take over"
+                            })
+                            .busy_when(self.busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.take_over(window, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Which Provider to add on; an edit keeps the one it has.
     fn provider_choice(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.editing {

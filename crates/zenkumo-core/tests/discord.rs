@@ -225,7 +225,7 @@ fn a_discord_channel_owned_by_another_instance_is_refused() {
 
     assert!(matches!(
         added,
-        Err(zenkumo_core::Error::OwnedByAnotherInstance(_))
+        Err(zenkumo_core::Error::OwnedByAnotherInstance { .. })
     ));
 }
 

@@ -315,6 +315,13 @@ pub(super) fn load(catalog: &Catalog, key: &MasterKey) -> Result<Vec<Arc<Storage
         .collect()
 }
 
+/// Whether `provider` holds a Catalog Snapshot, readable or not: another
+/// drive's, on an account another Instance owns.
+fn holds_a_snapshot(provider: &dyn Provider) -> Result<bool> {
+    let found = snapshot::find(provider)?;
+    Ok(!found.headers.is_empty() || found.unreadable > 0)
+}
+
 impl Drive {
     /// Adds a Storage Account and writes its Owner Marker. An account owned
     /// by another Zenkumo Instance is refused unless `takeover` allows it.
@@ -351,13 +358,21 @@ impl Drive {
                 // Catalog: the account is ours to reuse.
             }
             _ if takeover == Takeover::Allow => {}
-            _ => return Err(Error::OwnedByAnotherInstance(account.name)),
+            _ => {
+                return Err(Error::OwnedByAnotherInstance {
+                    name: account.name,
+                    holds_another_drive: holds_a_snapshot(&*provider)?,
+                });
+            }
         }
         owner_marker::write(&*provider, &self.instance_id, &uid)?;
         // Narrows the window in which two Instances add the same fresh
         // account at once: whoever wrote last owns it, and the other notices.
         if !owner_marker::read(&*provider)?.is(&self.instance_id, &uid) {
-            return Err(Error::OwnedByAnotherInstance(account.name));
+            return Err(Error::OwnedByAnotherInstance {
+                name: account.name,
+                holds_another_drive: false,
+            });
         }
         // A previous owner's Catalog Snapshots would otherwise be found by a
         // restore from this account, newer than ours.
