@@ -1,9 +1,9 @@
-//! How fast a transfer goes and how long it has left (#203), from samples
-//! of how far it has got.
+//! How fast a transfer goes and how long it has left (#203, #263), from
+//! samples of how far it has got.
 
 use std::time::{Duration, Instant};
 
-use zenkumo_desktop::transfers::{Rate, Transfers, pace};
+use zenkumo_desktop::transfers::{Rate, Speed, Transfers, pace};
 
 /// How often the transfer panel looks at its transfers.
 const TICK: Duration = Duration::from_millis(100);
@@ -26,7 +26,9 @@ fn a_steady_rate_gives_its_speed_and_time_left() {
 
     steady(&mut rate, &mut at, &mut done, 2 * MB, 6);
 
-    let speed = rate.speed().unwrap();
+    let Speed::Moving(speed) = rate.speed() else {
+        panic!("{:?}", rate.speed());
+    };
     assert!((speed - 2e6).abs() < 1.0, "{speed}");
     assert_eq!(
         pace(rate.speed(), 120 * MB),
@@ -43,45 +45,87 @@ fn a_steady_rate_gives_its_speed_and_time_left() {
 }
 
 #[test]
-fn time_left_is_worked_out_until_there_is_enough_to_go_on() {
+fn time_left_is_worked_out_only_until_anything_moves() {
     let (mut rate, mut at, mut done) = (Rate::default(), Duration::ZERO, 0);
     rate.sample(at, done);
     assert_eq!(pace(rate.speed(), 10 * MB), "Working out time left\u{2026}");
-
-    steady(&mut rate, &mut at, &mut done, MB, 1);
-
-    assert_eq!(rate.speed(), None);
-    assert_eq!(pace(rate.speed(), 10 * MB), "Working out time left\u{2026}");
-}
-
-#[test]
-fn a_stall_never_says_no_time_is_left() {
-    let (mut rate, mut at, mut done) = (Rate::default(), Duration::ZERO, 0);
-    rate.sample(at, done);
-    steady(&mut rate, &mut at, &mut done, MB, 6);
-
     steady(&mut rate, &mut at, &mut done, 0, 5);
-
     assert_eq!(pace(rate.speed(), 10 * MB), "Working out time left\u{2026}");
-    // Nearly done at a great speed still has a moment left.
-    assert_eq!(pace(Some(1e9), 1), "1.0 GB/s \u{b7} about 1 s left");
-}
 
-#[test]
-fn a_brief_spike_does_not_swing_the_estimate() {
-    let (mut rate, mut at, mut done) = (Rate::default(), Duration::ZERO, 0);
+    // A first 8 MB Chunk taken after 6 s: 8 MB over 6 s.
+    at += TICK * 10;
+    done += 8 * MB;
     rate.sample(at, done);
-    steady(&mut rate, &mut at, &mut done, MB, 6);
-
-    // A tenth of a second that moves five seconds' worth.
-    at += TICK;
-    done += 5 * MB;
-    rate.sample(at, done);
-    steady(&mut rate, &mut at, &mut done, MB, 1);
 
     assert_eq!(
-        pace(rate.speed(), 60 * MB),
-        "1.0 MB/s \u{b7} about 1 min left"
+        pace(rate.speed(), 40 * MB),
+        "1.3 MB/s \u{b7} about 30 s left"
+    );
+}
+
+#[test]
+fn a_bursty_upload_gives_its_average_speed() {
+    // As to Discord: a Chunk of 8 MB taken at once, then nothing while it
+    // uploads, every 4 s.
+    let (mut rate, mut at, mut done) = (Rate::default(), Duration::ZERO, 0);
+    rate.sample(at, done);
+    for _ in 0..15 {
+        at += TICK;
+        done += 8 * MB;
+        rate.sample(at, done);
+        for _ in 0..39 {
+            at += TICK;
+            rate.sample(at, done);
+        }
+    }
+
+    // 2 MB/s, give or take a burst at the window's edge.
+    let Speed::Moving(speed) = rate.speed() else {
+        panic!("{:?}", rate.speed());
+    };
+    assert!((1.7e6..=2.1e6).contains(&speed), "{speed}");
+    assert!(pace(rate.speed(), 120 * MB).ends_with("about 1 min left"));
+}
+
+#[test]
+fn nothing_moving_for_30_seconds_is_stalled() {
+    let (mut rate, mut at, mut done) = (Rate::default(), Duration::ZERO, 0);
+    rate.sample(at, done);
+    steady(&mut rate, &mut at, &mut done, MB, 6);
+
+    steady(&mut rate, &mut at, &mut done, 0, 29);
+    assert!(
+        matches!(rate.speed(), Speed::Moving(_)),
+        "{:?}",
+        rate.speed()
+    );
+
+    steady(&mut rate, &mut at, &mut done, 0, 1);
+    assert_eq!(rate.speed(), Speed::Stalled);
+    assert_eq!(pace(rate.speed(), 10 * MB), "Stalled");
+
+    steady(&mut rate, &mut at, &mut done, MB, 1);
+    assert!(
+        matches!(rate.speed(), Speed::Moving(_)),
+        "{:?}",
+        rate.speed()
+    );
+}
+
+#[test]
+fn nothing_moving_from_the_start_is_stalled_after_30_seconds() {
+    let (mut rate, mut at, mut done) = (Rate::default(), Duration::ZERO, 0);
+    rate.sample(at, done);
+    steady(&mut rate, &mut at, &mut done, 0, 30);
+
+    assert_eq!(pace(rate.speed(), 10 * MB), "Stalled");
+}
+
+#[test]
+fn nearly_done_at_a_great_speed_still_has_a_moment_left() {
+    assert_eq!(
+        pace(Speed::Moving(1e9), 1),
+        "1.0 GB/s \u{b7} about 1 s left"
     );
 }
 
