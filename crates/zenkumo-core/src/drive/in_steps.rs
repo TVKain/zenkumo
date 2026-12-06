@@ -14,8 +14,8 @@ use std::time::SystemTime;
 
 use super::accounts::Ownership;
 use super::{
-    DrainedReplica, Drive, FetchedChunk, LastScrub, PlacementTarget, Removal, RemovalReport,
-    RepairReport, ReplicaRead, ScrubReport, Shortfall, held_by,
+    DrainedReplica, Drive, FetchedChunk, LastScrub, Removal, RemovalReport, RepairReport,
+    ReplicaRead, ScrubReport, Shortfall,
 };
 use crate::catalog::{HeldReplica, ReplicaRef};
 use crate::provider::ProviderError;
@@ -270,20 +270,20 @@ impl Drive {
         } else if holders.len() < wanted
             && let Ok(FetchedChunk { blob, .. }) = self.read_chunk(&chunk_id, &holders)
         {
-            let mut targets = self.placement_targets()?;
-            exclude(&mut targets, &repair.excluded);
-            let placed = held_by(&targets, &holders);
+            let excluded = repair.excluded.iter().map(|&id| (id, None)).collect();
             // Whatever cannot be placed now, the next Repair tries again.
-            let added = self.place_replicas(
-                &mut targets,
+            let placing = self.placing(
+                chunk_id.clone(),
+                &holders,
+                excluded,
                 factor,
-                &chunk_id,
-                &blob,
-                placed,
                 Shortfall::Accept,
             )?;
-            repair.excluded.extend(failed(&targets));
-            drop(targets);
+            let placed = self.record_placed(placing.run(&blob))?;
+            repair
+                .excluded
+                .extend(placed.excluded.iter().map(|(id, _)| *id));
+            let added = placed.new_holders?;
             repair.report.replicas_added += self.record_replicas(&chunk_id, &added, &blob)?;
         }
         Ok(!repair.chunks.is_empty())
@@ -375,11 +375,16 @@ impl Drive {
             if holders.contains(&account_id) {
                 let others: Vec<i64> = holders.into_iter().filter(|&h| h != account_id).collect();
                 let factor = self.catalog.replication_factor()?;
-                let mut targets = self.drain_targets(account_id)?;
-                exclude(&mut targets, &removal.excluded);
-                let moved = self.move_replica(&mut targets, factor, account_id, &replica, &others);
-                removal.excluded.extend(failed(&targets));
-                drop(targets);
+                let mut failed = HashSet::new();
+                let moved = self.move_replica(
+                    &removal.excluded,
+                    &mut failed,
+                    factor,
+                    account_id,
+                    &replica,
+                    &others,
+                );
+                removal.excluded.extend(failed);
                 match moved {
                     Ok(added) => removal.replicas_added += added,
                     Err(source) => {
@@ -478,21 +483,4 @@ impl Drive {
 fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
     ids.sort_unstable();
     ids
-}
-
-/// Places nothing more on the `excluded` accounts.
-fn exclude(targets: &mut [PlacementTarget<'_>], excluded: &HashSet<i64>) {
-    for target in targets {
-        if excluded.contains(&target.account.id) {
-            target.excluded = true;
-        }
-    }
-}
-
-/// The accounts a Provider call failed on.
-fn failed<'a>(targets: &'a [PlacementTarget<'_>]) -> impl Iterator<Item = i64> + 'a {
-    targets
-        .iter()
-        .filter(|t| t.failure.is_some())
-        .map(|t| t.account.id)
 }

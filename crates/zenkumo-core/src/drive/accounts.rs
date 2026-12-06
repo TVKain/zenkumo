@@ -2,6 +2,8 @@
 //! enforced through each account's Owner Marker: an Instance only ever
 //! writes to accounts whose marker names it.
 
+use std::sync::Arc;
+
 use super::{Drive, MAX_BLOB_SIZE};
 use crate::catalog::{Catalog, StorageAccountRecord};
 use crate::crypto::{MasterKey, random_id};
@@ -148,6 +150,7 @@ struct Settings {
     reserve: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct StorageAccount {
     pub(super) id: i64,
     uid: String,
@@ -155,7 +158,7 @@ pub(super) struct StorageAccount {
     /// Declared permanently gone; nothing is read from or placed on it.
     lost: bool,
     /// `Err` holds why the account's storage could not be reached.
-    provider: Result<Box<dyn Provider>, String>,
+    provider: Result<Arc<dyn Provider>, String>,
 }
 
 /// Whose Storage Account this is, according to its Owner Marker, unless
@@ -286,15 +289,17 @@ fn record(id: i64, uid: &str, settings: &Settings, key: &MasterKey) -> StorageAc
 
 /// Loads every Storage Account from the Catalog. An account whose storage
 /// cannot be reached is still loaded, as Unavailable.
-pub(super) fn load(catalog: &Catalog, key: &MasterKey) -> Result<Vec<StorageAccount>> {
+pub(super) fn load(catalog: &Catalog, key: &MasterKey) -> Result<Vec<Arc<StorageAccount>>> {
     catalog
         .storage_accounts()?
         .into_iter()
         .map(|r| {
             let login: Login = serde_json::from_slice(&key.open_login(&r.uid, &r.sealed_login)?)
                 .map_err(|e| Error::CorruptCatalog(format!("Storage Account {}: {e}", r.name)))?;
-            let provider = connect(&login, Connect::ExistingOnly).map_err(|e| e.to_string());
-            Ok(StorageAccount {
+            let provider = connect(&login, Connect::ExistingOnly)
+                .map(Arc::from)
+                .map_err(|e| e.to_string());
+            Ok(Arc::new(StorageAccount {
                 id: r.id,
                 uid: r.uid,
                 settings: Settings {
@@ -305,7 +310,7 @@ pub(super) fn load(catalog: &Catalog, key: &MasterKey) -> Result<Vec<StorageAcco
                 },
                 lost: r.lost,
                 provider,
-            })
+            }))
         })
         .collect()
 }
@@ -366,13 +371,13 @@ impl Drive {
         let id = self
             .catalog
             .add_storage_account(&record(0, &uid, &settings, &self.key))?;
-        self.accounts.push(StorageAccount {
+        self.accounts.push(Arc::new(StorageAccount {
             id,
             uid,
             settings,
             lost: false,
-            provider: Ok(provider),
-        });
+            provider: Ok(Arc::from(provider)),
+        }));
         self.snapshot_after_change();
         Ok(())
     }
@@ -386,7 +391,7 @@ impl Drive {
                 continue;
             }
             if let Ok(provider) = connect(&account.settings.login, Connect::ExistingOnly) {
-                account.provider = Ok(provider);
+                Arc::make_mut(account).provider = Ok(Arc::from(provider));
                 back += 1;
             }
         }
@@ -465,10 +470,10 @@ impl Drive {
             &settings,
             &self.key,
         ))?;
-        let account = &mut self.accounts[index];
+        let account = Arc::make_mut(&mut self.accounts[index]);
         account.settings = settings;
         if let Some(provider) = provider {
-            account.provider = Ok(provider);
+            account.provider = Ok(Arc::from(provider));
         }
         self.snapshot_after_change();
         Ok(())
@@ -487,6 +492,7 @@ impl Drive {
         let Some(account) = self.accounts.iter_mut().find(|a| a.uid == uid) else {
             return Ok(());
         };
+        let account = Arc::make_mut(account);
         if account.settings.login == login {
             return Ok(());
         }
@@ -497,7 +503,7 @@ impl Drive {
             &account.settings,
             &self.key,
         ))?;
-        account.provider = Ok(provider);
+        account.provider = Ok(Arc::from(provider));
         Ok(())
     }
 
@@ -507,7 +513,7 @@ impl Drive {
     pub fn mark_storage_account_lost(&mut self, name: &str) -> Result<()> {
         let index = self.storage_account_index(name)?;
         self.catalog.mark_lost(self.accounts[index].id)?;
-        self.accounts[index].lost = true;
+        Arc::make_mut(&mut self.accounts[index]).lost = true;
         self.snapshot_after_change();
         Ok(())
     }

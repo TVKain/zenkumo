@@ -170,8 +170,9 @@ pub enum ProviderError {
 /// where it needs more than the ID, it returns a [`Locator`] for Zenkumo to
 /// keep and pass back. Blobs Zenkumo looks up with no Locator, such as the
 /// Owner Marker and Catalog Snapshots, have IDs starting `zenkumo-`. It is
-/// `Send` so the Instance can serve its Drive from any thread.
-pub trait Provider: Send {
+/// `Send` and `Sync` so the Instance can reach it from many threads at
+/// once, outside the Drive (ADR 0016).
+pub trait Provider: Send + Sync {
     /// Stores `data` as blob `id`. A blob whose ID starts `zenkumo-` replaces
     /// any of that ID; Zenkumo stores any other ID once per account.
     fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError>;

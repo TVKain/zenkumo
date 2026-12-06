@@ -24,8 +24,9 @@ pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
 pub use drive::in_steps::{Progress, RemovalInProgress, RepairInProgress, ScrubInProgress};
-pub use drive::pinned::PinnedFile;
-pub use drive::put::PutInProgress;
+pub use drive::pinned::{ChunkFetch, PinnedFile};
+pub use drive::put::{ChunkUpload, PutInProgress, UploadedChunk};
+pub use drive::reach::{DeletedGarbage, GarbageDeletion};
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
 pub use drive::users::{
     Act, AppPassword, AppPasswordSecret, AppPasswordUser, LockedDrive, NewAppPassword, Role,
