@@ -16,8 +16,8 @@ pub mod files;
 
 use crate::api::{
     self, About, AppPassword, AppPasswords, ChangePassword, HandOver, MadeAppPassword,
-    NewAppPasswordRequest, NewSignIn, NewUser, Refusal, ResetPassword, SetupRequest, SignInRequest,
-    SignIns, Status, UnlockRequest, Users,
+    NewAppPasswordRequest, NewSignIn, NewUser, Refusal, RefusalKind, ResetPassword, SetupRequest,
+    SignInRequest, SignIns, Status, UnlockRequest, Users,
 };
 
 /// How long the Instance has to accept a connection.
@@ -30,6 +30,10 @@ pub enum ClientError {
     /// The Instance answered, and said no.
     #[error("{0}")]
     Refused(String),
+    /// The Instance said no, in a way asking again differently gets past
+    /// (#258).
+    #[error("{why}")]
+    RefusedFor { why: String, kind: RefusalKind },
     /// The Instance knows no Sign-in with this secret: the machine was
     /// signed out, or never signed in.
     #[error("{0}")]
@@ -508,7 +512,13 @@ impl Client {
             401 => ClientError::NotSignedIn(refusal.error),
             403 => ClientError::WrongPassphrase(refusal.error),
             423 => ClientError::Locked(refusal.error),
-            _ => ClientError::Refused(refusal.error),
+            _ => match refusal.kind {
+                Some(kind) => ClientError::RefusedFor {
+                    why: refusal.error,
+                    kind,
+                },
+                None => ClientError::Refused(refusal.error),
+            },
         })
     }
 

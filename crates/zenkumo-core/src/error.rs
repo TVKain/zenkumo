@@ -83,9 +83,14 @@ pub enum Error {
     #[error("cannot add {name}: that storage is already Storage Account {existing}")]
     StorageAccountAlreadyAdded { name: String, existing: String },
     #[error(
-        "Storage Account {0} belongs to another Zenkumo Instance; taking it over stops that Instance from ever writing to it again"
+        "Storage Account {name} belongs to another Zenkumo Instance; taking it over stops that Instance from ever writing to it again{}",
+        if *holds_another_drive { ". It holds another drive's files: taking it over won't bring them here, and the account can then no longer restore that drive" } else { "" }
     )]
-    OwnedByAnotherInstance(String),
+    OwnedByAnotherInstance {
+        name: String,
+        /// It holds another drive's Catalog Snapshot.
+        holds_another_drive: bool,
+    },
     #[error("the new location does not hold Storage Account {0}")]
     NotThisStorageAccount(String),
     #[error(

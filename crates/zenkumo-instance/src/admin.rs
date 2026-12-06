@@ -7,6 +7,7 @@
 //! enter, such as a Storage Account's login, is asked for on that computer and
 //! travels only to the Instance.
 
+use crate::api::RefusalKind;
 use serde::{Deserialize, Serialize};
 use zenkumo_core::{
     Drive, Error, Login, NewStorageAccount, Prepared, Removal, RemovalInProgress, RemovalReport,
@@ -15,7 +16,7 @@ use zenkumo_core::{
 };
 
 /// An administration command.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum Admin {
     Snapshot,
@@ -124,27 +125,42 @@ pub struct Account {
     pub folder: Option<std::path::PathBuf>,
 }
 
-/// Why an administration command failed, with what the user can do about
-/// it.
+/// Why an administration command failed. Whoever asked says what the user
+/// can do about it, from [`refusal_kind`] (#258).
 #[derive(Debug, thiserror::Error)]
-#[error("{error}{hint}")]
+#[error("{error}")]
 pub struct Failed {
     pub error: Error,
-    hint: &'static str,
 }
 
 impl From<Error> for Failed {
     fn from(error: Error) -> Failed {
-        let hint = match error {
-            Error::OwnedByAnotherInstance(_) => {
-                "; pass --take-over if it should use this one instead"
-            }
-            Error::NoRoomToDrain { .. } | Error::StorageAccountHasGarbage { .. } => {
-                ", or pass --force to remove it anyway"
-            }
-            _ => "",
-        };
-        Failed { error, hint }
+        Failed { error }
+    }
+}
+
+impl Failed {
+    /// What the failure is, when asking again differently gets past it.
+    #[must_use]
+    pub fn kind(&self) -> Option<RefusalKind> {
+        refusal_kind(&self.error)
+    }
+}
+
+/// What `error` is, when asking again differently gets past it.
+#[must_use]
+pub fn refusal_kind(error: &Error) -> Option<RefusalKind> {
+    match *error {
+        Error::OwnedByAnotherInstance {
+            holds_another_drive,
+            ..
+        } => Some(RefusalKind::OwnedByAnotherInstance {
+            holds_another_drive,
+        }),
+        Error::NoRoomToDrain { .. } | Error::StorageAccountHasGarbage { .. } => {
+            Some(RefusalKind::NeedsForce)
+        }
+        _ => None,
     }
 }
 
