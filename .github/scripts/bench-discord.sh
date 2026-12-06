@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 # How Zenkumo holds up on Discord Storage Accounts (#268), timed and
-# checked, over WebDAV as a signed-in machine sends it. Three scenarios,
+# checked, over WebDAV as a signed-in machine sends it. Four scenarios,
 # each on a fresh drive and emptied channels:
 #
-#   1. A file of BIG_FILE bytes on one channel: put and get throughput,
+#   1. A file of BIG_FILE bytes on the account: put and get throughput,
 #      time to first byte and its SHA-256; a rename, a folder listing and
 #      a small download while it uploads; deleting it, until the Instance
 #      answers and until its Chunks are gone from the channel; the pins
 #      left.
 #   2. The same size at a Replication Factor of 2 over two channels: put
 #      and get throughput.
-#   3. A drive of FILES small files on one channel: putting them, a
-#      listing, a Catalog Snapshot, a restore from the channel alone, and
-#      the pins left.
+#   3. A drive of FILES small files on the account: putting them one after
+#      another, a listing, a Catalog Snapshot, a restore from the channel
+#      alone, the pins left.
+#   4. FILES small files on the account again, put eight at a time as a
+#      folder copied in is: how long, and in how many messages.
+#
+# The account of scenarios 1 and 3 is the first channel, or with CHANNELS
+# above 1 a category of that many channels the bot makes in the first
+# channel's server (#288), deleted again at the end.
 #
 # How often Discord rate limited the Instance, and how long it waited, is
 # summed from the Instance's log. Only a wrong result fails the run: a
@@ -25,7 +31,8 @@
 #
 # Usage: bench-discord.sh ZENKUMO_BINARY
 #   ZENKUMO_DISCORD_TOKEN           the bot's token
-#   ZENKUMO_DISCORD_BENCH_CHANNEL   the channel of scenarios 1 and 3
+#   ZENKUMO_DISCORD_BENCH_CHANNEL   the channel of scenarios 1 and 3, and
+#                                   the server of their category
 #   ZENKUMO_DISCORD_BENCH_CHANNEL_2 the second channel of scenario 2
 #   FAKE_DISCORD  instead, the fake-discord example of zenkumo-core: two of
 #                 them stand in for the channels, and ZENKUMO_BINARY must
@@ -33,6 +40,8 @@
 #   BIG_FILE      size of the large file, as numfmt --from=iec takes it
 #                 (default 256M)
 #   FILES         how many small files (default 200)
+#   CHANNELS      how many channels the account of scenarios 1 and 3 has
+#                 (default 1: the first channel alone)
 #   RESULTS       where to write the numbers (default bench.json)
 # Needs curl, python3 and GNU coreutils.
 set -euo pipefail
@@ -43,6 +52,8 @@ zenkumo=$(realpath "$1")
 big_file=${BIG_FILE:-256M}
 big_bytes=$(numfmt --from=iec "$big_file")
 files=${FILES:-200}
+channels=${CHANNELS:-1}
+category=zenkumo-bench
 results=$(realpath "${RESULTS:-bench.json}")
 port=${PORT:-7883}
 url=http://127.0.0.1:$port
@@ -71,11 +82,38 @@ else
   channel=("$ZENKUMO_DISCORD_BENCH_CHANNEL" "$ZENKUMO_DISCORD_BENCH_CHANNEL_2")
   api=("" "")
 fi
-# discord N COMMAND: discord.py's COMMAND on channel N.
-discord() {
-  ZENKUMO_DISCORD_API=${api[$1]} python3 -I "$here/discord.py" "$2" "${channel[$1]}"
+# discord_py N ARGS...: discord.py on channel N's API.
+discord_py() {
+  local n=$1
+  shift
+  ZENKUMO_DISCORD_API=${api[$n]} python3 -I "$here/discord.py" "$@"
 }
-clear_channels() { discord 0 clear >/dev/null && discord 1 clear >/dev/null; }
+# discord N COMMAND: discord.py's COMMAND on channel N.
+discord() { discord_py "$1" "$2" "${channel[$1]}"; }
+if [ "$channels" -gt 1 ]; then
+  server=$(discord 0 server)
+fi
+# The channels of scenarios 1 and 3's account, its home first.
+account_channels() {
+  if [ "$channels" -gt 1 ]; then
+    discord_py 0 category "$server" "$category"
+  else
+    echo "${channel[0]}"
+  fi
+}
+home_channel() { account_channels | head -1; }
+# on_account COMMAND: discord.py's COMMAND on each of the account's
+# channels, its numbers summed.
+on_account() {
+  local c
+  for c in $(account_channels); do
+    ZENKUMO_DISCORD_API=${api[0]} python3 -I "$here/discord.py" "$1" "$c"
+  done | awk '{ n += $1 } END { print n + 0 }'
+}
+clear_channels() {
+  discord 0 clear >/dev/null && discord 1 clear >/dev/null &&
+    if [ "$channels" -gt 1 ]; then discord_py 0 drop "$server" "$category" >/dev/null; fi
+}
 
 cleanup() {
   [ -n "$instance" ] && kill "$instance" 2>/dev/null || true
@@ -116,14 +154,25 @@ on() {
 }
 # new_drive HOME N...: a drive at a Replication Factor of one per channel
 # N, with a Storage Account on each.
+# new_drive HOME account: a drive on scenarios 1 and 3's account.
 new_drive() {
   local home=$1 n
   shift
   on "$home" init --replication-factor $# >/dev/null
   for n in "$@"; do
-    ZENKUMO_DISCORD_API=${api[$n]} on "$home" account add "channel-$n" discord \
-      --channel "${channel[$n]}" >/dev/null
+    if [ "$n" = account ] && [ "$channels" -gt 1 ]; then
+      ZENKUMO_DISCORD_API=${api[0]} on "$home" account add "$category" discord \
+        --server "$server" --channels "$channels" >/dev/null
+    elif [ "$n" = account ]; then
+      new_drive_account "$home" 0
+    else
+      new_drive_account "$home" "$n"
+    fi
   done
+}
+new_drive_account() {
+  ZENKUMO_DISCORD_API=${api[$2]} on "$1" account add "channel-$2" discord \
+    --channel "${channel[$2]}" >/dev/null
 }
 # serve HOME: an Instance on the drive, unlocked, with an App Password of
 # its Owner for curl. Its log is kept for its rate limits.
@@ -160,10 +209,11 @@ timed() {
 
 clear_channels
 record "large file size" "$((big_bytes / MIB))" MiB
+record "channels" "$channels" channels
 
-step "1. a file of $big_file on one channel"
+step "1. a file of $big_file on $channels channel(s)"
 home=$work/big
-new_drive "$home" 0
+new_drive "$home" account
 serve "$home"
 dav -X MKCOL "$url/dav/during" -o /dev/null
 printf 'a small file\n' | dav -T - "$url/dav/during/a.txt" -o /dev/null
@@ -173,7 +223,7 @@ head -c "$big_bytes" /dev/urandom |
 upload=$!
 # Under way once its first Chunk is on the channel, beside the small file's.
 for _ in $(seq 600); do
-  [ "$(discord 0 count)" -ge 2 ] && break
+  [ "$(on_account count)" -ge 2 ] && break
   kill -0 "$upload" 2>/dev/null || break
   sleep 0.2
 done
@@ -198,23 +248,23 @@ record "rename during the upload" "$(ms "$rename_secs")" ms
 record "folder listing during the upload" "$(ms "$list_secs")" ms
 record "small download during the upload" "$(ms "$small_secs")" ms
 
-chunks=$(discord 0 count)
+chunks=$(on_account count)
 start=$(date +%s.%N)
 answer_secs=$(timed 204 dav -X DELETE "$url/dav/big.bin")
 # Its Chunks are gone once only the small file's is left.
 left=$chunks
 for _ in $(seq 900); do
-  left=$(discord 0 count)
+  left=$(on_account count)
   [ "$left" -le 1 ] && break
   sleep 2
 done
-[ "$left" -le 1 ] || fail "the large file's Chunks were still on the channel after 30 minutes: $left"
+[ "$left" -le 1 ] || fail "the large file's Chunks were still on the account after 30 minutes: $left"
 gone_secs=$(since "$start")
 record "Chunks of the large file" "$((chunks - 1))" messages
 record "delete large file, until the Instance answers" "$(awk -v s="$answer_secs" 'BEGIN { printf "%.2f", s }')" s
 record "delete large file, until its Chunks are gone" "$gone_secs" s
 unserve
-record "pins after a large file" "$(discord 0 pins)" pins
+record "pins after a large file" "$(on_account pins)" pins
 clear_channels
 
 step "2. a file of $big_file at a Replication Factor of 2, over two channels"
@@ -241,9 +291,9 @@ record "WebDAV get, large file, Replication Factor 2" "$(mibps "$big_bytes" "$ge
 unserve
 clear_channels
 
-step "3. a drive of $files small files on one channel"
+step "3. a drive of $files small files on $channels channel(s)"
 home=$work/many
-new_drive "$home" 0
+new_drive "$home" account
 serve "$home"
 dav -X MKCOL "$url/dav/files" -o /dev/null
 for ((i = 0; i < files; i++)); do
@@ -266,13 +316,29 @@ unserve
 start=$(date +%s.%N)
 on "$home" snapshot >/dev/null
 record "Catalog Snapshot, $files files" "$(since "$start")" s
-record "pins after $files files" "$(discord 0 pins)" pins
+record "pins after $files files" "$(on_account pins)" pins
 restored=$work/restored
 start=$(date +%s.%N)
-ZENKUMO_DISCORD_API=${api[0]} on "$restored" restore discord --channel "${channel[0]}" >/dev/null
+ZENKUMO_DISCORD_API=${api[0]} on "$restored" restore discord --channel "$(home_channel)" >/dev/null
 record "restore, $files files" "$(since "$start")" s
 [ "$(on "$restored" ls /files | wc -l)" -eq "$files" ] || fail "the restored drive lists other than $files files"
 [ "$(on "$restored" get /files/file-7.txt -)" = "file 7" ] || fail "a restored file reads back wrong"
+clear_channels
+
+step "4. $files small files on $channels channel(s), eight at a time"
+home=$work/together
+new_drive "$home" account
+serve "$home"
+dav -X MKCOL "$url/dav/files" -o /dev/null
+start=$(date +%s.%N)
+dav --parallel --parallel-max 8 -K "$work/put.curl" -w '%{http_code}\n' > "$work/put.codes"
+put_secs=$(since "$start")
+bad=$(grep -cvx 201 "$work/put.codes" || true)
+[ "$bad" -eq 0 ] || fail "$bad small uploads at once failed"
+[ "$(dav "$url/dav/files/file-7.txt")" = "file 7" ] || fail "a small file put at once reads back wrong"
+record "WebDAV put, $files small files, eight at a time" "$put_secs" s
+record "messages for $files small files, eight at a time" "$(on_account count)" messages
+unserve
 
 # Every Instance run's own count, from its log when it stopped.
 read -r limited waited < <(sed -n 's/.*Discord rate limited \([0-9]*\) request(s); waited \([0-9.]*\)s.*/\1 \2/p' \
