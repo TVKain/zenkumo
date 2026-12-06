@@ -307,6 +307,24 @@ impl FakeDiscord {
         }
     }
 
+    /// Posts and pins blob `filename`, as an older Zenkumo pinned its
+    /// Catalog Snapshots.
+    pub fn post_pinned(&self, filename: &str) {
+        let mut state = self.state();
+        state.next_id += 1;
+        state.next_pin += 1;
+        let (id, order) = (state.next_id, state.next_pin);
+        state.messages.insert(
+            id,
+            Stored {
+                filename: filename.into(),
+                data: b"old".to_vec(),
+                pinned: Some(order),
+                notice_for: None,
+            },
+        );
+    }
+
     /// Lists pins `n` to a page instead of 50.
     pub fn set_pins_page(&self, n: usize) {
         self.state().pins_page = Some(n);

@@ -25,18 +25,20 @@ pub fn owner_marker(bytes: &[u8]) -> bool {
     )
 }
 
-/// Reads a Catalog Snapshot's header and, when its costs are cheap enough
-/// to try many times, unlocks the Master Key it carries. `None` if the
-/// header is not one; else whether the Master Key unlocked.
+/// Reads a Catalog Snapshot index and, where their costs are cheap enough
+/// to try many times, unlocks the Master Keys it carries. `None` if the
+/// index is not one; else whether any Master Key unlocked.
 #[must_use]
-pub fn snapshot_header(bytes: &[u8]) -> Option<bool> {
-    let header = snapshot::parse_header(bytes)?;
-    let kdf = header.locked_master_key.kdf;
-    // The bounds themselves are tested directly; here, the decoding.
-    if kdf.memory_kib > 64 || kdf.iterations > 2 || kdf.parallelism > 2 {
-        return Some(false);
-    }
-    Some(MasterKey::unlock(PASSPHRASE, &header.locked_master_key).is_ok())
+pub fn snapshot_index(bytes: &[u8]) -> Option<bool> {
+    let headers = snapshot::parse_index(bytes)?;
+    Some(headers.iter().any(|header| {
+        let kdf = header.locked_master_key.kdf;
+        // The bounds themselves are tested directly; here, the decoding.
+        kdf.memory_kib <= 64
+            && kdf.iterations <= 2
+            && kdf.parallelism <= 2
+            && MasterKey::unlock(PASSPHRASE, &header.locked_master_key).is_ok()
+    }))
 }
 
 /// Opens bytes as part `index` of `parts` of snapshot `seq`.

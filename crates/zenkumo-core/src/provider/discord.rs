@@ -3,8 +3,9 @@
 //! [`BlobId`]; the message ID is the blob's [`Locator`].
 //!
 //! Attachment download links expire, so none is ever kept: every read asks
-//! Discord for the message afresh. Blobs Zenkumo finds without a Locator
-//! (IDs starting `zenkumo-`) are pinned, and found by listing the pins.
+//! Discord for the message afresh. The two blobs Zenkumo finds without a
+//! Locator, the Owner Marker and the Catalog Snapshot index, are pinned and
+//! found by listing the pins; a channel holds no other pins of Zenkumo's.
 //! Discord does not meter storage, so it reports no free space.
 //!
 //! Connecting makes no request. Adding the account checks the bot's
@@ -18,12 +19,12 @@ use serde::Deserialize;
 use ureq::Body;
 use ureq::http::Response;
 
-use super::{BlobId, Locator, Provider, ProviderError};
+use super::{BlobId, FOUND_BY_ID, Locator, Provider, ProviderError};
 
 pub(super) const API: &str = "https://discord.com/api/v10";
 
-/// Blobs found through the channel's pins rather than by Locator.
-const WELL_KNOWN: &str = "zenkumo-";
+/// What every blob but a Chunk is named starting with.
+const ZENKUMO: &str = "zenkumo-";
 
 /// Rate-limited this many times in a row, a request gives up.
 const MAX_RATE_LIMITED: u32 = 5;
@@ -81,6 +82,14 @@ impl Message {
     /// Whether the message carries blob `id`.
     fn holds(&self, id: &BlobId) -> bool {
         self.attachments.iter().any(|a| a.filename == id)
+    }
+
+    /// Whether the message is a pin of Zenkumo's that should not be: one
+    /// an older Zenkumo pinned, such as a Catalog Snapshot's part.
+    fn stale_pin(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|a| a.filename.starts_with(ZENKUMO) && !FOUND_BY_ID.contains(&a.filename.as_str()))
     }
 }
 
@@ -288,7 +297,14 @@ impl DiscordProvider {
     /// The messages holding pinned blob `id`, oldest first. Listed afresh
     /// every time: another Zenkumo Instance may have replaced them.
     fn pinned(&self, id: &BlobId) -> Result<Vec<String>, ProviderError> {
+        Ok(self.pins(id)?.0)
+    }
+
+    /// The messages holding pinned blob `id`, oldest first, and the
+    /// [stale pins](Message::stale_pin).
+    fn pins(&self, id: &BlobId) -> Result<(Vec<String>, Vec<String>), ProviderError> {
         let mut found = Vec::new();
+        let mut stale = Vec::new();
         let url = format!("{}/messages/pins", self.channel_url);
         let limit = PINS_PAGE.to_string();
         let mut before: Option<String> = None;
@@ -301,6 +317,8 @@ impl DiscordProvider {
             for pin in &page.items {
                 if pin.message.holds(id) {
                     found.push(pin.message.id.clone());
+                } else if pin.message.stale_pin() {
+                    stale.push(pin.message.id.clone());
                 }
             }
             before = page.items.last().map(|p| p.pinned_at.clone());
@@ -310,7 +328,7 @@ impl DiscordProvider {
         }
         // Message IDs grow with time.
         found.sort_by_key(|m| (m.len(), m.clone()));
-        Ok(found)
+        Ok((found, stale))
     }
 
     /// The messages among the channel's newest that hold blob `id`: where a
@@ -331,7 +349,7 @@ impl DiscordProvider {
         id: &BlobId,
         at: Option<&Locator>,
     ) -> Result<Vec<String>, ProviderError> {
-        if id.starts_with(WELL_KNOWN) {
+        if FOUND_BY_ID.contains(&id) {
             return self.pinned(id);
         }
         if let Some(Locator(message)) = at {
@@ -345,11 +363,11 @@ impl DiscordProvider {
 
 impl Provider for DiscordProvider {
     fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
-        if !id.starts_with(WELL_KNOWN) {
+        if !FOUND_BY_ID.contains(&id) {
             return Ok(Some(Locator(self.post(id, data)?)));
         }
         // Pinned before the old copy goes, so a failure leaves one in place.
-        let old = self.pinned(id)?;
+        let (old, stale) = self.pins(id)?;
         let message = self.post(id, data)?;
         if let Err(e) = self.pin(&message) {
             let _ = self.delete_message(&message);
@@ -357,7 +375,7 @@ impl Provider for DiscordProvider {
         }
         // The newest pinned copy is the one read, so a stale copy that will
         // not delete is left to delete next time.
-        for stale in old {
+        for stale in old.into_iter().chain(stale) {
             let _ = self.delete_message(&stale);
         }
         Ok(Some(Locator(message)))

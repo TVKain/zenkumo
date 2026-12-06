@@ -18,6 +18,15 @@ pub type BlobId = str;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locator(pub(crate) String);
 
+/// The Owner Marker's blob.
+pub(crate) const OWNER_MARKER: &BlobId = "zenkumo-owner";
+
+/// The blob listing the Catalog Snapshots kept on an account.
+pub(crate) const SNAPSHOT_INDEX: &BlobId = "zenkumo-snapshots";
+
+/// The blobs Zenkumo looks up by ID alone, with no [`Locator`].
+pub(crate) const FOUND_BY_ID: [&BlobId; 2] = [OWNER_MARKER, SNAPSHOT_INDEX];
+
 /// What Zenkumo needs to reach one Storage Account on its Provider. Stored
 /// encrypted in the Catalog.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -168,12 +177,15 @@ pub enum ProviderError {
 /// What every Provider adapter must offer: opaque blob storage, addressed
 /// by [`BlobId`]. How a Provider stores and finds blobs is its own affair;
 /// where it needs more than the ID, it returns a [`Locator`] for Zenkumo to
-/// keep and pass back. Blobs Zenkumo looks up with no Locator, such as the
-/// Owner Marker and Catalog Snapshots, have IDs starting `zenkumo-`. It is
-/// `Send` so the Instance can serve its Drive from any thread.
+/// keep and pass back. Zenkumo looks up two blobs with no Locator: the Owner
+/// Marker and the Catalog Snapshot index ([`FOUND_BY_ID`]). Every blob that
+/// is not a Chunk has an ID starting `zenkumo-`. It is `Send` so the
+/// Instance can serve its Drive from any thread.
 pub trait Provider: Send {
-    /// Stores `data` as blob `id`. A blob whose ID starts `zenkumo-` replaces
-    /// any of that ID; Zenkumo stores any other ID once per account.
+    /// Stores `data` as blob `id`. A blob [`FOUND_BY_ID`] replaces any of
+    /// that ID; Zenkumo stores any other ID once per account, but for a
+    /// Catalog Snapshot's parts, which may be stored again under the same ID
+    /// while the old copy is still listed.
     fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError>;
     fn get_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<Vec<u8>, ProviderError>;
     /// Deleting a blob that does not exist succeeds.

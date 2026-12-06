@@ -39,12 +39,17 @@ fn a_file_reads_back_after_its_download_links_expire() {
     assert_eq!(get(&f, "/file"), b"data");
 }
 
-/// The messages holding Chunks, not the pinned Owner Marker and snapshots.
+/// Whether a message holds a Chunk, not the Owner Marker or a snapshot.
+fn holds_a_chunk(m: &zenkumo_core::testing::FakeMessage) -> bool {
+    !m.notice && !m.filename.starts_with("zenkumo-")
+}
+
+/// The messages holding Chunks.
 fn chunk_messages(discord: &FakeDiscord) -> usize {
     discord
         .messages()
         .iter()
-        .filter(|m| !m.pinned && !m.notice)
+        .filter(|m| holds_a_chunk(m))
         .count()
 }
 
@@ -139,19 +144,7 @@ fn the_drive_restores_when_the_pins_take_many_pages() {
     assert_eq!(out, b"more");
 }
 
-#[test]
-fn replacing_a_pinned_blob_leaves_one_copy() {
-    let (mut f, discord) = with_discord(1);
-    let pinned = || discord.messages().iter().filter(|m| m.pinned).count();
-    // Enough to fill every snapshot slot.
-    for n in 0..4 {
-        f.drive.put(&format!("/{n}"), &b"data"[..]).unwrap();
-    }
-    let before = pinned();
-
-    f.drive.put("/last", &b"more"[..]).unwrap();
-
-    assert_eq!(pinned(), before);
+fn pinned_names(discord: &FakeDiscord) -> Vec<String> {
     let mut names: Vec<_> = discord
         .messages()
         .into_iter()
@@ -159,10 +152,65 @@ fn replacing_a_pinned_blob_leaves_one_copy() {
         .map(|m| m.filename)
         .collect();
     names.sort();
-    assert!(
-        names.windows(2).all(|w| w[0] != w[1]),
-        "one message per pinned blob: {names:?}"
+    names
+}
+
+#[test]
+fn a_channel_keeps_two_pins_however_many_snapshots() {
+    let (mut f, discord) = with_discord(1);
+    // More than the snapshots kept.
+    for n in 0..5 {
+        f.drive.put(&format!("/{n}"), &b"data"[..]).unwrap();
+    }
+
+    assert_eq!(
+        pinned_names(&discord),
+        ["zenkumo-owner", "zenkumo-snapshots"]
     );
+    let parts = discord
+        .messages()
+        .into_iter()
+        .filter(|m| m.filename.starts_with("zenkumo-snapshot-"))
+        .count();
+    assert_eq!(parts, 3, "one part for each snapshot kept");
+}
+
+#[test]
+fn pins_an_older_zenkumo_left_go_on_the_next_snapshot() {
+    let (mut f, discord) = with_discord(1);
+    discord.post_pinned("zenkumo-snapshot-0");
+    discord.post_pinned("zenkumo-snapshot-0-0");
+    discord.chat(1);
+
+    f.drive.put("/file", &b"data"[..]).unwrap();
+
+    assert_eq!(
+        pinned_names(&discord),
+        ["zenkumo-owner", "zenkumo-snapshots"]
+    );
+    assert!(
+        discord.messages().iter().any(|m| m.filename == "cat.png"),
+        "someone else's message stays"
+    );
+}
+
+#[test]
+fn a_snapshot_never_rewrites_the_owner_marker() {
+    let (mut f, discord) = with_discord(1);
+    let marker = || {
+        discord
+            .messages()
+            .into_iter()
+            .find(|m| m.filename == "zenkumo-owner")
+            .unwrap()
+            .id
+    };
+    let before = marker();
+
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    f.drive.snapshot().unwrap();
+
+    assert_eq!(marker(), before);
 }
 
 #[test]
@@ -330,11 +378,7 @@ fn a_file_reads_back_after_others_post_in_the_channel() {
 fn scrub_finds_a_chunk_whose_message_was_deleted() {
     let (mut f, discord) = with_discord(1);
     f.drive.put("/file", &b"data"[..]).unwrap();
-    let chunk = discord
-        .messages()
-        .into_iter()
-        .find(|m| !m.pinned && !m.notice)
-        .unwrap();
+    let chunk = discord.messages().into_iter().find(holds_a_chunk).unwrap();
 
     discord.delete(&chunk.id);
 
