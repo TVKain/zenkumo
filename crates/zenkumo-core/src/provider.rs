@@ -178,11 +178,11 @@ pub enum ProviderError {
 /// by [`BlobId`]. How a Provider stores and finds blobs is its own affair;
 /// where it needs more than the ID, it returns a [`Locator`] for Zenkumo to
 /// keep and pass back. Zenkumo looks up two blobs with no Locator: the Owner
-/// Marker and the Catalog Snapshot index ([`FOUND_BY_ID`]). Every blob that
+/// Marker and the Catalog Snapshot index (`FOUND_BY_ID`). Every blob that
 /// is not a Chunk has an ID starting `zenkumo-`. It is `Send` so the
 /// Instance can serve its Drive from any thread.
 pub trait Provider: Send {
-    /// Stores `data` as blob `id`. A blob [`FOUND_BY_ID`] replaces any of
+    /// Stores `data` as blob `id`. A blob `FOUND_BY_ID` replaces any of
     /// that ID; Zenkumo stores any other ID once per account, but for a
     /// Catalog Snapshot's parts, which may be stored again under the same ID
     /// while the old copy is still listed.
