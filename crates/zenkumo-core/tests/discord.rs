@@ -808,3 +808,78 @@ fn a_discord_account_has_1_to_500_channels() {
         assert!(message.contains("1 to 500"), "{message}");
     }
 }
+
+/// Puts each of `files` at once, as an Instance does: the uploads run
+/// together, outside the Drive.
+fn put_at_once(f: &mut Fixture, files: &[(String, Vec<u8>)]) {
+    let drive = std::sync::Mutex::new(&mut f.drive);
+    std::thread::scope(|scope| {
+        for (path, data) in files {
+            let drive = &drive;
+            scope.spawn(move || {
+                let (mut put, upload) = {
+                    let mut d = drive.lock().unwrap();
+                    let mut put = d.begin_put(path).unwrap();
+                    let upload = d.prepare_chunk(&mut put, data.len()).unwrap();
+                    (put, upload)
+                };
+                let done = upload.run(data);
+                let mut d = drive.lock().unwrap();
+                d.record_chunk(&mut put, done).unwrap();
+                d.finish_put(put).unwrap();
+            });
+        }
+    });
+}
+
+fn small_files(n: usize) -> Vec<(String, Vec<u8>)> {
+    (0..n)
+        .map(|i| (format!("/file-{i}"), format!("content {i}").into_bytes()))
+        .collect()
+}
+
+#[test]
+fn small_files_put_at_once_share_messages() {
+    let (mut f, discord) = with_discord(1);
+    discord.set_latency(std::time::Duration::from_millis(50));
+    let files = small_files(30);
+
+    put_at_once(&mut f, &files);
+
+    let messages = chunk_messages(&discord);
+    assert!(messages < 30, "{messages} messages for 30 files");
+    assert!(
+        discord
+            .messages()
+            .iter()
+            .any(|m| holds_a_chunk(m) && m.filenames.len() > 1),
+        "some message holds more than one Chunk"
+    );
+    discord.set_latency(std::time::Duration::ZERO);
+    for (path, data) in &files {
+        assert_eq!(&get(&f, path), data, "{path}");
+    }
+}
+
+#[test]
+fn a_shared_message_is_deleted_only_with_its_last_chunk() {
+    let (mut f, discord) = with_discord(1);
+    discord.set_latency(std::time::Duration::from_millis(50));
+    let files = small_files(30);
+    put_at_once(&mut f, &files);
+    discord.set_latency(std::time::Duration::ZERO);
+    let (kept, gone) = files.split_last().unwrap();
+
+    for (path, _) in gone {
+        f.drive.rm(path).unwrap();
+    }
+
+    assert_eq!(chunk_messages(&discord), 1, "the kept file's message stays");
+    assert_eq!(&get(&f, &kept.0), &kept.1);
+    assert_eq!(f.drive.garbage_left().unwrap(), 0);
+
+    f.drive.rm(&kept.0).unwrap();
+
+    assert_eq!(chunk_messages(&discord), 0);
+    assert_eq!(f.drive.garbage_left().unwrap(), 0);
+}

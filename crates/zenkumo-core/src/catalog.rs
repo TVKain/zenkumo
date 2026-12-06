@@ -1206,6 +1206,28 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Whether a Replica on `account_id` has its blob at `locator`.
+    pub fn replica_at(&self, account_id: i64, locator: &Locator) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM replicas WHERE account_id = ?1 AND locator = ?2 LIMIT 1",
+                params![account_id, locator.0],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The blobs of garbage on `account_id` at `locator`.
+    pub fn garbage_at(&self, account_id: i64, locator: &Locator) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blob_id FROM garbage WHERE account_id = ?1 AND locator = ?2")?;
+        let rows = stmt.query_map(params![account_id, locator.0], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Records that the Replica's blob is now at `locator`, as when it moved
     /// within its Storage Account. A Replica forgotten meanwhile left its
     /// blob as garbage: that is then pointed at the new blob, so the new

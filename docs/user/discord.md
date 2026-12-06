@@ -2,6 +2,8 @@
 
 A Discord Storage Account is a bot that posts Replicas, as attachments, into a private category of channels in a server you own. The bot makes the category and its channels itself; more channels upload faster, since Discord limits how fast a bot posts in each one.
 
+Small files saved together share messages: Replicas waiting to go to the same channel are posted as one message of up to 10 attachments and 25 MiB, so a folder of small files uploads in far fewer posts. A message is deleted once nothing in it is still needed.
+
 1. **Make the bot.** In the [Discord Developer Portal](https://discord.com/developers/applications), choose New Application, then Bot, then Reset Token. Copy the token and keep it secret: it is the account's login.
 2. **Invite the bot.** In the Developer Portal, OAuth2 → URL Generator, choose the `bot` scope. Give it these permissions: Manage Channels, View Channels, Send Messages, Attach Files, Read Message History and Pin Messages. Open the URL and add the bot to your server.
 3. **Copy the server's ID.** Turn on Developer Mode (User Settings → Advanced), then right-click the server and choose Copy Server ID.
@@ -32,4 +34,4 @@ To restore the drive, give the bot token and the ID of the channel holding the p
 
 Discord doesn't say how much it holds, so a Discord account counts as unlimited unless you give it a Capacity Cap. See [Storage Accounts](storage-accounts.md).
 
-Leave the channels to the bot. Deleting its messages deletes Replicas, and the next [Scrub](upkeep.md) finds them gone.
+Leave the channels to the bot. Deleting its messages deletes Replicas, sometimes of several files at once, and the next [Scrub](upkeep.md) finds them gone.

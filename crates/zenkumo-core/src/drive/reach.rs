@@ -22,7 +22,7 @@ use super::{
 use crate::Result;
 use crate::catalog::{Garbage, ReplicaRef};
 use crate::crypto::MasterKey;
-use crate::provider::{Locator, ProviderError};
+use crate::provider::{Locator, Provider, ProviderError};
 
 /// Keeps a blob from garbage until dropped.
 pub(super) struct Hold {
@@ -214,7 +214,7 @@ impl Drive {
             let earlier = if expected {
                 let earlier = self.catalog.expected_blob(&id, account.id)?;
                 self.catalog.expect_blob(&id, account.id)?;
-                earlier
+                earlier.filter(|g| self.alone_at(g, account))
             } else {
                 None
             };
@@ -587,6 +587,9 @@ impl Drive {
             let Some(account) = self.storage_account(g.account_id) else {
                 continue;
             };
+            if !self.deletes_alone(&g, account) {
+                continue;
+            }
             let account = Arc::clone(account);
             holds
                 .entry(g.blob_id.clone())
@@ -598,6 +601,55 @@ impl Drive {
             instance_id: self.instance_id.clone(),
             holds: holds.into_values().collect(),
         })
+    }
+
+    /// Whether deleting garbage `g` deletes nothing else: always, but on
+    /// a Provider whose blobs share Locators. There, garbage on a Locator a
+    /// Replica still has is forgotten instead, to go with the last blob
+    /// there; and none is deleted while an upload to the account is still
+    /// to be recorded, or another blob there is still being read or
+    /// written, as that may share it.
+    fn deletes_alone(&self, g: &Garbage, account: &StorageAccount) -> bool {
+        let Some(at) = &g.locator else {
+            return true;
+        };
+        if !account.provider().is_ok_and(Provider::shares_locators) {
+            return true;
+        }
+        if self.in_flight.flow(account.id).unrecorded > 0 {
+            return false;
+        }
+        match self.catalog.replica_at(account.id, at) {
+            Ok(false) => {}
+            Ok(true) => {
+                let _ = self.catalog.forget_garbage(g);
+                return false;
+            }
+            Err(_) => return false,
+        }
+        self.only_garbage_at(g, at)
+    }
+
+    /// Whether deleting garbage `g` before uploading its blob again
+    /// deletes nothing else wanted: no Replica is at its Locator, nor
+    /// another blob still being read or written. If not, it is left where
+    /// it is, to go with the others there.
+    fn alone_at(&self, g: &Garbage, account: &StorageAccount) -> bool {
+        let Some(at) = &g.locator else {
+            return true;
+        };
+        if !account.provider().is_ok_and(Provider::shares_locators) {
+            return true;
+        }
+        self.catalog.replica_at(account.id, at).is_ok_and(|r| !r) && self.only_garbage_at(g, at)
+    }
+
+    /// Whether every other blob at `at`, where garbage `g` is, is garbage
+    /// no longer being read or written.
+    fn only_garbage_at(&self, g: &Garbage, at: &Locator) -> bool {
+        self.catalog
+            .garbage_at(g.account_id, at)
+            .is_ok_and(|blobs| blobs.iter().all(|b| *b == g.blob_id || !self.pins.holds(b)))
     }
 
     /// Forgets the garbage a [`GarbageDeletion`] deleted.

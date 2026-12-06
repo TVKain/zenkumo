@@ -24,6 +24,10 @@ const SOMEONE_ELSE: &str = "88";
 
 /// Discord's attachment limit without Nitro.
 const UPLOAD_LIMIT: usize = 10 * 1024 * 1024;
+/// Discord's most attachments on a message.
+const MAX_ATTACHMENTS: usize = 10;
+/// Discord's largest request posting a message.
+const REQUEST_LIMIT: usize = 25 * 1024 * 1024;
 
 /// How long a rate-limited request is told to wait.
 const RETRY_AFTER: Duration = Duration::from_millis(30);
@@ -89,8 +93,8 @@ struct Bucket {
 
 struct Stored {
     channel: u64,
-    filename: String,
-    data: Vec<u8>,
+    /// Its attachments, by file name.
+    files: Vec<(String, Vec<u8>)>,
     /// Order it was pinned in, if pinned.
     pinned: Option<u64>,
     /// The message this one announces was pinned: a system notice.
@@ -196,7 +200,10 @@ pub struct FakeMessage {
     pub id: String,
     /// The channel it is in.
     pub channel: String,
+    /// Its first attachment's file name; empty if it has none.
     pub filename: String,
+    /// Every attachment's file name.
+    pub filenames: Vec<String>,
     pub pinned: bool,
     /// A system notice that a message was pinned.
     pub notice: bool,
@@ -434,8 +441,7 @@ impl FakeDiscord {
                 id,
                 Stored {
                     channel: CHANNEL.parse().expect("an ID"),
-                    filename: "cat.png".into(),
-                    data: b"meow".to_vec(),
+                    files: vec![("cat.png".into(), b"meow".to_vec())],
                     pinned: None,
                     notice_for: None,
                     others: true,
@@ -455,8 +461,7 @@ impl FakeDiscord {
             id,
             Stored {
                 channel: CHANNEL.parse().expect("an ID"),
-                filename: filename.into(),
-                data: b"old".to_vec(),
+                files: vec![(filename.into(), b"old".to_vec())],
                 pinned: Some(order),
                 notice_for: None,
                 others: false,
@@ -484,7 +489,8 @@ impl FakeDiscord {
             .map(|(id, m)| FakeMessage {
                 id: id.to_string(),
                 channel: m.channel.to_string(),
-                filename: m.filename.clone(),
+                filename: m.files.first().map_or_else(String::new, |f| f.0.clone()),
+                filenames: m.files.iter().map(|f| f.0.clone()).collect(),
                 pinned: m.pinned.is_some(),
                 notice: m.notice_for.is_some(),
             })
@@ -520,12 +526,11 @@ fn handle(state: &Mutex<State>, hold: &Hold, base: &str, mut request: Request) {
     let mut body = Vec::new();
     if *request.method() == Method::Post {
         let _ = request.as_reader().read_to_end(&mut body);
-        let filename = request_header(&request, "Content-Type")
+        let files = request_header(&request, "Content-Type")
             .and_then(|t| t.split_once("boundary="))
-            .and_then(|(_, boundary)| attachment(&body, boundary))
-            .map(|(filename, _)| filename);
-        if let Some(filename) = filename {
-            hold.wait_if_held(&filename);
+            .map_or_else(Vec::new, |(_, boundary)| attachments(&body, boundary));
+        for (filename, _) in &files {
+            hold.wait_if_held(filename);
         }
     }
     let latency = lock(state).latency;
@@ -680,8 +685,7 @@ fn pin(state: &mut State, id: &str, channel: u64) -> Reply {
             notice,
             Stored {
                 channel,
-                filename: String::new(),
-                data: Vec::new(),
+                files: Vec::new(),
                 pinned: None,
                 notice_for: Some(id),
                 others: false,
@@ -830,26 +834,33 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
         "channel_id": m.channel.to_string(),
         "author": { "id": if m.others { SOMEONE_ELSE } else { BOT } },
         "pinned": m.pinned.is_some(),
-        "attachments": [{
-            "id": id.to_string(),
-            "filename": m.filename,
-            "size": m.data.len(),
-            "url": format!("{base}/cdn/{links}/{id}/{}?ex={expires:x}&is=0&hm=signed", m.filename),
-        }],
+        "attachments": m.files.iter().enumerate().map(|(n, (filename, data))| serde_json::json!({
+            "id": format!("{id}{n}"),
+            "filename": filename,
+            "size": data.len(),
+            "url": format!("{base}/cdn/{links}/{id}/{filename}?ex={expires:x}&is=0&hm=signed"),
+        })).collect::<Vec<_>>(),
     })
 }
 
 fn download(state: &State, link: &str) -> Reply {
     let mut parts = link.split('/');
-    let (Some(issued), Some(id)) = (parts.next(), parts.next()) else {
+    let (Some(issued), Some(id), Some(filename)) = (parts.next(), parts.next(), parts.next())
+    else {
         return error(404, 0);
     };
     if issued != state.links_issued.to_string() {
         return Response::from_data(&b"This content is no longer available."[..])
             .with_status_code(404);
     }
-    match id.parse().ok().and_then(|id: u64| state.messages.get(&id)) {
-        Some(m) => Response::from_data(m.data.clone()),
+    let filename = filename.split('?').next().unwrap_or_default();
+    match id
+        .parse()
+        .ok()
+        .and_then(|id: u64| state.messages.get(&id))
+        .and_then(|m| m.files.iter().find(|f| f.0 == filename))
+    {
+        Some((_, data)) => Response::from_data(data.clone()),
         None => error(404, 0),
     }
 }
@@ -861,18 +872,22 @@ fn post(state: &mut State, base: &str, request: &Request, body: &[u8], channel: 
     else {
         return error(400, 50035);
     };
-    let Some((filename, data)) = attachment(body, &boundary) else {
+    let files = attachments(body, &boundary);
+    if files.is_empty() {
         return error(400, 50035);
-    };
-    if data.len() > UPLOAD_LIMIT {
+    }
+    if files.len() > MAX_ATTACHMENTS {
+        return error(400, 30015);
+    }
+    let total: usize = files.iter().map(|f| f.1.len()).sum();
+    if files.iter().any(|f| f.1.len() > UPLOAD_LIMIT) || total > REQUEST_LIMIT {
         return error(413, 40005);
     }
     state.next_id += 1;
     let id = state.next_id;
     let stored = Stored {
         channel,
-        filename,
-        data,
+        files,
         pinned: None,
         notice_for: None,
         others: false,
@@ -886,28 +901,35 @@ fn post(state: &mut State, base: &str, request: &Request, body: &[u8], channel: 
     reply
 }
 
-/// The file in a `multipart/form-data` body.
-fn attachment(body: &[u8], boundary: &str) -> Option<(String, Vec<u8>)> {
+/// The files in a `multipart/form-data` body, in order.
+fn attachments(body: &[u8], boundary: &str) -> Vec<(String, Vec<u8>)> {
     let delimiter = format!("\r\n--{boundary}");
     let mut body = body.to_vec();
     body.splice(0..0, *b"\r\n");
+    let mut files = Vec::new();
     let mut rest = &body[..];
-    loop {
-        let start = position(rest, delimiter.as_bytes())? + delimiter.len();
-        rest = &rest[start..];
+    while let Some(start) = position(rest, delimiter.as_bytes()) {
+        rest = &rest[start + delimiter.len()..];
         if rest.starts_with(b"--") {
-            return None;
+            break;
         }
-        let headers_end = position(rest, b"\r\n\r\n")?;
+        let Some(headers_end) = position(rest, b"\r\n\r\n") else {
+            break;
+        };
         let headers = String::from_utf8_lossy(&rest[..headers_end]).into_owned();
         let content = &rest[headers_end + 4..];
-        let end = position(content, delimiter.as_bytes())?;
-        if headers.contains("name=\"files[0]\"") {
-            let filename = headers.split("filename=\"").nth(1)?.split('"').next()?;
-            return Some((filename.to_owned(), content[..end].to_vec()));
+        let Some(end) = position(content, delimiter.as_bytes()) else {
+            break;
+        };
+        if headers.contains("name=\"files[")
+            && let Some(filename) = headers.split("filename=\"").nth(1)
+            && let Some(filename) = filename.split('"').next()
+        {
+            files.push((filename.to_owned(), content[..end].to_vec()));
         }
         rest = &content[end..];
     }
+    files
 }
 
 fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -412,6 +412,20 @@ pub enum ProviderError {
     Io(#[from] io::Error),
 }
 
+impl ProviderError {
+    /// The same error again, for another blob that met it: several blobs
+    /// may go up in one request.
+    #[must_use]
+    pub fn again(&self) -> ProviderError {
+        match self {
+            ProviderError::Unavailable(why) => ProviderError::Unavailable(why.clone()),
+            ProviderError::NotFound(id) => ProviderError::NotFound(id.clone()),
+            ProviderError::OutOfSpace => ProviderError::OutOfSpace,
+            ProviderError::Io(e) => ProviderError::Io(io::Error::new(e.kind(), e.to_string())),
+        }
+    }
+}
+
 /// What every Provider adapter must offer: opaque blob storage, addressed
 /// by [`BlobId`]. How a Provider stores and finds blobs is its own affair;
 /// where it needs more than the ID, it returns a [`Locator`] for Zenkumo to
@@ -444,6 +458,13 @@ pub trait Provider: Send + Sync {
     /// a category; `None` for any other.
     fn channel_count(&self) -> Option<u32> {
         None
+    }
+    /// Whether blobs may share a [`Locator`], as several Chunks on one
+    /// Discord message do: deleting one deletes every blob there. Zenkumo
+    /// deletes such a blob only once no Replica on the account is there,
+    /// and no upload to the account is still to be recorded.
+    fn shares_locators(&self) -> bool {
+        false
     }
     /// The blobs on the account named as Zenkumo names them, but for the
     /// Owner Marker and the Catalog Snapshot index, a page at a time (#265):

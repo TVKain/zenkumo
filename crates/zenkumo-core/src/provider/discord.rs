@@ -1,6 +1,14 @@
 //! The Discord Provider: a bot posting into the channels of a server the
-//! user owns. Each blob is the single attachment on its own message, named
-//! by its [`BlobId`]; the channel and message are the blob's [`Locator`].
+//! user owns. Each blob is an attachment named by its [`BlobId`]; the
+//! channel and message are the blob's [`Locator`], and the blob is found in
+//! its message by name.
+//!
+//! Chunks waiting to post on the same channel at the same moment go up
+//! together, as one message of up to 10 attachments and 25 MiB (#287): a
+//! channel takes so many messages a second, however small. A Chunk with no
+//! post under way before it goes alone at once. Deleting any blob on a
+//! message deletes the message, so Zenkumo deletes one only once every
+//! blob on it is garbage ([`Provider::shares_locators`]).
 //!
 //! A Storage Account's channels are the text channels of a category
 //! Zenkumo made, or found, in the server (#285): Discord limits posting per
@@ -21,9 +29,9 @@
 //! permissions anyway: writing the Owner Marker reads the pins, posts and
 //! pins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -149,8 +157,60 @@ struct Channel {
     /// Discord's rate limits on it, as met so far: Discord limits each
     /// channel apart.
     limits: Mutex<Limits>,
-    /// Uploads to it under way.
+    /// Uploads to it under way, posting or waiting to.
     uploading: AtomicUsize,
+    /// Chunks waiting to post on it, and how many posts are under way.
+    queue: Mutex<Queue>,
+    /// A post on it ended.
+    posted: Condvar,
+}
+
+/// Posts under way on a channel at once. Discord answers each post in
+/// well under a second but lets a channel have about one a second, so two
+/// keep it busy; Chunks arriving meanwhile wait and go up together.
+const POSTS_AT_ONCE: usize = 2;
+/// The most attachments on a message: Discord's limit (error 30015).
+const MAX_ATTACHMENTS: usize = 10;
+/// The most bytes of attachments on a message: Discord takes requests of
+/// up to 25 MiB, and the rest of the request is well under the margin.
+const MAX_MESSAGE: usize = 25 * 1024 * 1024 - 64 * 1024;
+
+/// The Chunks waiting to post on a channel, each by its ticket.
+#[derive(Default)]
+struct Queue {
+    posting: usize,
+    next_ticket: u64,
+    waiting: VecDeque<Waiting>,
+    /// What became of the Chunks posted along with another's, until
+    /// their uploads take it.
+    posted: HashMap<u64, Result<String, ProviderError>>,
+}
+
+struct Waiting {
+    ticket: u64,
+    id: String,
+    data: Vec<u8>,
+}
+
+impl Queue {
+    /// Takes the waiting Chunks that fit on a message beside `bytes` of
+    /// others, oldest first.
+    fn take_fitting(&mut self, mut bytes: usize) -> Vec<Waiting> {
+        let mut taken = Vec::new();
+        while taken.len() + 1 < MAX_ATTACHMENTS
+            && self
+                .waiting
+                .front()
+                .is_some_and(|w| bytes + w.data.len() <= MAX_MESSAGE)
+        {
+            let Some(next) = self.waiting.pop_front() else {
+                break;
+            };
+            bytes += next.data.len();
+            taken.push(next);
+        }
+        taken
+    }
 }
 
 impl Channel {
@@ -160,6 +220,8 @@ impl Channel {
             url: format!("{api}/channels/{id}"),
             limits: Mutex::default(),
             uploading: AtomicUsize::new(0),
+            queue: Mutex::default(),
+            posted: Condvar::new(),
         }
     }
 
@@ -706,7 +768,18 @@ impl DiscordProvider {
     /// Posts `data` as a message's attachment named `id` on `channel`;
     /// returns the message ID.
     fn post(&self, channel: &Channel, id: &BlobId, data: &[u8]) -> Result<String, ProviderError> {
-        let (content_type, body) = multipart(id, data)?;
+        self.post_files(channel, &[(id, data)])
+    }
+
+    /// Posts `files` as a message's attachments, each named by its blob
+    /// ID, on `channel`; returns the message ID.
+    fn post_files(
+        &self,
+        channel: &Channel,
+        files: &[(&BlobId, &[u8])],
+    ) -> Result<String, ProviderError> {
+        let (content_type, body) = multipart(files)?;
+        let id = files.first().map_or("", |f| f.0);
         let url = format!("{}/messages", channel.url);
         let reply = self.api(channel, POST_MESSAGE, id, |auth| {
             self.agent
@@ -873,6 +946,75 @@ impl DiscordProvider {
         let mut found = self.recent(id)?;
         found.sort_by_key(|(_, m)| (m.len(), m.clone()));
         Ok(found)
+    }
+
+    /// Posts Chunk `id` on `channel`: at once, along with any Chunks
+    /// waiting there, if fewer than [`POSTS_AT_ONCE`] posts are under way;
+    /// otherwise it waits, to go up with the next post. Returns the message
+    /// ID.
+    fn post_chunk(
+        &self,
+        channel: &Channel,
+        id: &BlobId,
+        data: &[u8],
+    ) -> Result<String, ProviderError> {
+        let mut queue = lock(&channel.queue);
+        if queue.posting < POSTS_AT_ONCE {
+            queue.posting += 1;
+            let others = queue.take_fitting(data.len());
+            drop(queue);
+            return self.post_together(channel, (id, data), others);
+        }
+        let ticket = queue.next_ticket;
+        queue.next_ticket += 1;
+        queue.waiting.push_back(Waiting {
+            ticket,
+            id: id.to_owned(),
+            data: data.to_vec(),
+        });
+        loop {
+            queue = channel
+                .posted
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(posted) = queue.posted.remove(&ticket) {
+                return posted;
+            }
+            if queue.posting < POSTS_AT_ONCE
+                && let Some(at) = queue.waiting.iter().position(|w| w.ticket == ticket)
+            {
+                let mine = queue.waiting.remove(at).expect("found");
+                queue.posting += 1;
+                let others = queue.take_fitting(mine.data.len());
+                drop(queue);
+                return self.post_together(channel, (id, &mine.data), others);
+            }
+        }
+    }
+
+    /// Posts `first` and `others` as one message on `channel`, ends the
+    /// post, and tells the others what became of it.
+    fn post_together(
+        &self,
+        channel: &Channel,
+        first: (&BlobId, &[u8]),
+        others: Vec<Waiting>,
+    ) -> Result<String, ProviderError> {
+        let mut files = vec![first];
+        files.extend(others.iter().map(|w| (w.id.as_str(), &w.data[..])));
+        let posted = self.post_files(channel, &files);
+        let mut queue = lock(&channel.queue);
+        queue.posting -= 1;
+        for other in others {
+            let theirs = match &posted {
+                Ok(message) => Ok(message.clone()),
+                Err(e) => Err(e.again()),
+            };
+            queue.posted.insert(other.ticket, theirs);
+        }
+        drop(queue);
+        channel.posted.notify_all();
+        posted
     }
 
     /// The channel to post a Chunk on: the one with fewest uploads under
@@ -1081,7 +1223,7 @@ impl Provider for DiscordProvider {
         if !id.starts_with(ZENKUMO) {
             let channel = self.quietest();
             let _uploading = Uploading::begin(&channel);
-            let message = self.post(&channel, id, data)?;
+            let message = self.post_chunk(&channel, id, data)?;
             return Ok(Some(self.locator(&channel, message)));
         }
         let home = &self.home;
@@ -1138,9 +1280,14 @@ impl Provider for DiscordProvider {
         Ok(None)
     }
 
-    /// Two at a time per channel: Discord limits posting per channel.
+    /// Per channel, the posts under way and a message's worth waiting to
+    /// go up together next.
     fn uploads_at_once(&self) -> usize {
-        2 * self.active().len()
+        (POSTS_AT_ONCE + MAX_ATTACHMENTS) * self.active().len()
+    }
+
+    fn shares_locators(&self) -> bool {
+        true
     }
 
     fn channel_count(&self) -> Option<u32> {
@@ -1198,26 +1345,41 @@ fn unreachable_discord(e: &ureq::Error) -> ProviderError {
     ProviderError::Unavailable(format!("cannot reach Discord: {e}"))
 }
 
-/// A `multipart/form-data` body posting `data` as the attachment `id`.
-fn multipart(id: &BlobId, data: &[u8]) -> Result<(String, Vec<u8>), ProviderError> {
+/// A `multipart/form-data` body posting `files` as attachments, each
+/// named by its blob ID.
+fn multipart(files: &[(&BlobId, &[u8])]) -> Result<(String, Vec<u8>), ProviderError> {
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|e| ProviderError::Io(std::io::Error::other(e)))?;
     let boundary = format!("zenkumo-{}", hex::encode(random));
-    let payload = serde_json::json!({ "attachments": [{ "id": 0, "filename": id }] });
-    let mut body = Vec::with_capacity(data.len() + 512);
+    let attachments: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(n, (id, _))| serde_json::json!({ "id": n, "filename": id }))
+        .collect();
+    let payload = serde_json::json!({ "attachments": attachments });
+    let size: usize = files.iter().map(|f| f.1.len() + 256).sum();
+    let mut body = Vec::with_capacity(size + 512);
     body.extend(
         format!(
             "--{boundary}\r\n\
              Content-Disposition: form-data; name=\"payload_json\"\r\n\
              Content-Type: application/json\r\n\r\n\
-             {payload}\r\n\
-             --{boundary}\r\n\
-             Content-Disposition: form-data; name=\"files[0]\"; filename=\"{id}\"\r\n\
-             Content-Type: application/octet-stream\r\n\r\n"
+             {payload}\r\n"
         )
         .as_bytes(),
     );
-    body.extend(data);
-    body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+    for (n, (id, data)) in files.iter().enumerate() {
+        body.extend(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"files[{n}]\"; filename=\"{id}\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend(*data);
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{boundary}--\r\n").as_bytes());
     Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
