@@ -370,15 +370,15 @@ fn an_upload_stores_each_chunk_as_it_arrives_not_once_it_ends() {
     stream.flush().unwrap();
 
     // Two whole Chunks have come; the upload is still open.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while chunk_blobs(&blobs).len() < before + 2 && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while chunk_blobs(&blobs).len() < before + 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(chunk_blobs(&blobs).len(), before + 2);
 
     drop(stream);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while chunk_blobs(&blobs).len() > before && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while chunk_blobs(&blobs).len() > before && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(chunk_blobs(&blobs).len(), before);
@@ -516,7 +516,15 @@ fn two_machines_putting_one_path_at_once_leave_one_whole_file_and_no_extra_chunk
         got.body == pattern(1, BIG) || got.body == pattern(2, BIG),
         "same.bin is neither upload whole"
     );
-    assert_eq!(chunk_blobs(&tmp.path().join("blobs")).len(), 3);
+    // The other upload's Chunks are Garbage, deleted in the background
+    // once the PUT has answered (#267).
+    let started = Instant::now();
+    let mut left = chunk_blobs(&tmp.path().join("blobs")).len();
+    while left != 3 && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+        left = chunk_blobs(&tmp.path().join("blobs")).len();
+    }
+    assert_eq!(left, 3);
 }
 
 #[test]
