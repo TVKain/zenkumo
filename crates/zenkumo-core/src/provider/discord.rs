@@ -204,7 +204,7 @@ struct Channel {
 /// channels it spreads them over (#295, #296): so two keep it busy, and
 /// Chunks arriving meanwhile wait and go up together, as many to a message
 /// as fit.
-const POSTS_AT_ONCE: usize = 4;
+const POSTS_AT_ONCE: usize = 2;
 /// The most attachments on a message: Discord's limit (error 30015).
 const MAX_ATTACHMENTS: usize = 10;
 /// The most bytes of attachments on a message: Discord takes requests of
