@@ -327,6 +327,29 @@ impl Placing {
     }
 }
 
+impl Placing {
+    /// Gives up placing without uploading anything, as when the blob could
+    /// not be read: the accounts expecting it expect it no more.
+    pub(super) fn abandon(self) -> Placed {
+        let untouched = self
+            .candidates
+            .iter()
+            .filter(|c| c.expected && c.earlier.is_none())
+            .map(|c| c.account.id)
+            .collect();
+        Placed {
+            id: self.id,
+            new_holders: Ok(Vec::new()),
+            locators: Vec::new(),
+            untouched,
+            cleared: Vec::new(),
+            excluded: Vec::new(),
+            flights: Vec::new(),
+            _hold: self.hold,
+        }
+    }
+}
+
 /// Where a Replica's blob is, or why the Catalog could not say.
 type ReplicaLocator = Result<Option<Locator>, String>;
 
@@ -383,17 +406,18 @@ impl Sources {
     }
 }
 
-impl Drive {
-    /// Fetches the Replica of `chunk_id` on `account` and checks it.
-    pub(super) fn fetch_replica(&self, account: &StorageAccount, chunk_id: &str) -> ReplicaRead {
-        let locator = self
-            .catalog
-            .replica_locator(ReplicaRef {
-                chunk_id,
-                account_id: account.id,
+impl Sources {
+    /// Fetches and checks every Replica, each by its account's ID.
+    pub(super) fn check_each(&self) -> Vec<(i64, ReplicaRead)> {
+        self.replicas
+            .iter()
+            .map(|(account, locator)| {
+                (
+                    account.id,
+                    fetch(account, &self.chunk_id, locator, &self.key),
+                )
             })
-            .map_err(|e| e.to_string());
-        fetch(account, chunk_id, &locator, &self.key)
+            .collect()
     }
 }
 

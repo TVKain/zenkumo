@@ -23,7 +23,10 @@ pub use crypto::KdfCost;
 pub use drive::accounts::{
     NewStorageAccount, StorageAccountEdit, StorageAccountInfo, StorageAccountState, Takeover,
 };
-pub use drive::in_steps::{Progress, RemovalInProgress, RepairInProgress, ScrubInProgress};
+pub use drive::in_steps::{
+    Prepared, Progress, RemovalInProgress, RepairInProgress, ScrubInProgress, UpkeepTurn,
+    UpkeepTurnDone,
+};
 pub use drive::pinned::{ChunkFetch, PinnedFile};
 pub use drive::put::{ChunkUpload, PutInProgress, UploadedChunk};
 pub use drive::reach::{DeletedGarbage, GarbageDeletion};

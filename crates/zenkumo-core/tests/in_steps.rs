@@ -3,7 +3,7 @@
 //! (#143).
 
 use common::{Fixture, content};
-use zenkumo_core::{Progress, Removal, ReplicationFactor, ScrubReport};
+use zenkumo_core::{Prepared, Progress, Removal, ReplicationFactor, ScrubReport};
 
 mod common;
 
@@ -94,6 +94,70 @@ fn nothing_new_lands_on_an_account_being_drained() {
     assert_eq!(f.drive.storage_accounts().unwrap().len(), 1);
     assert_eq!(f.get("/old").unwrap(), content(2));
     assert_eq!(f.get("/new").unwrap(), content(1));
+}
+
+#[test]
+fn a_scrub_reaches_the_providers_while_files_are_renamed_and_deleted() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.mkdir("/Photos").unwrap();
+    f.drive.put("/Photos/cat.jpg", &content(1)[..]).unwrap();
+    f.drive.put("/gone", &content(1)[..]).unwrap();
+
+    let mut scrub = f.drive.begin_scrub().unwrap();
+    let mut turns = 0;
+    loop {
+        let Prepared::Reach(turn) = f.drive.prepare_scrub_step(&mut scrub).unwrap() else {
+            break;
+        };
+        // Made while the Chunk is read, without the Drive.
+        if turns == 0 {
+            f.drive.mv("/Photos", "/Pictures").unwrap();
+            f.drive.rm("/gone").unwrap();
+        }
+        let done = turn.run();
+        turns += 1;
+        if !f.drive.record_scrub_step(&mut scrub, done).unwrap() {
+            break;
+        }
+    }
+    let report = f.drive.finish_scrub(scrub).unwrap();
+
+    assert_eq!(turns, 2);
+    assert_eq!(report.missing + report.corrupt, 0, "{report:?}");
+    assert_eq!(f.get("/Pictures/cat.jpg").unwrap(), content(1));
+}
+
+#[test]
+fn a_drain_moves_a_replica_while_its_file_is_renamed_or_deleted() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.mkdir("/Photos").unwrap();
+    f.drive.put("/Photos/cat.jpg", &content(1)[..]).unwrap();
+    f.drive.put("/gone", &content(1)[..]).unwrap();
+    f.add_local("b");
+
+    let mut removal = f.drive.begin_removal("a", Removal::Drain).unwrap();
+    let mut first = true;
+    loop {
+        let Prepared::Reach(turn) = f.drive.prepare_drain_step(&mut removal).unwrap() else {
+            break;
+        };
+        if first {
+            f.drive.mv("/Photos", "/Pictures").unwrap();
+            f.drive.rm("/gone").unwrap();
+            first = false;
+        }
+        let done = turn.run();
+        if !f.drive.record_drain_step(&mut removal, done).unwrap() {
+            break;
+        }
+    }
+    f.drive.finish_removal(removal).unwrap();
+
+    assert_eq!(f.drive.storage_accounts().unwrap().len(), 1);
+    assert_eq!(f.get("/Pictures/cat.jpg").unwrap(), content(1));
+    assert!(f.blobs("a").is_empty(), "{:?}", f.blobs("a"));
 }
 
 #[test]

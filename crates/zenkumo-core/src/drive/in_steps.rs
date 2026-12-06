@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use super::accounts::Ownership;
+use super::reach::{Hold, Placed, Placing, Sources};
 use super::{
-    DrainedReplica, Drive, FetchedChunk, LastScrub, Removal, RemovalReport, RepairReport,
-    ReplicaRead, ScrubReport, Shortfall,
+    ChunkFailure, DrainedReplica, Drive, FetchedChunk, LastScrub, Removal, RemovalReport,
+    RepairReport, ReplicaRead, ScrubReport, Shortfall,
 };
 use crate::catalog::{HeldReplica, ReplicaRef};
 use crate::provider::ProviderError;
@@ -149,6 +150,116 @@ impl Drop for RemovalInProgress {
     }
 }
 
+/// A step of a Scrub, Repair or Drain, prepared on the Drive.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived, and the turn is the common case"
+)]
+pub enum Prepared {
+    /// It needed only the Catalog, and is done: whether any step is left.
+    Done(bool),
+    /// It reaches the Storage Accounts: run it without the Drive (ADR 0016),
+    /// then record it.
+    Reach(UpkeepTurn),
+}
+
+/// A step's work on the Storage Accounts, from a `prepare_*_step`.
+pub struct UpkeepTurn(Box<Work>);
+
+enum Work {
+    /// Check each Replica of a Chunk.
+    Check {
+        chunk_id: String,
+        sources: Sources,
+        hold: Hold,
+    },
+    /// Read a Chunk and copy it to more accounts.
+    Copy {
+        chunk_id: String,
+        sources: Sources,
+        placing: Box<Placing>,
+        /// The Replica a Drain moves, if it is one.
+        drained: Option<HeldReplica>,
+    },
+}
+
+/// What an [`UpkeepTurn`] did, for the matching `record_*_step`.
+pub struct UpkeepTurnDone(Done);
+
+enum Done {
+    Checked {
+        chunk_id: String,
+        outcomes: Vec<(i64, Checked)>,
+    },
+    Copied {
+        chunk_id: String,
+        /// The blob read, to copy.
+        read: std::result::Result<Vec<u8>, ChunkFailure>,
+        placed: Box<Placed>,
+        drained: Option<HeldReplica>,
+    },
+}
+
+/// What checking one Replica found.
+enum Checked {
+    Intact,
+    Corrupt,
+    Missing,
+    /// Its account could not be reached: it is not counted as checked.
+    Unreachable,
+}
+
+impl UpkeepTurn {
+    /// Reaches the Storage Accounts. Takes no Drive: whoever holds it is
+    /// free meanwhile.
+    #[must_use]
+    pub fn run(self) -> UpkeepTurnDone {
+        UpkeepTurnDone(match *self.0 {
+            Work::Check {
+                chunk_id,
+                sources,
+                hold,
+            } => {
+                let outcomes = sources
+                    .check_each()
+                    .into_iter()
+                    .map(|(account_id, read)| {
+                        let checked = match read {
+                            ReplicaRead::Intact(_) => Checked::Intact,
+                            ReplicaRead::Corrupt => Checked::Corrupt,
+                            ReplicaRead::Failed(ProviderError::NotFound(_)) => Checked::Missing,
+                            ReplicaRead::Failed(_) => Checked::Unreachable,
+                        };
+                        (account_id, checked)
+                    })
+                    .collect();
+                drop(hold);
+                Done::Checked { chunk_id, outcomes }
+            }
+            Work::Copy {
+                chunk_id,
+                sources,
+                placing,
+                drained,
+            } => {
+                let (read, placed) = match sources.read() {
+                    Ok(FetchedChunk { blob, .. }) => {
+                        let placed = placing.run(&blob);
+                        (Ok(blob), placed)
+                    }
+                    Err(failure) => (Err(failure), placing.abandon()),
+                };
+                Done::Copied {
+                    chunk_id,
+                    read,
+                    placed: Box::new(placed),
+                    drained,
+                }
+            }
+        })
+    }
+}
+
 impl Drive {
     /// Checks that every Replica in the Catalog still exists and passes its
     /// integrity check. Missing and corrupt Replicas are dropped, which may
@@ -179,29 +290,59 @@ impl Drive {
     /// Checks the Replicas of the next Chunk. Returns whether any Chunk is
     /// left.
     pub fn scrub_step(&mut self, scrub: &mut ScrubInProgress) -> Result<bool> {
+        match self.prepare_scrub_step(scrub)? {
+            Prepared::Done(more) => Ok(more),
+            Prepared::Reach(turn) => self.record_scrub_step(scrub, turn.run()),
+        }
+    }
+
+    /// Prepares a [`Drive::scrub_step`]: run the turn without the Drive,
+    /// then give it to [`Drive::record_scrub_step`].
+    pub fn prepare_scrub_step(&self, scrub: &mut ScrubInProgress) -> Result<Prepared> {
         let Some(chunk_id) = scrub.chunks.pop_front() else {
-            return Ok(false);
+            return Ok(Prepared::Done(false));
         };
+        let holders = self.catalog.holders_of(&chunk_id)?;
+        Ok(Prepared::Reach(UpkeepTurn(Box::new(Work::Check {
+            sources: self.sources(&chunk_id, &holders),
+            hold: Hold::new(&self.pins, &chunk_id),
+            chunk_id,
+        }))))
+    }
+
+    /// Drops the Replicas a Scrub's turn found missing or corrupt, unless
+    /// they went meanwhile. Returns whether any Chunk is left.
+    pub fn record_scrub_step(
+        &mut self,
+        scrub: &mut ScrubInProgress,
+        done: UpkeepTurnDone,
+    ) -> Result<bool> {
+        let Done::Checked { chunk_id, outcomes } = done.0 else {
+            return Err(Error::CorruptCatalog(
+                "a Scrub was given another's turn".into(),
+            ));
+        };
+        let holders = self.catalog.holders_of(&chunk_id)?;
         let report = &mut scrub.report;
-        for account_id in self.catalog.holders_of(&chunk_id)? {
-            let Some(account) = self.storage_account(account_id) else {
+        for (account_id, outcome) in outcomes {
+            if !holders.contains(&account_id) {
                 continue;
-            };
+            }
             let replica = ReplicaRef {
                 chunk_id: &chunk_id,
                 account_id,
             };
-            match self.fetch_replica(account, &chunk_id) {
-                ReplicaRead::Intact(_) => {}
-                ReplicaRead::Corrupt => {
+            match outcome {
+                Checked::Intact => {}
+                Checked::Corrupt => {
                     report.corrupt += 1;
                     self.catalog.discard_replica(replica)?;
                 }
-                ReplicaRead::Failed(ProviderError::NotFound(_)) => {
+                Checked::Missing => {
                     report.missing += 1;
                     self.catalog.forget_replica(replica)?;
                 }
-                ReplicaRead::Failed(_) => {
+                Checked::Unreachable => {
                     report.skipped += 1;
                     continue;
                 }
@@ -262,8 +403,18 @@ impl Drive {
     /// Repairs the next Chunk that had too few or too many Replicas.
     /// Returns whether any Chunk is left.
     pub fn repair_step(&mut self, repair: &mut RepairInProgress) -> Result<bool> {
+        match self.prepare_repair_step(repair)? {
+            Prepared::Done(more) => Ok(more),
+            Prepared::Reach(turn) => self.record_repair_step(repair, turn.run()),
+        }
+    }
+
+    /// Prepares a [`Drive::repair_step`]. Extra Replicas are discarded at
+    /// once; a missing one is a turn to run without the Drive, then give to
+    /// [`Drive::record_repair_step`].
+    pub fn prepare_repair_step(&mut self, repair: &mut RepairInProgress) -> Result<Prepared> {
         let Some(chunk_id) = repair.chunks.pop_front() else {
-            return Ok(false);
+            return Ok(Prepared::Done(false));
         };
         let factor = self.catalog.replication_factor()?;
         let wanted = factor.get() as usize;
@@ -276,9 +427,7 @@ impl Drive {
                 })?;
                 repair.report.replicas_removed += 1;
             }
-        } else if holders.len() < wanted
-            && let Ok(FetchedChunk { blob, .. }) = self.read_chunk(&chunk_id, &holders)
-        {
+        } else if !holders.is_empty() && holders.len() < wanted {
             let excluded = repair.excluded.iter().map(|&id| (id, None)).collect();
             // Whatever cannot be placed now, the next Repair tries again.
             let placing = self.placing(
@@ -288,12 +437,42 @@ impl Drive {
                 factor,
                 Shortfall::Accept,
             )?;
-            let placed = self.record_placed(placing.run(&blob))?;
-            repair
-                .excluded
-                .extend(placed.excluded.iter().map(|(id, _)| *id));
+            return Ok(Prepared::Reach(UpkeepTurn(Box::new(Work::Copy {
+                sources: self.sources(&chunk_id, &holders),
+                placing: Box::new(placing),
+                chunk_id,
+                drained: None,
+            }))));
+        }
+        Ok(Prepared::Done(!repair.chunks.is_empty()))
+    }
+
+    /// Records the Replicas a Repair's turn added. Returns whether any
+    /// Chunk is left.
+    pub fn record_repair_step(
+        &mut self,
+        repair: &mut RepairInProgress,
+        done: UpkeepTurnDone,
+    ) -> Result<bool> {
+        let Done::Copied {
+            chunk_id,
+            read,
+            placed,
+            ..
+        } = done.0
+        else {
+            return Err(Error::CorruptCatalog(
+                "a Repair was given another's turn".into(),
+            ));
+        };
+        let placed = self.record_placed(*placed)?;
+        repair
+            .excluded
+            .extend(placed.excluded.iter().map(|(id, _)| *id));
+        // One that cannot be read now, the next Repair tries again.
+        if let Ok(blob) = read {
             let added = placed.new_holders?;
-            repair.report.replicas_added += self.record_replicas(&chunk_id, &added, &blob)?;
+            repair.report.replicas_added += self.claim_replicas(&chunk_id, &added, &blob)?;
         }
         Ok(!repair.chunks.is_empty())
     }
@@ -371,8 +550,18 @@ impl Drive {
     /// whether any is left. Fails if it cannot be moved; Replicas already
     /// added stay.
     pub fn drain_step(&mut self, removal: &mut RemovalInProgress) -> Result<bool> {
+        match self.prepare_drain_step(removal)? {
+            Prepared::Done(more) => Ok(more),
+            Prepared::Reach(turn) => self.record_drain_step(removal, turn.run()),
+        }
+    }
+
+    /// Prepares a [`Drive::drain_step`]. A Replica the Chunk can do without
+    /// is discarded at once; one to copy first is a turn to run without
+    /// the Drive, then give to [`Drive::record_drain_step`].
+    pub fn prepare_drain_step(&mut self, removal: &mut RemovalInProgress) -> Result<Prepared> {
         if removal.removal == Removal::Force {
-            return Ok(false);
+            return Ok(Prepared::Done(false));
         }
         let account_id = removal.account_id;
         if self.storage_account(account_id).is_none() {
@@ -384,35 +573,105 @@ impl Drive {
             if holders.contains(&account_id) {
                 let others: Vec<i64> = holders.into_iter().filter(|&h| h != account_id).collect();
                 let factor = self.catalog.replication_factor()?;
-                let mut failed = HashSet::new();
-                let moved = self.move_replica(
-                    &removal.excluded,
-                    &mut failed,
-                    factor,
-                    account_id,
-                    &replica,
-                    &others,
-                );
-                removal.excluded.extend(failed);
-                match moved {
-                    Ok(added) => removal.replicas_added += added,
-                    Err(source) => {
-                        return Err(Error::DrainInterrupted {
-                            name: removal.name.clone(),
-                            replicas_added: removal.replicas_added,
-                            source: Box::new(source),
-                        });
-                    }
+                if others.len() < factor.get() as usize {
+                    let sources: Vec<i64> = std::iter::once(account_id)
+                        .chain(others.iter().copied())
+                        .collect();
+                    let mut excluded: HashMap<i64, Option<ProviderError>> =
+                        removal.excluded.iter().map(|&id| (id, None)).collect();
+                    excluded.insert(account_id, None);
+                    let placing = self.placing(
+                        replica.chunk_id.clone(),
+                        &others,
+                        excluded,
+                        factor,
+                        Shortfall::Fail,
+                    )?;
+                    return Ok(Prepared::Reach(UpkeepTurn(Box::new(Work::Copy {
+                        sources: self.sources(&replica.chunk_id, &sources),
+                        placing: Box::new(placing),
+                        chunk_id: replica.chunk_id.clone(),
+                        drained: Some(replica),
+                    }))));
                 }
+                self.catalog.discard_replica(ReplicaRef {
+                    chunk_id: &replica.chunk_id,
+                    account_id,
+                })?;
             }
         }
+        Ok(Prepared::Done(self.drain_left(removal)?))
+    }
+
+    /// Records the Replicas a Drain's turn added, and discards the drained
+    /// one. Returns whether any is left. Fails if the Replica could not be
+    /// moved; Replicas already added stay.
+    pub fn record_drain_step(
+        &mut self,
+        removal: &mut RemovalInProgress,
+        done: UpkeepTurnDone,
+    ) -> Result<bool> {
+        let Done::Copied {
+            chunk_id,
+            read,
+            placed,
+            drained: Some(drained),
+        } = done.0
+        else {
+            return Err(Error::CorruptCatalog(
+                "a Drain was given another's turn".into(),
+            ));
+        };
+        let account_id = removal.account_id;
+        let interrupted = |removal: &RemovalInProgress, source| Error::DrainInterrupted {
+            name: removal.name.clone(),
+            replicas_added: removal.replicas_added,
+            source: Box::new(source),
+        };
+        let placed = self.record_placed(*placed)?;
+        removal
+            .excluded
+            .extend(placed.excluded.iter().map(|(id, _)| *id));
+        let blob = read.map_err(|failure| {
+            interrupted(
+                removal,
+                failure.for_chunk(drained.path.clone(), drained.index),
+            )
+        })?;
+        let new_holders = placed
+            .new_holders
+            .map_err(|source| interrupted(removal, source))?;
+        removal.replicas_added += self.claim_replicas(&chunk_id, &new_holders, &blob)?;
+        self.catalog.discard_replica(ReplicaRef {
+            chunk_id: &chunk_id,
+            account_id,
+        })?;
+        self.drain_left(removal)
+    }
+
+    /// Whether a Drain has more to do: Replicas to move, including any a
+    /// Put placed before the Drain began and finished since, or uploads
+    /// to the account still under way, whose Replicas it waits for.
+    fn drain_left(&self, removal: &mut RemovalInProgress) -> Result<bool> {
         if removal.replicas.is_empty() {
-            // Any a Put placed before the Drain began, and finished since.
-            removal.replicas = self.catalog.replicas_on(account_id)?.into();
+            removal.replicas = self.catalog.replicas_on(removal.account_id)?.into();
         }
-        // A Put begun before the Drain may still be uploading to the
-        // account: its Replica is waited for, to be Drained in turn.
-        Ok(!removal.replicas.is_empty() || self.uploading_to(account_id)?)
+        Ok(!removal.replicas.is_empty() || self.uploading_to(removal.account_id)?)
+    }
+
+    /// Records the Replicas of a Chunk a turn uploaded to `new_holders`,
+    /// unless its file went meanwhile: those uploads are then garbage.
+    /// Returns how many were recorded.
+    fn claim_replicas(&self, chunk_id: &str, new_holders: &[i64], blob: &[u8]) -> Result<u64> {
+        if self.catalog.holders_of(chunk_id)?.is_empty() {
+            return Ok(0);
+        }
+        let still_there: Vec<i64> = new_holders
+            .iter()
+            .copied()
+            .filter(|&id| self.storage_account(id).is_some())
+            .collect();
+        self.record_replicas(chunk_id, &still_there, blob)
     }
 
     /// Whether a blob is being written to the account, without the Drive.

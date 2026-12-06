@@ -9,9 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 use zenkumo_core::{
-    Drive, Error, Login, NewStorageAccount, Removal, RemovalInProgress, RemovalReport,
+    Drive, Error, Login, NewStorageAccount, Prepared, Removal, RemovalInProgress, RemovalReport,
     RepairInProgress, RepairReport, ReplicationFactor, ScrubInProgress, ScrubReport,
-    StorageAccountEdit, StorageAccountState, Takeover,
+    StorageAccountEdit, StorageAccountState, Takeover, UpkeepTurn, UpkeepTurnDone,
 };
 
 /// An administration command.
@@ -154,7 +154,12 @@ pub fn run(drive: &mut Drive, admin: Admin) -> Result<Done, Failed> {
     loop {
         match next {
             Step::Done(done) => return Ok(done),
-            Step::More(job) => next = step(drive, job)?,
+            Step::More(job) => {
+                next = match prepare(drive, job)? {
+                    Next::Step(step) => step,
+                    Next::Reach(job, turn) => record(drive, job, turn.run())?,
+                }
+            }
         }
     }
 }
@@ -163,7 +168,7 @@ pub fn run(drive: &mut Drive, admin: Admin) -> Result<Done, Failed> {
 #[derive(Debug)]
 pub enum Step {
     Done(Done),
-    /// It goes on: hand it to [`step`] for its next turn.
+    /// It goes on: hand it to [`prepare`] for its next turn.
     More(Job),
 }
 
@@ -216,38 +221,54 @@ impl Admin {
     }
 }
 
-/// Takes `job`'s next turn on `drive`, finishing it once nothing is left.
-pub fn step(drive: &mut Drive, job: Job) -> Result<Step, Failed> {
-    Ok(match job {
-        Job::Scrub(mut scrub) => {
-            if drive.scrub_step(&mut scrub)? {
-                Step::More(Job::Scrub(scrub))
-            } else {
-                Step::Done(Done::Scrubbed {
-                    report: drive.finish_scrub(scrub)?,
-                })
-            }
-        }
-        Job::Repair(mut repair) => {
-            if drive.repair_step(&mut repair)? {
-                Step::More(Job::Repair(repair))
-            } else {
-                Step::Done(Done::Repaired {
-                    report: drive.finish_repair(repair)?,
-                })
-            }
-        }
-        Job::Remove { name, mut removal } => {
-            if drive.drain_step(&mut removal)? {
-                Step::More(Job::Remove { name, removal })
-            } else {
-                Step::Done(Done::Removed {
-                    report: drive.finish_removal(removal)?,
-                    name,
-                })
-            }
-        }
+/// `job`'s next step, prepared on the Drive: done there, or a turn to run
+/// without it (ADR 0016) and then [`record`].
+pub enum Next {
+    Step(Step),
+    Reach(Job, UpkeepTurn),
+}
+
+/// Prepares `job`'s next step on `drive`, finishing the job once nothing
+/// is left.
+pub fn prepare(drive: &mut Drive, mut job: Job) -> Result<Next, Failed> {
+    let prepared = match &mut job {
+        Job::Scrub(scrub) => drive.prepare_scrub_step(scrub)?,
+        Job::Repair(repair) => drive.prepare_repair_step(repair)?,
+        Job::Remove { removal, .. } => drive.prepare_drain_step(removal)?,
+    };
+    Ok(match prepared {
+        Prepared::Done(more) => Next::Step(next_or_finish(drive, job, more)?),
+        Prepared::Reach(turn) => Next::Reach(job, turn),
     })
+}
+
+/// Records what `job`'s turn did on `drive`, finishing the job once
+/// nothing is left.
+pub fn record(drive: &mut Drive, mut job: Job, done: UpkeepTurnDone) -> Result<Step, Failed> {
+    let more = match &mut job {
+        Job::Scrub(scrub) => drive.record_scrub_step(scrub, done)?,
+        Job::Repair(repair) => drive.record_repair_step(repair, done)?,
+        Job::Remove { removal, .. } => drive.record_drain_step(removal, done)?,
+    };
+    next_or_finish(drive, job, more)
+}
+
+fn next_or_finish(drive: &mut Drive, job: Job, more: bool) -> Result<Step, Failed> {
+    if more {
+        return Ok(Step::More(job));
+    }
+    Ok(Step::Done(match job {
+        Job::Scrub(scrub) => Done::Scrubbed {
+            report: drive.finish_scrub(scrub)?,
+        },
+        Job::Repair(repair) => Done::Repaired {
+            report: drive.finish_repair(repair)?,
+        },
+        Job::Remove { name, removal } => Done::Removed {
+            report: drive.finish_removal(removal)?,
+            name,
+        },
+    }))
 }
 
 fn add_account(

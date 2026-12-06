@@ -313,7 +313,18 @@ async fn in_steps(instance: &Arc<Instance>, admin: Admin) -> Option<Result<Done,
                 if job.waits() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                next = with_unlocked(instance, move |drive| admin::step(drive, job)).await?;
+                next = match with_unlocked(instance, move |drive| admin::prepare(drive, job))
+                    .await?
+                {
+                    Ok(admin::Next::Step(step)) => Ok(step),
+                    Ok(admin::Next::Reach(job, turn)) => {
+                        // The Storage Accounts are reached without the drive.
+                        let done = tokio::task::spawn_blocking(move || turn.run()).await.ok()?;
+                        with_unlocked(instance, move |drive| admin::record(drive, job, done))
+                            .await?
+                    }
+                    Err(e) => Err(e),
+                };
             }
             Ok(admin::Step::Done(done)) => {
                 with_unlocked(instance, |drive| report_snapshot_problem(drive)).await;
@@ -946,10 +957,28 @@ async fn administer(
                 if job.waits() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                next = on_drive(&app, &headers, Some(Act::Administer), move |drive| {
-                    Ok(admin::step(drive, job)?)
+                let prepared = on_drive(&app, &headers, Some(Act::Administer), move |drive| {
+                    Ok(admin::prepare(drive, job)?)
                 })
                 .await?;
+                next = match prepared {
+                    admin::Next::Step(step) => step,
+                    admin::Next::Reach(job, turn) => {
+                        // The Storage Accounts are reached without the drive.
+                        let done = tokio::task::spawn_blocking(move || turn.run())
+                            .await
+                            .map_err(|e| {
+                                Refused(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("the Instance failed: {e}"),
+                                )
+                            })?;
+                        on_drive(&app, &headers, Some(Act::Administer), move |drive| {
+                            Ok(admin::record(drive, job, done)?)
+                        })
+                        .await?
+                    }
+                };
             }
         }
     }
