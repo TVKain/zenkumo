@@ -809,13 +809,14 @@ fn a_discord_account_has_1_to_500_channels() {
     }
 }
 
-/// Puts each of `files` at once, as an Instance does: the uploads run
-/// together, outside the Drive.
+/// Puts each of `files` at once, as an Instance does: once all are
+/// prepared, the uploads start together, outside the Drive.
 fn put_at_once(f: &mut Fixture, files: &[(String, Vec<u8>)]) {
     let drive = std::sync::Mutex::new(&mut f.drive);
+    let prepared = std::sync::Barrier::new(files.len());
     std::thread::scope(|scope| {
         for (path, data) in files {
-            let drive = &drive;
+            let (drive, prepared) = (&drive, &prepared);
             scope.spawn(move || {
                 let (mut put, upload) = {
                     let mut d = drive.lock().unwrap();
@@ -823,6 +824,7 @@ fn put_at_once(f: &mut Fixture, files: &[(String, Vec<u8>)]) {
                     let upload = d.prepare_chunk(&mut put, data.len()).unwrap();
                     (put, upload)
                 };
+                prepared.wait();
                 let done = upload.run(data);
                 let mut d = drive.lock().unwrap();
                 d.record_chunk(&mut put, done).unwrap();
@@ -841,7 +843,7 @@ fn small_files(n: usize) -> Vec<(String, Vec<u8>)> {
 #[test]
 fn small_files_put_at_once_share_messages() {
     let (mut f, discord) = with_discord(1);
-    discord.set_latency(std::time::Duration::from_millis(50));
+    discord.set_latency(std::time::Duration::from_millis(100));
     let files = small_files(30);
 
     put_at_once(&mut f, &files);
@@ -864,7 +866,7 @@ fn small_files_put_at_once_share_messages() {
 #[test]
 fn a_shared_message_is_deleted_only_with_its_last_chunk() {
     let (mut f, discord) = with_discord(1);
-    discord.set_latency(std::time::Duration::from_millis(50));
+    discord.set_latency(std::time::Duration::from_millis(100));
     let files = small_files(30);
     put_at_once(&mut f, &files);
     discord.set_latency(std::time::Duration::ZERO);
