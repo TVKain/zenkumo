@@ -96,6 +96,27 @@ fn what_is_missing_or_wrong_is_said_next_to_its_field() {
                 bot_token: "t".into(),
                 ..AccountForm::default()
             },
+            Field::Server,
+        ),
+        (
+            AccountForm {
+                provider: Provider::Discord,
+                name: "d".into(),
+                bot_token: "t".into(),
+                server: "my server".into(),
+                ..AccountForm::default()
+            },
+            Field::Server,
+        ),
+        (
+            AccountForm {
+                provider: Provider::Discord,
+                name: "d".into(),
+                bot_token: "t".into(),
+                server: "1".into(),
+                channel: "2".into(),
+                ..AccountForm::default()
+            },
             Field::Channel,
         ),
     ];

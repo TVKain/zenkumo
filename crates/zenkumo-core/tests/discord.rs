@@ -546,3 +546,146 @@ fn a_chunks_replicas_upload_at_once() {
 
     assert_eq!(get(&f, "/file"), b"data");
 }
+
+/// A Fixture whose account `d` is a category of `channels` channels the
+/// bot made in the fake's server.
+fn with_discord_server(channels: u32) -> (Fixture, FakeDiscord) {
+    let discord = FakeDiscord::start();
+    let mut f = Fixture::new(1);
+    f.add(NewStorageAccount::new(
+        "d",
+        discord.login_to_server(channels),
+    ));
+    (f, discord)
+}
+
+#[test]
+fn adding_a_discord_server_makes_a_private_category_of_channels() {
+    let (_f, discord) = with_discord_server(4);
+
+    let channels = discord.channels_in("d");
+
+    let names: Vec<_> = channels.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["zenkumo-1", "zenkumo-2", "zenkumo-3", "zenkumo-4"]);
+    for channel in &channels {
+        let overwrites = discord.overwrites(&channel.id);
+        let everyone = overwrites
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == zenkumo_core::testing::GUILD)
+            .unwrap();
+        assert_eq!(everyone["deny"], "1024", "{overwrites}");
+    }
+}
+
+#[test]
+fn chunks_spread_over_the_categorys_channels() {
+    let (mut f, discord) = with_discord_server(4);
+    let content = common::content(8);
+
+    f.drive.put("/big", &content[..]).unwrap();
+
+    let mut used: Vec<_> = discord
+        .messages()
+        .into_iter()
+        .filter(holds_a_chunk)
+        .map(|m| m.channel)
+        .collect();
+    used.sort();
+    used.dedup();
+    assert_eq!(used.len(), 4, "{used:?}");
+    assert_eq!(get(&f, "/big"), content);
+}
+
+#[test]
+fn removing_a_file_deletes_its_messages_in_every_channel() {
+    let (mut f, discord) = with_discord_server(4);
+    f.drive.put("/big", &common::content(8)[..]).unwrap();
+
+    f.drive.rm("/big").unwrap();
+
+    assert_eq!(chunk_messages(&discord), 0);
+}
+
+#[test]
+fn a_bot_that_may_not_make_channels_is_refused_when_adding() {
+    let discord = FakeDiscord::start();
+    discord.deny_manage_channels();
+    let mut f = Fixture::new(1);
+
+    let added = add(&mut f, discord.login_to_server(4));
+
+    let message = added.unwrap_err().to_string();
+    assert!(message.contains("Manage Channels"), "{message}");
+}
+
+#[test]
+fn a_category_of_the_same_name_is_taken_over_not_made_again() {
+    let (_f, discord) = with_discord_server(4);
+    let before = discord.channels_in("d");
+    let mut other = Fixture::new(1);
+
+    other
+        .drive
+        .add_storage_account(
+            NewStorageAccount::new("d", discord.login_to_server(4)),
+            zenkumo_core::Takeover::Allow,
+        )
+        .unwrap();
+
+    assert_eq!(discord.channels_in("d"), before);
+}
+
+#[test]
+fn the_drive_restores_from_a_categorys_home_channel() {
+    let (mut f, discord) = with_discord_server(4);
+    let content = common::content(8);
+    f.drive.put("/big", &content[..]).unwrap();
+    f.drive.snapshot().unwrap();
+    let home = discord.channels_in("d")[0].id.clone();
+
+    let drive = restore(&f, discord.login_to(&home, zenkumo_core::testing::TOKEN)).unwrap();
+
+    let mut out = Vec::new();
+    drive.get("/big", &mut out).unwrap();
+    assert_eq!(out, content);
+}
+
+#[test]
+fn a_restored_drive_still_spreads_over_the_category() {
+    let (mut f, discord) = with_discord_server(4);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    f.drive.snapshot().unwrap();
+    let home = discord.channels_in("d")[0].id.clone();
+    let mut drive = restore(&f, discord.login_to(&home, zenkumo_core::testing::TOKEN)).unwrap();
+    let before = discord.messages().len();
+
+    drive.put("/big", &common::content(8)[..]).unwrap();
+
+    let mut used: Vec<_> = discord.messages()[before..]
+        .iter()
+        .filter(|m| holds_a_chunk(m))
+        .map(|m| m.channel.clone())
+        .collect();
+    used.sort();
+    used.dedup();
+    assert_eq!(used.len(), 4, "{used:?}");
+}
+
+#[test]
+fn force_removing_a_category_account_deletes_its_messages_but_not_its_channels() {
+    let discord = FakeDiscord::start();
+    let mut f = Fixture::new(2);
+    f.add(NewStorageAccount::new("d", discord.login_to_server(4)));
+    f.add_local("a");
+    f.drive.put("/big", &common::content(8)[..]).unwrap();
+    assert_eq!(chunk_messages(&discord), 8);
+
+    f.drive
+        .remove_storage_account("d", zenkumo_core::Removal::Force)
+        .unwrap();
+
+    assert_eq!(chunk_messages(&discord), 0);
+    assert_eq!(discord.channels_in("d").len(), 4);
+}

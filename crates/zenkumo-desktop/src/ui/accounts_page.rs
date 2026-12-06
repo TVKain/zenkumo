@@ -500,6 +500,7 @@ struct AccountDialog {
     provider: Provider,
     name: Entity<InputState>,
     bot_token: Entity<InputState>,
+    server: Entity<InputState>,
     channel: Entity<InputState>,
     cap: Entity<InputState>,
     checks: Checks<Field>,
@@ -545,7 +546,8 @@ impl AccountDialog {
             purge_typed,
             name: input(&start.name, "e.g. backup-disk", false),
             bot_token: input("", "Bot token", true),
-            channel: input("", "e.g. 1234567890123456789", false),
+            server: input("", "e.g. 1234567890123456789", false),
+            channel: input("", "Optional", false),
             cap: input(&start.cap, "e.g. 50 GB", false),
             provider: start.provider,
             app,
@@ -577,6 +579,7 @@ impl AccountDialog {
             provider: self.provider,
             name: text(&self.name),
             bot_token: text(&self.bot_token),
+            server: text(&self.server),
             channel: text(&self.channel),
             cap: text(&self.cap),
         }
@@ -639,6 +642,7 @@ impl AccountDialog {
         match field {
             Field::Name => &self.name,
             Field::BotToken => &self.bot_token,
+            Field::Server => &self.server,
             Field::Channel => &self.channel,
             Field::Cap => &self.cap,
         }
@@ -695,6 +699,23 @@ impl AccountDialog {
                     v_flex()
                         .gap_1()
                         .child(field(
+                            "Server ID",
+                            Input::new(&self.server)
+                                .id("account-server")
+                                .aria_label("Server ID"),
+                            self.error_on(Field::Server, cx),
+                            "account-server-error",
+                            cx,
+                        ))
+                        .child(muted(
+                            "The bot makes a private category of channels there, named after the account, or takes over one of that name. It needs Manage Channels. With Developer Mode on, right-click the server and Copy Server ID.",
+                            cx,
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(field(
                             "Channel ID",
                             Input::new(&self.channel)
                                 .id("account-channel")
@@ -704,7 +725,7 @@ impl AccountDialog {
                             cx,
                         ))
                         .child(muted(
-                            "The channel the bot posts Replicas in. With Developer Mode on, right-click it and Copy Channel ID.",
+                            "Or, instead of a server, one channel you made for the bot: slower. With Developer Mode on, right-click it and Copy Channel ID.",
                             cx,
                         )),
                 )

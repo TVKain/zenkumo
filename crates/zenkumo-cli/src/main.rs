@@ -360,7 +360,9 @@ enum AccountCommand {
 enum ProviderKind {
     /// A folder on this machine.
     LocalDir,
-    /// A bot posting into a channel of a Discord server you own. The bot
+    /// A bot posting into channels of a Discord server you own: with
+    /// `--server`, a category of channels it makes itself; with `--channel`,
+    /// one channel you made. The bot
     /// token is read from the `ZENKUMO_DISCORD_TOKEN` environment variable, or asked for.
     Discord,
 }
@@ -374,8 +376,19 @@ struct LoginArgs {
     /// The Discord channel's ID. The bot needs permission there to view
     /// the channel, send messages, attach files, read message history and
     /// pin messages.
-    #[arg(long, conflicts_with = "path")]
+    #[arg(long, conflicts_with_all = ["path", "server"])]
     channel: Option<String>,
+    /// The Discord server's ID. The bot makes a private category, named
+    /// after the Storage Account, of `--channels` channels, or takes over
+    /// one of that name. It needs Manage Channels there, and permission to
+    /// view channels, send messages, attach files, read message history and
+    /// pin messages.
+    #[arg(long, conflicts_with = "path")]
+    server: Option<String>,
+    /// How many channels to make in the server's category: each one more
+    /// spreads uploads wider, for more speed.
+    #[arg(long, requires = "server", default_value_t = zenkumo_core::DISCORD_CHANNELS)]
+    channels: u32,
 }
 
 impl LoginArgs {
@@ -385,9 +398,16 @@ impl LoginArgs {
                 path: self.path.clone().context("local-dir needs --path")?,
             }),
             ProviderKind::Discord => {
-                let channel = self.channel.clone().context("discord needs --channel")?;
-                let token = secret("Discord bot token", DISCORD_TOKEN_ENV)?;
-                Ok(Login::discord(BotToken(token), channel))
+                if self.server.is_none() && self.channel.is_none() {
+                    bail!("discord needs --server or --channel");
+                }
+                let token = BotToken(secret("Discord bot token", DISCORD_TOKEN_ENV)?);
+                Ok(match (&self.server, &self.channel) {
+                    (Some(server), _) => {
+                        Login::discord_server(token, server.clone(), self.channels)
+                    }
+                    (None, channel) => Login::discord(token, channel.clone().unwrap_or_default()),
+                })
             }
         }
     }
@@ -404,7 +424,7 @@ impl LoginArgs {
     fn provider(&self) -> Option<ProviderKind> {
         if self.path.is_some() {
             Some(ProviderKind::LocalDir)
-        } else if self.channel.is_some() {
+        } else if self.channel.is_some() || self.server.is_some() {
             Some(ProviderKind::Discord)
         } else {
             None

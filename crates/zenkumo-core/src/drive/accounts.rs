@@ -342,7 +342,7 @@ impl Drive {
                 path: self.home.join("storage").join(&uid),
             },
         }
-        .absolutise()?;
+        .settle(&account.name, Connect::CreateIfMissing)?;
         let provider = connect(&login, Connect::CreateIfMissing)?;
         match owner_marker::read(&*provider)? {
             Owner::Nobody => {}
@@ -467,7 +467,9 @@ impl Drive {
         let mut settings = account.settings.clone();
         let mut provider = None;
         if let Some(login) = edit.login {
-            let login = login.absolutise()?;
+            let login = login
+                .settle(edit.name.as_deref().unwrap_or(name), Connect::ExistingOnly)?
+                .keeping_category(&account.settings.login);
             let new = connect(&login, Connect::ExistingOnly)?;
             if !owner_marker::read(&*new)?.is(&self.instance_id, &account.uid) {
                 return Err(Error::NotThisStorageAccount(name.to_owned()));
@@ -506,17 +508,25 @@ impl Drive {
     pub(super) fn found_at(
         &mut self,
         uid: &str,
-        login: Login,
+        login: &Login,
         provider: Box<dyn Provider>,
     ) -> Result<()> {
         let Some(account) = self.accounts.iter_mut().find(|a| a.uid == uid) else {
             return Ok(());
         };
         let account = Arc::make_mut(account);
-        if account.settings.login == login {
+        let kept = login.clone().keeping_category(&account.settings.login);
+        if account.settings.login == kept {
             return Ok(());
         }
-        account.settings.login = login;
+        // Found by its home channel alone, a Discord account keeps its
+        // category.
+        let provider = if kept == *login {
+            provider
+        } else {
+            connect(&kept, Connect::ExistingOnly)?
+        };
+        account.settings.login = kept;
         self.catalog.update_storage_account(&record(
             account.id,
             &account.uid,

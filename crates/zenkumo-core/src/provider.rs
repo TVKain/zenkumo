@@ -62,11 +62,32 @@ pub struct BlobPage {
 pub enum Login {
     /// A folder on this machine; a test/dev Provider.
     LocalDir { path: PathBuf },
-    /// A bot posting into one channel of a Discord server.
+    /// A bot posting into the channels of a Discord server.
     Discord {
         token: BotToken,
-        /// The channel's ID.
+        /// The home channel's ID: it holds the pins, and a [`Locator`]
+        /// naming no channel means it.
         channel: String,
+        /// The category of channels the account spreads its blobs over,
+        /// home among them. `None` for an account on the home channel
+        /// alone, as every account from before 1.7 is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<DiscordCategory>,
+        /// Where the Discord API is, if not at Discord: a fake one.
+        #[cfg(feature = "test-providers")]
+        #[doc(hidden)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<String>,
+    },
+    /// A Discord Storage Account still to be made: adding it finds the
+    /// category named after it in `server`, or creates one of `channels`
+    /// private text channels. Never stored: adding turns it into a
+    /// [`Login::Discord`].
+    DiscordServer {
+        token: BotToken,
+        /// The server's ID.
+        server: String,
+        channels: u32,
         /// Where the Discord API is, if not at Discord: a fake one.
         #[cfg(feature = "test-providers")]
         #[doc(hidden)]
@@ -79,6 +100,18 @@ pub enum Login {
     #[doc(hidden)]
     Fake { path: PathBuf, kind: FakeKind },
 }
+
+/// A Discord server's category of channels, as a Storage Account uses it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiscordCategory {
+    /// The server's ID.
+    pub server: String,
+    /// The category's ID.
+    pub id: String,
+}
+
+/// Channels a new Discord Storage Account is given unless told otherwise.
+pub const DISCORD_CHANNELS: u32 = 4;
 
 /// A Discord bot's token, kept out of debug output.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -116,32 +149,102 @@ impl Login {
     pub fn provider(&self) -> &'static str {
         match self {
             Login::LocalDir { .. } => "local-dir",
-            Login::Discord { .. } => "discord",
+            Login::Discord { .. } | Login::DiscordServer { .. } => "discord",
             #[cfg(feature = "test-providers")]
             Login::Fake { kind, .. } => kind.provider_id(),
         }
     }
 
-    /// A bot posting into Discord channel `channel`. With test Providers
-    /// built in, `ZENKUMO_DISCORD_API` points it at a fake Discord.
+    /// A bot posting into Discord channel `channel` alone. With test
+    /// Providers built in, `ZENKUMO_DISCORD_API` points it at a fake
+    /// Discord.
     #[must_use]
     pub fn discord(token: BotToken, channel: String) -> Login {
         Login::Discord {
             token,
             channel,
+            category: None,
             #[cfg(feature = "test-providers")]
             api: std::env::var("ZENKUMO_DISCORD_API").ok(),
         }
     }
 
-    /// Makes relative paths absolute, so the login keeps working from any
-    /// working directory.
-    pub(crate) fn absolutise(self) -> io::Result<Login> {
+    /// A bot posting into a category of `channels` channels in Discord
+    /// server `server`, made or found when the account is added.
+    #[must_use]
+    pub fn discord_server(token: BotToken, server: String, channels: u32) -> Login {
+        Login::DiscordServer {
+            token,
+            server,
+            channels,
+            #[cfg(feature = "test-providers")]
+            api: std::env::var("ZENKUMO_DISCORD_API").ok(),
+        }
+    }
+
+    /// This login, but for a Discord account given by its home channel
+    /// alone, which keeps the category `old` gave it.
+    #[must_use]
+    pub(crate) fn keeping_category(self, old: &Login) -> Login {
+        match (self, old) {
+            (
+                Login::Discord {
+                    token,
+                    channel,
+                    category: None,
+                    #[cfg(feature = "test-providers")]
+                    api,
+                },
+                Login::Discord {
+                    channel: home,
+                    category: Some(category),
+                    ..
+                },
+            ) if channel == *home => Login::Discord {
+                token,
+                channel,
+                category: Some(category.clone()),
+                #[cfg(feature = "test-providers")]
+                api,
+            },
+            (login, _) => login,
+        }
+    }
+
+    /// The login to store for an account named `name`: relative paths made
+    /// absolute, so it keeps working from any working directory, and a
+    /// Discord category found, or made if `mode` allows.
+    pub(crate) fn settle(self, name: &str, mode: Connect) -> Result<Login, ProviderError> {
         Ok(match self {
             Login::LocalDir { path } => Login::LocalDir {
                 path: std::path::absolute(path)?,
             },
             discord @ Login::Discord { .. } => discord,
+            Login::DiscordServer {
+                token,
+                server,
+                channels,
+                #[cfg(feature = "test-providers")]
+                api,
+            } => {
+                #[cfg(feature = "test-providers")]
+                let at = api.as_deref().unwrap_or(discord::API);
+                #[cfg(not(feature = "test-providers"))]
+                let at = discord::API;
+                let create = matches!(mode, Connect::CreateIfMissing).then_some(channels);
+                let (channel, category) =
+                    discord::settle_category(at, &token.0, &server, name, create)?;
+                Login::Discord {
+                    token,
+                    channel,
+                    category: Some(DiscordCategory {
+                        server,
+                        id: category,
+                    }),
+                    #[cfg(feature = "test-providers")]
+                    api,
+                }
+            }
             #[cfg(feature = "test-providers")]
             Login::Fake { path, kind } => Login::Fake {
                 path: std::path::absolute(path)?,
@@ -175,7 +278,12 @@ pub(crate) fn connect(login: &Login, mode: Connect) -> Result<Box<dyn Provider>,
             }))
         }
         Login::LocalDir { path } => Ok(Box::new(LocalDirProvider::connect(path, mode)?)),
-        Login::Discord { token, channel, .. } => {
+        Login::Discord {
+            token,
+            channel,
+            category,
+            ..
+        } => {
             #[cfg(feature = "test-providers")]
             let api = match login {
                 Login::Discord { api: Some(api), .. } => api,
@@ -184,9 +292,15 @@ pub(crate) fn connect(login: &Login, mode: Connect) -> Result<Box<dyn Provider>,
             #[cfg(not(feature = "test-providers"))]
             let api = discord::API;
             Ok(Box::new(discord::DiscordProvider::connect(
-                api, &token.0, channel,
+                api,
+                &token.0,
+                channel,
+                category.clone(),
             )))
         }
+        Login::DiscordServer { .. } => Err(ProviderError::Unavailable(
+            "the Discord Storage Account's channels are not yet made".into(),
+        )),
     }
 }
 
@@ -225,6 +339,10 @@ pub trait Provider: Send + Sync {
     /// automatic Reserve keeps part of it free.
     fn disk_size(&self) -> Result<Option<u64>, ProviderError> {
         Ok(None)
+    }
+    /// How many blobs may be uploaded to the account at once.
+    fn uploads_at_once(&self) -> usize {
+        2
     }
     /// The blobs on the account named as Zenkumo names them, but for the
     /// Owner Marker and the Catalog Snapshot index, a page at a time (#265):

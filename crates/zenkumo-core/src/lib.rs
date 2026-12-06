@@ -44,6 +44,6 @@ pub use error::{Error, Result};
 pub use home_lock::{LocalWriteLock, ServingLock};
 #[cfg(feature = "test-providers")]
 pub use provider::FakeKind;
-pub use provider::{BotToken, Login};
+pub use provider::{BotToken, DISCORD_CHANNELS, DiscordCategory, Login};
 pub use secret::{MIN_SECRET_CHARS, Weakness, weakness};
 pub use size::parse_size;

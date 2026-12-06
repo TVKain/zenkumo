@@ -1,5 +1,5 @@
-//! A fake Discord API, served in-process for tests: one channel, messages
-//! with one attachment each, pins, download links that expire on demand,
+//! A fake Discord API, served in-process for tests: a server of channels
+//! and categories, messages with one attachment each, pins, download links that expire on demand,
 //! rate limits on demand, and uploads held unanswered on demand, so a test
 //! can kill the process that made one.
 
@@ -15,6 +15,8 @@ use crate::provider::{BotToken, Login};
 
 pub const TOKEN: &str = "fake-bot-token";
 pub const CHANNEL: &str = "4242";
+/// The server the bot is in; [`CHANNEL`] is one of its channels.
+pub const GUILD: &str = "5151";
 /// The bot's user ID, as `/users/@me` gives it.
 const BOT: &str = "77";
 /// Whoever else posts in the channel.
@@ -38,6 +40,13 @@ pub struct FakeDiscord {
 struct State {
     next_id: u64,
     messages: BTreeMap<u64, Stored>,
+    /// The server's channels and categories, by ID.
+    channels: BTreeMap<u64, FakeChannel>,
+    /// Answers requests to make channels with 403, as for a bot without
+    /// Manage Channels.
+    deny_manage_channels: bool,
+    /// The permission overwrites each channel was made with.
+    overwrites: HashMap<u64, serde_json::Value>,
     /// Bumped to expire every download link handed out so far.
     links_issued: u64,
     /// The next this many API requests are rate limited.
@@ -79,6 +88,7 @@ struct Bucket {
 }
 
 struct Stored {
+    channel: u64,
     filename: String,
     data: Vec<u8>,
     /// Order it was pinned in, if pinned.
@@ -171,10 +181,21 @@ impl Drop for HeldUpload {
     }
 }
 
+/// A channel or category of the fake's server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeChannel {
+    pub id: String,
+    pub name: String,
+    pub category: bool,
+    pub parent: Option<String>,
+}
+
 /// A stored message as a test sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeMessage {
     pub id: String,
+    /// The channel it is in.
+    pub channel: String,
     pub filename: String,
     pub pinned: bool,
     /// A system notice that a message was pinned.
@@ -190,8 +211,15 @@ impl FakeDiscord {
     pub fn start() -> FakeDiscord {
         let server = Arc::new(Server::http("127.0.0.1:0").expect("a free local port"));
         let base = format!("http://{}", server.server_addr());
+        let channel = FakeChannel {
+            id: CHANNEL.into(),
+            name: "zenkumo".into(),
+            category: false,
+            parent: None,
+        };
         let state = Arc::new(Mutex::new(State {
             next_id: 1_000_000_000_000_000_000,
+            channels: BTreeMap::from([(CHANNEL.parse().expect("an ID"), channel)]),
             ..State::default()
         }));
         let hold = Arc::new(Hold::default());
@@ -242,8 +270,76 @@ impl FakeDiscord {
         Login::Discord {
             token: BotToken(token.to_owned()),
             channel: channel.to_owned(),
+            category: None,
             api: Some(self.api()),
         }
+    }
+
+    /// A login to make a Storage Account of `channels` channels in the
+    /// fake's server.
+    #[must_use]
+    pub fn login_to_server(&self, channels: u32) -> Login {
+        Login::DiscordServer {
+            token: BotToken(TOKEN.to_owned()),
+            server: GUILD.to_owned(),
+            channels,
+            api: Some(self.api()),
+        }
+    }
+
+    /// The server's channels and categories, oldest first.
+    #[must_use]
+    pub fn channels(&self) -> Vec<FakeChannel> {
+        self.state().channels.values().cloned().collect()
+    }
+
+    /// The text channels in the category named `name`, oldest first.
+    #[must_use]
+    pub fn channels_in(&self, name: &str) -> Vec<FakeChannel> {
+        let channels = self.channels();
+        let Some(category) = channels.iter().find(|c| c.category && c.name == name) else {
+            return Vec::new();
+        };
+        channels
+            .iter()
+            .filter(|c| c.parent.as_ref() == Some(&category.id))
+            .cloned()
+            .collect()
+    }
+
+    /// The permission overwrites channel `id` was made with.
+    #[must_use]
+    pub fn overwrites(&self, id: &str) -> serde_json::Value {
+        let id: u64 = id.parse().expect("a channel ID");
+        self.state()
+            .overwrites
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Makes a text channel named `name` in category `parent`, as by hand;
+    /// returns its ID.
+    #[must_use]
+    pub fn add_channel(&self, name: &str, parent: &str) -> String {
+        let mut state = self.state();
+        state.next_id += 1;
+        let id = state.next_id;
+        state.channels.insert(
+            id,
+            FakeChannel {
+                id: id.to_string(),
+                name: name.into(),
+                category: false,
+                parent: Some(parent.into()),
+            },
+        );
+        id.to_string()
+    }
+
+    /// Refuses to make channels, as for a bot without Manage Channels.
+    pub fn deny_manage_channels(&self) {
+        self.state().deny_manage_channels = true;
     }
 
     /// The fake's API base URL.
@@ -337,6 +433,7 @@ impl FakeDiscord {
             state.messages.insert(
                 id,
                 Stored {
+                    channel: CHANNEL.parse().expect("an ID"),
                     filename: "cat.png".into(),
                     data: b"meow".to_vec(),
                     pinned: None,
@@ -357,6 +454,7 @@ impl FakeDiscord {
         state.messages.insert(
             id,
             Stored {
+                channel: CHANNEL.parse().expect("an ID"),
                 filename: filename.into(),
                 data: b"old".to_vec(),
                 pinned: Some(order),
@@ -385,6 +483,7 @@ impl FakeDiscord {
             .iter()
             .map(|(id, m)| FakeMessage {
                 id: id.to_string(),
+                channel: m.channel.to_string(),
                 filename: m.filename.clone(),
                 pinned: m.pinned.is_some(),
                 notice: m.notice_for.is_some(),
@@ -486,63 +585,37 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
             }),
         );
     }
-    let bucket = spend_bucket(state, &route_of(request.method(), path));
+    // Discord limits each channel apart: its ID is the route's major
+    // parameter.
+    let major = path
+        .strip_prefix("/api/channels/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    let route = route_of(request.method(), path);
+    let bucket = spend_bucket(state, &route, major);
     if path == "/api/users/@me" {
         return json(200, &serde_json::json!({ "id": BOT }));
     }
-    let Some(route) = path.strip_prefix(&format!("/api/channels/{CHANNEL}/")) else {
+    if path == format!("/api/guilds/{GUILD}/channels") {
+        return with_bucket(on_guild(state, request, body), bucket);
+    }
+    let text_channel = |id: &u64| state.channels.get(id).is_some_and(|c| !c.category);
+    let Some(channel) = major.parse::<u64>().ok().filter(text_channel) else {
         return error(404, 10003);
+    };
+    let prefix = format!("/api/channels/{channel}/");
+    let Some(route) = path.strip_prefix(&prefix) else {
+        return error(404, 0);
     };
     let route: Vec<&str> = route.split('/').collect();
     let method = request.method().clone();
     let reply = match (method, route.as_slice()) {
-        (Method::Post, ["messages"]) => post(state, base, request, body),
-        (Method::Get, ["messages"]) => {
-            let after = param(query, "after").and_then(|a| a.parse::<u64>().ok());
-            let before = param(query, "before").and_then(|b| b.parse::<u64>().ok());
-            let limit = param(query, "limit")
-                .and_then(|l| l.parse::<usize>().ok())
-                .unwrap_or(50)
-                .min(100);
-            let newest: Vec<_> = state
-                .messages
-                .iter()
-                .rev()
-                .filter(|(id, _)| after.is_none_or(|a| **id > a))
-                .filter(|(id, _)| before.is_none_or(|b| **id < b))
-                .take(limit)
-                .map(|(id, m)| message_json(state, base, *id, m))
-                .collect();
-            json(200, &serde_json::Value::Array(newest))
-        }
-        (Method::Get, ["messages", "pins"]) => pins(state, base, query),
+        (Method::Post, ["messages"]) => post(state, base, request, body, channel),
+        (Method::Get, ["messages"]) => list_messages(state, base, query, channel),
+        (Method::Get, ["messages", "pins"]) => pins(state, base, query, channel),
         (Method::Put, ["messages", "pins", _]) if state.deny_pins => error(403, 50013),
         (Method::Delete, ["messages", id]) if state.undeletable == id.parse().ok() => error(500, 0),
-        (Method::Put, ["messages", "pins", id]) => match find(state, id) {
-            Some(id) => {
-                state.next_pin += 1;
-                let order = state.next_pin;
-                let m = state.messages.get_mut(&id).expect("found");
-                if m.pinned.is_none() {
-                    m.pinned = Some(order);
-                    // Discord announces every pin in the channel.
-                    state.next_id += 1;
-                    let notice = state.next_id;
-                    state.messages.insert(
-                        notice,
-                        Stored {
-                            filename: String::new(),
-                            data: Vec::new(),
-                            pinned: None,
-                            notice_for: Some(id),
-                            others: false,
-                        },
-                    );
-                }
-                Response::from_data(Vec::new()).with_status_code(204)
-            }
-            None => error(404, 10008),
-        },
+        (Method::Put, ["messages", "pins", id]) => pin(state, id, channel),
         (Method::Get, ["messages", id]) => match find(state, id) {
             Some(id) => {
                 state.message_reads += 1;
@@ -560,6 +633,103 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
         _ => error(404, 0),
     };
     with_bucket(reply, bucket)
+}
+
+/// The channel's newest messages, as the query says.
+fn list_messages(state: &State, base: &str, query: &str, channel: u64) -> Reply {
+    let after = param(query, "after").and_then(|a| a.parse::<u64>().ok());
+    let before = param(query, "before").and_then(|b| b.parse::<u64>().ok());
+    let limit = param(query, "limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(50)
+        .min(100);
+    let newest: Vec<_> = state
+        .messages
+        .iter()
+        .rev()
+        .filter(|(_, m)| m.channel == channel)
+        .filter(|(id, _)| after.is_none_or(|a| **id > a))
+        .filter(|(id, _)| before.is_none_or(|b| **id < b))
+        .take(limit)
+        .map(|(id, m)| message_json(state, base, *id, m))
+        .collect();
+    json(200, &serde_json::Value::Array(newest))
+}
+
+/// Pins message `id`, announcing it in `channel` as Discord does.
+fn pin(state: &mut State, id: &str, channel: u64) -> Reply {
+    let Some(id) = find(state, id) else {
+        return error(404, 10008);
+    };
+    state.next_pin += 1;
+    let order = state.next_pin;
+    let m = state.messages.get_mut(&id).expect("found");
+    if m.pinned.is_none() {
+        m.pinned = Some(order);
+        state.next_id += 1;
+        let notice = state.next_id;
+        state.messages.insert(
+            notice,
+            Stored {
+                channel,
+                filename: String::new(),
+                data: Vec::new(),
+                pinned: None,
+                notice_for: Some(id),
+                others: false,
+            },
+        );
+    }
+    Response::from_data(Vec::new()).with_status_code(204)
+}
+
+/// Lists the server's channels, or makes one.
+fn on_guild(state: &mut State, request: &Request, body: &[u8]) -> Reply {
+    let listed = |id: &u64, c: &FakeChannel| {
+        serde_json::json!({
+            "id": id.to_string(),
+            "type": if c.category { 4 } else { 0 },
+            "name": c.name,
+            "guild_id": GUILD,
+            "parent_id": c.parent,
+        })
+    };
+    if *request.method() == Method::Get {
+        let all: Vec<_> = state.channels.iter().map(|(id, c)| listed(id, c)).collect();
+        return json(200, &serde_json::Value::Array(all));
+    }
+    if *request.method() != Method::Post {
+        return error(405, 0);
+    }
+    if state.deny_manage_channels {
+        return error(403, 50013);
+    }
+    if state.channels.len() >= 500 {
+        return error(400, 30013);
+    }
+    let Ok(asked) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return error(400, 50035);
+    };
+    let category = asked["type"] == 4;
+    let mut name = asked["name"].as_str().unwrap_or_default().to_owned();
+    if !category {
+        // Discord's text channel names are lower case.
+        name = name.to_lowercase();
+    }
+    state.next_id += 1;
+    let id = state.next_id;
+    let channel = FakeChannel {
+        id: id.to_string(),
+        name,
+        category,
+        parent: asked["parent_id"].as_str().map(str::to_owned),
+    };
+    state
+        .overwrites
+        .insert(id, asked["permission_overwrites"].clone());
+    let reply = json(201, &listed(&id, &channel));
+    state.channels.insert(id, channel);
+    reply
 }
 
 /// Says in `reply`'s headers what is left of the bucket it counted against.
@@ -594,10 +764,11 @@ fn route_of(method: &Method, path: &str) -> String {
 
 /// Spends one request from `route`'s bucket, if buckets are on; returns the
 /// bucket's name, what is left, and how long until it refills.
-fn spend_bucket(state: &mut State, route: &str) -> Option<(String, Bucket, Duration)> {
+fn spend_bucket(state: &mut State, route: &str, major: &str) -> Option<(String, Bucket, Duration)> {
     let buckets = state.buckets.as_mut()?;
     let now = Instant::now();
-    let bucket = buckets.by_route.entry(route.to_owned()).or_insert(Bucket {
+    let key = format!("{route} {major}");
+    let bucket = buckets.by_route.entry(key).or_insert(Bucket {
         left: buckets.size,
         refills: now,
     });
@@ -613,7 +784,8 @@ fn spend_bucket(state: &mut State, route: &str) -> Option<(String, Bucket, Durat
         }
     }
     let bucket = *bucket;
-    // Discord names a bucket with an opaque hash; any unique string does.
+    // Discord names a bucket with an opaque hash, the same on every
+    // channel; any string unique to the route does.
     let name = hex::encode(route);
     Some((name, bucket, bucket.refills.saturating_duration_since(now)))
 }
@@ -627,13 +799,13 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
         return serde_json::json!({
             "id": id.to_string(),
             "type": 6,
-            "channel_id": CHANNEL,
+            "channel_id": m.channel.to_string(),
             "author": { "id": BOT },
             "pinned": false,
             "attachments": [],
             "message_reference": {
                 "type": 0,
-                "channel_id": CHANNEL,
+                "channel_id": m.channel.to_string(),
                 "message_id": pinned.to_string(),
             },
         });
@@ -647,7 +819,7 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
     serde_json::json!({
         "id": id.to_string(),
         "type": 0,
-        "channel_id": CHANNEL,
+        "channel_id": m.channel.to_string(),
         "author": { "id": if m.others { SOMEONE_ELSE } else { BOT } },
         "pinned": m.pinned.is_some(),
         "attachments": [{
@@ -674,7 +846,7 @@ fn download(state: &State, link: &str) -> Reply {
     }
 }
 
-fn post(state: &mut State, base: &str, request: &Request, body: &[u8]) -> Reply {
+fn post(state: &mut State, base: &str, request: &Request, body: &[u8], channel: u64) -> Reply {
     let Some(boundary) = request_header(request, "Content-Type")
         .and_then(|t| t.split_once("boundary="))
         .map(|(_, b)| b.to_owned())
@@ -690,6 +862,7 @@ fn post(state: &mut State, base: &str, request: &Request, body: &[u8]) -> Reply 
     state.next_id += 1;
     let id = state.next_id;
     let stored = Stored {
+        channel,
         filename,
         data,
         pinned: None,
@@ -759,7 +932,7 @@ fn param<'q>(query: &'q str, name: &str) -> Option<&'q str> {
         .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
 }
 
-fn pins(state: &State, base: &str, query: &str) -> Reply {
+fn pins(state: &State, base: &str, query: &str, channel: u64) -> Reply {
     let param = |name: &str| param(query, name);
     let limit = param("limit")
         .and_then(|l| l.parse::<usize>().ok())
@@ -781,6 +954,7 @@ fn pins(state: &State, base: &str, query: &str) -> Reply {
     let mut pinned: Vec<_> = state
         .messages
         .iter()
+        .filter(|(_, m)| m.channel == channel)
         .filter_map(|(id, m)| m.pinned.map(|order| (order, *id, m)))
         .filter(|(order, ..)| before.is_none_or(|b| *order < b))
         .collect();
