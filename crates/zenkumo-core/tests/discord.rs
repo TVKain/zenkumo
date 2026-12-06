@@ -907,14 +907,20 @@ fn small_files_put_at_once_share_messages_over_a_category() {
 #[test]
 fn three_full_chunks_waiting_go_up_in_one_message() {
     // Two post alone; the three waiting fit one message of 25 MiB (#295).
+    // Slow enough that the three are sealed and waiting even when sealing
+    // is slow, as under coverage.
     let (mut f, discord) = with_discord_server(4);
-    discord.set_latency(std::time::Duration::from_millis(300));
     let full = common::content(2)[..zenkumo_core::CHUNK_SIZE].to_vec();
     let files: Vec<(String, Vec<u8>)> = (0..5)
         .map(|i| (format!("/full-{i}"), full.clone()))
         .collect();
 
-    put_at_once(&mut f, &files);
+    upload_at_once(
+        &mut f,
+        &files,
+        || discord.set_latency(std::time::Duration::from_millis(1500)),
+        || discord.set_latency(std::time::Duration::ZERO),
+    );
 
     let most = discord
         .messages()
@@ -923,7 +929,6 @@ fn three_full_chunks_waiting_go_up_in_one_message() {
         .map(|m| m.filenames.len())
         .max();
     assert_eq!(most, Some(3), "the most Chunks in a message");
-    discord.set_latency(std::time::Duration::ZERO);
     assert_eq!(get(&f, "/full-4"), full);
 }
 
@@ -932,8 +937,33 @@ fn uploads_at_once_share_owner_marker_checks() {
     // Discord answers a channel's pins about once a second, so a check
     // each would hold uploads to one a second (#295, #296).
     let (mut f, discord) = with_discord_server(4);
-    discord.set_latency(std::time::Duration::from_millis(100));
-    let files = small_files(8);
+    let before = std::cell::Cell::new(0);
+    let listings = std::cell::Cell::new(0);
+    upload_at_once(
+        &mut f,
+        &small_files(8),
+        || {
+            discord.set_latency(std::time::Duration::from_millis(100));
+            before.set(discord.pin_listings());
+        },
+        || {
+            listings.set(discord.pin_listings() - before.get());
+            discord.set_latency(std::time::Duration::ZERO);
+        },
+    );
+    let listings = listings.get();
+    assert!(listings < 8, "{listings} pin listings for 8 Chunks");
+}
+
+/// Puts `files` of a Chunk each, uploading their Chunks at once: `begin`
+/// runs once all are prepared, and `uploaded` once all are uploaded, before
+/// the puts finish.
+fn upload_at_once(
+    f: &mut Fixture,
+    files: &[(String, Vec<u8>)],
+    begin: impl FnOnce(),
+    uploaded: impl FnOnce(),
+) {
     let uploads: Vec<_> = files
         .iter()
         .map(|(path, data)| {
@@ -942,8 +972,7 @@ fn uploads_at_once_share_owner_marker_checks() {
             (put, upload, data)
         })
         .collect();
-    let before = discord.pin_listings();
-
+    begin();
     let done: Vec<_> = std::thread::scope(|scope| {
         let running: Vec<_> = uploads
             .into_iter()
@@ -954,9 +983,7 @@ fn uploads_at_once_share_owner_marker_checks() {
             .map(|(put, run)| (put, run.join().unwrap()))
             .collect()
     });
-
-    let listings = discord.pin_listings() - before;
-    assert!(listings < 8, "{listings} pin listings for 8 Chunks");
+    uploaded();
     for (mut put, uploaded) in done {
         f.drive.record_chunk(&mut put, uploaded).unwrap();
         f.drive.finish_put(put).unwrap();

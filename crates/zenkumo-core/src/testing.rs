@@ -257,7 +257,7 @@ impl FakeDiscord {
 
     /// Stops answering the `nth` upload from now whose file name starts with
     /// `prefix` (`""` for any), until the returned [`HeldUpload`] is dropped.
-    /// Meanwhile the fake answers nothing else either.
+    /// Other requests are still answered.
     ///
     /// # Panics
     /// If `nth` is 0.
