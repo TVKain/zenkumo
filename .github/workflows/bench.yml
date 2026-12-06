@@ -2,13 +2,19 @@ name: Bench
 
 # Large files and large drives (#78): throughput and latency for a file of
 # up to 20 GB through the CLI and over WebDAV, a drive of 50,000 files, and
-# a drive filled up across several capped Storage Accounts. The numbers go
-# in the run's summary beside the last run's, and are kept as an artifact.
+# a drive filled up across several capped Storage Accounts; and the same on
+# Discord Storage Accounts, against the real bot (#268). The numbers go in
+# the run's summary beside the last run's, and are kept as an artifact.
 # Only a wrong result fails the run, not a slow one. CI runs the same
-# script small, so it keeps working.
+# scripts small, the Discord one against a fake, so they keep working.
 on:
   workflow_dispatch:
     inputs:
+      which:
+        description: Which benchmarks to run
+        type: choice
+        options: [both, disk, discord]
+        default: both
       big_file:
         description: Size of the large file, at most 20G (numfmt --from=iec, e.g. 4G)
         default: 20G
@@ -18,6 +24,12 @@ on:
       account_mib:
         description: Capacity Cap of the smaller filled-up accounts, in MiB
         default: "1024"
+      discord_big_file:
+        description: Size of the large file on Discord (numfmt --from=iec, e.g. 256M)
+        default: 256M
+      discord_files:
+        description: Small files in the Discord drive
+        default: "200"
   schedule:
     - cron: "0 7 * * 1"
 
@@ -32,6 +44,7 @@ env:
 jobs:
   bench:
     name: bench
+    if: inputs.which != 'discord'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -73,4 +86,42 @@ jobs:
         with:
           name: bench-${{ github.sha }}
           path: bench.json
+          retention-days: 90
+
+  discord:
+    name: discord
+    if: inputs.which != 'disk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # The bot and its channels, shared with the live Discord tests: one at a
+    # time, so neither's requests skew the other's numbers or rate limits.
+    environment: discord-live
+    concurrency:
+      group: discord-live
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin zenkumo
+      - name: Bench on Discord
+        env:
+          ZENKUMO_DISCORD_TOKEN: ${{ secrets.ZENKUMO_DISCORD_TOKEN }}
+          ZENKUMO_DISCORD_BENCH_CHANNEL: ${{ vars.ZENKUMO_DISCORD_BENCH_CHANNEL }}
+          ZENKUMO_DISCORD_BENCH_CHANNEL_2: ${{ vars.ZENKUMO_DISCORD_BENCH_CHANNEL_2 }}
+          BIG_FILE: ${{ inputs.discord_big_file || '256M' }}
+          FILES: ${{ inputs.discord_files || '200' }}
+          RESULTS: bench-discord.json
+          GITHUB_STEP_SUMMARY: ""
+        run: .github/scripts/bench-discord.sh target/release/zenkumo
+      - name: Beside the last run
+        if: always() && hashFiles('bench-discord.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/bench-compare.sh bench-discord.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('bench-discord.json') != ''
+        with:
+          name: bench-discord-${{ github.sha }}
+          path: bench-discord.json
           retention-days: 90
