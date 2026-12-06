@@ -49,6 +49,14 @@ fn how_far_a_job_has_got_counts_what_it_works_through() {
         at(drain, 0, 0),
         ("0 of 0 Replicas moved · 100%".to_owned(), 100.)
     );
+    let purge = UpkeepJob::Purge {
+        account: "a".into(),
+    };
+    assert_eq!(
+        at(purge.clone(), 1200, 0),
+        ("Purging a: 1,200 blobs deleted".to_owned(), 0.)
+    );
+    assert_eq!(at(purge, 1, 0).0, "Purging a: 1 blob deleted");
 }
 
 #[test]

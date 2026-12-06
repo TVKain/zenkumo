@@ -331,6 +331,16 @@ async fn look_after(instance: Arc<Instance>, scrub_every: Duration, check_every:
             },
             Some(Err(e)) => eprintln!("zenkumo: warning: {e}"),
         }
+        if let Some(Ok(true)) = with_unlocked(&instance, |drive| drive.purge_pending()).await {
+            match in_steps(&instance, Admin::Purge).await {
+                Some(Ok(Done::Purged { report: Some(r) })) => eprintln!(
+                    "zenkumo: Purge of {} deleted {} blob(s) another drive left",
+                    r.account, r.deleted
+                ),
+                Some(Err(e)) => eprintln!("zenkumo: warning: Purge failed: {e}"),
+                _ => {}
+            }
+        }
     }
 }
 

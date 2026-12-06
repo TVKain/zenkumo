@@ -26,6 +26,20 @@ In the desktop app, the Add Storage Account form says the account is in use and 
 
 If the account holds another drive's files, you're warned first: taking it over won't bring them here, and the account can then no longer restore that drive. The CLI asks you to confirm, or pass `--yes`.
 
+### Purging what the other Instance left
+
+Taking an account over keeps what the other Instance stored there, so it still takes up space. To delete it, Purge the account as you take it over:
+
+```sh
+zenkumo account add <name> discord … --take-over --purge
+```
+
+In the desktop app, choose **Take over and purge** instead of **Take over, keep its files**.
+
+A Purge deletes the other Instance's Chunks and Catalog Snapshots, in the background, as upkeep. It leaves alone anything Zenkumo didn't write, and this Instance's own files. If you restart, it carries on where it left off. On Discord, deleting is slow: thousands of Chunks can take hours.
+
+If the account holds another drive's files, that drive can never be restored from it once it's Purged, so you type the account's name to confirm. `--yes` doesn't skip this, and with no terminal to type on, the CLI refuses.
+
 ## How much Zenkumo stores
 
 - A **Capacity Cap** is the most Zenkumo may store on an account, such as `--cap 15GB`. Without one, Discord counts as unlimited.

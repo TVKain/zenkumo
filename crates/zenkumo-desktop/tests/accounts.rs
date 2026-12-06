@@ -6,11 +6,11 @@ use common::{Instance, instance};
 use zenkumo_core::StorageAccountState;
 use zenkumo_core::testing::FakeDiscord;
 use zenkumo_desktop::accounts::{
-    AccountForm, Field, FormError, OwnedElsewhere, Provider, add, edit, force_remove, list,
-    mark_lost, remove,
+    AccountForm, Field, FormError, OwnedElsewhere, Provider, TakeOver, add, edit, force_remove,
+    list, mark_lost, remove,
 };
 use zenkumo_instance::Client;
-use zenkumo_instance::admin::{Account, Admin};
+use zenkumo_instance::admin::{Account, Admin, Done};
 
 fn local(name: &str) -> AccountForm {
     AccountForm {
@@ -36,7 +36,7 @@ fn a_folder_account_is_kept_on_the_instances_disk_with_some_of_it_left_free() {
         ..local("a")
     };
 
-    add(&instance.client(), &form, false).unwrap();
+    add(&instance.client(), &form, TakeOver::No).unwrap();
 
     let a = account(&instance, "a");
     assert_eq!(a.provider, "local-dir");
@@ -51,7 +51,7 @@ fn a_folder_account_is_kept_on_the_instances_disk_with_some_of_it_left_free() {
 fn an_edit_keeps_the_reserve() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local("a"), false).unwrap();
+    add(&client, &local("a"), TakeOver::No).unwrap();
     let before = account(&instance, "a").reserve;
 
     let mut form = AccountForm::editing(&account(&instance, "a"));
@@ -100,7 +100,7 @@ fn what_is_missing_or_wrong_is_said_next_to_its_field() {
         ),
     ];
     for (form, field) in cases {
-        let error = add(&client, &form, false).unwrap_err();
+        let error = add(&client, &form, TakeOver::No).unwrap_err();
         assert_eq!(error.field, Some(field), "{form:?}: {error:?}");
     }
     assert!(list(&client).unwrap().is_empty(), "nothing was added");
@@ -110,9 +110,9 @@ fn what_is_missing_or_wrong_is_said_next_to_its_field() {
 fn what_the_instance_refuses_is_said_for_the_whole_form() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local("a"), false).unwrap();
+    add(&client, &local("a"), TakeOver::No).unwrap();
 
-    let error = add(&client, &local("a"), false).unwrap_err();
+    let error = add(&client, &local("a"), TakeOver::No).unwrap_err();
 
     assert_eq!(error.field, None);
     assert!(error.message.contains("already exists"), "{error:?}");
@@ -122,7 +122,7 @@ fn what_the_instance_refuses_is_said_for_the_whole_form() {
 fn an_edit_renames_and_recaps_and_a_blank_login_keeps_the_old_one() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local("a"), false).unwrap();
+    add(&client, &local("a"), TakeOver::No).unwrap();
     let mut form = AccountForm::editing(&account(&instance, "a"));
     form.name = "b".into();
     form.cap = "2 GB".into();
@@ -145,7 +145,7 @@ fn an_unchanged_edit_keeps_an_exact_cap() {
             cap: "1234567".into(),
             ..local("a")
         },
-        false,
+        TakeOver::No,
     )
     .unwrap();
 
@@ -165,7 +165,7 @@ fn clearing_the_cap_in_an_edit_removes_it() {
             cap: "1 GB".into(),
             ..local("a")
         },
-        false,
+        TakeOver::No,
     )
     .unwrap();
     let mut form = AccountForm::editing(&account(&instance, "a"));
@@ -181,8 +181,8 @@ fn clearing_the_cap_in_an_edit_removes_it() {
 fn removing_drains_the_storage_account_first() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local("a"), false).unwrap();
-    add(&client, &local("b"), false).unwrap();
+    add(&client, &local("a"), TakeOver::No).unwrap();
+    add(&client, &local("b"), TakeOver::No).unwrap();
 
     remove(&client, "a").unwrap();
 
@@ -194,7 +194,7 @@ fn removing_drains_the_storage_account_first() {
 fn marking_lost_needs_the_name_typed() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local("a"), false).unwrap();
+    add(&client, &local("a"), TakeOver::No).unwrap();
 
     let error = mark_lost(&client, "a", "b").unwrap_err();
     assert!(error.contains("type a"), "{error}");
@@ -211,7 +211,7 @@ fn marking_lost_needs_the_name_typed() {
 fn a_forced_remove_needs_the_name_typed() {
     let instance = instance(true);
     let client = instance.client();
-    add(&client, &local("a"), false).unwrap();
+    add(&client, &local("a"), TakeOver::No).unwrap();
 
     assert!(force_remove(&client, "a", "").is_err());
     assert_eq!(list(&client).unwrap().len(), 1);
@@ -223,13 +223,18 @@ fn a_forced_remove_needs_the_name_typed() {
 /// Adds the fake Discord's channel as `name`, taking it over if
 /// `take_over`: what the form sends, though the form's own Discord login
 /// cannot point at a fake.
-fn add_fake_discord(client: &Client, fake: &FakeDiscord, take_over: bool) -> Result<(), FormError> {
+fn add_fake_discord(
+    client: &Client,
+    fake: &FakeDiscord,
+    take_over: TakeOver,
+) -> Result<(), FormError> {
     client.admin(&Admin::AddAccount {
         name: "shared".into(),
         login: Some(fake.login()),
         cap: None,
         reserve: 0,
-        take_over,
+        take_over: take_over != TakeOver::No,
+        purge: take_over == TakeOver::Purge,
     })?;
     Ok(())
 }
@@ -238,12 +243,12 @@ fn add_fake_discord(client: &Client, fake: &FakeDiscord, take_over: bool) -> Res
 fn an_account_another_instance_owns_is_offered_to_take_over_then_taken_over() {
     let fake = FakeDiscord::start();
     let other = instance(true);
-    add_fake_discord(&other.client(), &fake, false).unwrap();
+    add_fake_discord(&other.client(), &fake, TakeOver::No).unwrap();
     other.client().admin(&Admin::Snapshot).unwrap();
     let instance = instance(true);
     let client = instance.client();
 
-    let refused = add_fake_discord(&client, &fake, false).unwrap_err();
+    let refused = add_fake_discord(&client, &fake, TakeOver::No).unwrap_err();
 
     assert_eq!(
         refused.owned_elsewhere,
@@ -265,11 +270,49 @@ fn an_account_another_instance_owns_is_offered_to_take_over_then_taken_over() {
     );
     assert!(list(&client).unwrap().is_empty(), "nothing changed");
 
-    add_fake_discord(&client, &fake, true).unwrap();
+    add_fake_discord(&client, &fake, TakeOver::KeepItsFiles).unwrap();
 
     assert_eq!(account(&instance, "shared").provider, "discord");
     assert_eq!(
         account(&other, "shared").state,
         StorageAccountState::TakenOver
     );
+}
+
+#[test]
+fn taking_over_and_purging_deletes_what_the_other_instance_left() {
+    let fake = FakeDiscord::start();
+    let other = instance(true);
+    add_fake_discord(&other.client(), &fake, TakeOver::No).unwrap();
+    other.client().write("/a", &b"left behind"[..], 11).unwrap();
+    other.client().admin(&Admin::Snapshot).unwrap();
+    let left = fake.messages().len();
+    assert!(left >= 2, "a Chunk and a Catalog Snapshot: {left}");
+    let instance = instance(true);
+    let client = instance.client();
+
+    let refused = add_fake_discord(&client, &fake, TakeOver::No).unwrap_err();
+    assert!(
+        refused
+            .owned_elsewhere
+            .unwrap()
+            .purge_consequences()
+            .contains("never be restored")
+    );
+    add_fake_discord(&client, &fake, TakeOver::Purge).unwrap();
+    // Upkeep may already be at it; asking runs whatever is left.
+    let mut ours = Vec::new();
+    for _ in 0..100 {
+        if let Ok(Done::Purged { report: None }) = client.admin(&Admin::Purge) {
+            ours = fake.messages();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    assert!(
+        !ours.is_empty() && ours.iter().all(|m| m.filename == "zenkumo-owner"),
+        "only the Instance's own claim is left of {left}: {ours:?}"
+    );
+    assert_eq!(account(&instance, "shared").provider, "discord");
 }

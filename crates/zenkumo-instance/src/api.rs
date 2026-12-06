@@ -79,6 +79,10 @@ pub enum UpkeepJob {
     Drain {
         account: String,
     },
+    /// Deleting what another drive left on a Storage Account taken over.
+    Purge {
+        account: String,
+    },
 }
 
 /// Why the Instance refused a request, in words for the user.

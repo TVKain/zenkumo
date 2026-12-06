@@ -145,7 +145,7 @@ fn an_uncapped_folder_account_adds_its_disks_room_less_the_reserve() {
 
 fn ready(instance: &common::Instance) -> Overview {
     match load(&instance.client()).unwrap() {
-        Loaded::Ready(overview) => overview,
+        Loaded::Ready(overview) => *overview,
         Loaded::Locked => panic!("locked"),
     }
 }

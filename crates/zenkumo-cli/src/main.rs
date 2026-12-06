@@ -307,8 +307,14 @@ enum AccountCommand {
         /// That Instance can no longer write to it.
         #[arg(long)]
         take_over: bool,
+        /// Also delete what the other drive left on it, its files and
+        /// Catalog Snapshots, once taken over. That drive can then never
+        /// be restored from this account.
+        #[arg(long, requires = "take_over")]
+        purge: bool,
         /// Take it over without asking, though it holds another drive's
-        /// files.
+        /// files. A Purge of another drive's files is still confirmed by
+        /// typing the account's name.
         #[arg(long, requires = "take_over")]
         yes: bool,
     },
@@ -1063,6 +1069,7 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             cap,
             reserve,
             take_over,
+            purge,
             yes: _,
         }) => Admin::AddAccount {
             name: name.clone(),
@@ -1070,6 +1077,7 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             cap: *cap,
             reserve: *reserve,
             take_over: *take_over,
+            purge: *purge,
         },
         Command::Account(AccountCommand::Ls) => Admin::Accounts,
         Command::Account(AccountCommand::Edit {
@@ -1138,7 +1146,10 @@ fn administer(
         )
     };
     let Admin::AddAccount {
-        take_over: true, ..
+        take_over: true,
+        purge,
+        name,
+        ..
     } = request
     else {
         return run(request).map_err(refused);
@@ -1154,7 +1165,21 @@ fn administer(
                 holds_another_drive,
             }),
         )) => {
-            if holds_another_drive && !yes {
+            if *purge && holds_another_drive {
+                confirm_purge(name)?;
+            } else if *purge && !yes {
+                eprintln!(
+                    "Everything another Zenkumo Instance stored on this account will be deleted."
+                );
+                let answer = ask_plainly(
+                    "Take it over and purge it? [y/N] ",
+                    "a confirmation",
+                    "--yes",
+                )?;
+                if !matches!(answer.as_str(), "y" | "Y" | "yes") {
+                    bail!("nothing was changed");
+                }
+            } else if holds_another_drive && !yes {
                 eprintln!(
                     "This account holds another drive's files. Taking it over won't bring them here, and the account can then no longer restore that drive."
                 );
@@ -1238,6 +1263,13 @@ fn print_done(done: Done) -> Result<()> {
             );
             print_under_replicated(report.under_replicated_files);
         }
+        Done::Purged { report } => match report {
+            Some(report) => println!(
+                "Purge of {} deleted {} blob(s) another drive left.",
+                report.account, report.deleted
+            ),
+            None => println!("No Purge is waiting."),
+        },
         Done::Repaired { report } => {
             println!(
                 "Added {} Replica(s), removed {}.",
@@ -1279,6 +1311,13 @@ fn print_status(status: &Status) {
             UpkeepJob::Scrub => ("Scrub".to_owned(), "Chunks checked"),
             UpkeepJob::Repair => ("Repair".to_owned(), "Chunks repaired"),
             UpkeepJob::Drain { account } => (format!("Drain of {account}"), "Replicas moved"),
+            UpkeepJob::Purge { account } => {
+                println!(
+                    "Running: Purge of {account}, {} blobs deleted",
+                    progress.done
+                );
+                return;
+            }
         };
         println!(
             "Running: {what}, {} of {} {done}",
@@ -1432,6 +1471,26 @@ fn ask(prompt: &str, what: &str, env: &str) -> Result<String> {
 }
 
 /// Asks for something that isn't a secret, shown as it is typed.
+/// Has the user type `name` to Purge an account holding another drive's
+/// files: no flag skips it, so it is never done by a script (#265).
+fn confirm_purge(name: &str) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        bail!(
+            "purging an account that holds another drive's files is confirmed by typing its name, and there is no terminal to ask on; nothing was changed"
+        );
+    }
+    eprintln!(
+        "This account holds another drive's files. A Purge deletes them and its Catalog Snapshots: that drive can never be restored from this account."
+    );
+    eprint!("Type the account's name, {name}, to purge it: ");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if answer.trim() != name {
+        bail!("nothing was changed");
+    }
+    Ok(())
+}
+
 fn ask_plainly(prompt: &str, what: &str, flag: &str) -> Result<String> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         bail!("{what} is needed and there is no terminal to ask for it on; pass {flag}");

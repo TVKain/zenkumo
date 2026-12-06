@@ -54,6 +54,7 @@ fn a_folder_account_added_from_a_device_is_kept_where_the_instance_chooses() {
         cap: None,
         reserve: 0,
         take_over: false,
+        purge: false,
     });
     assert!(matches!(added, Ok(Done::Changed)), "{added:?}");
 

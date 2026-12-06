@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use super::accounts::Ownership;
+use super::purge::{PurgeTurn, PurgeTurnDone};
 use super::reach::{Hold, Placed, Placing, Sources};
 use super::{
     ChunkFailure, DrainedReplica, Drive, FetchedChunk, LastScrub, Removal, RemovalReport,
@@ -181,6 +182,24 @@ enum Work {
         /// The Replica a Drain moves, if it is one.
         drained: Option<HeldReplica>,
     },
+    /// Delete what a Purge picked, and list the next blobs.
+    Purge(PurgeTurn),
+}
+
+impl UpkeepTurn {
+    pub(super) fn purge(turn: PurgeTurn) -> UpkeepTurn {
+        UpkeepTurn(Box::new(Work::Purge(turn)))
+    }
+}
+
+impl UpkeepTurnDone {
+    /// What a Purge's turn did; `None` for another's turn.
+    pub(super) fn purged(self) -> Option<PurgeTurnDone> {
+        match self.0 {
+            Done::Purged(done) => Some(done),
+            _ => None,
+        }
+    }
 }
 
 /// What an [`UpkeepTurn`] did, for the matching `record_*_step`.
@@ -198,6 +217,7 @@ enum Done {
         placed: Box<Placed>,
         drained: Option<HeldReplica>,
     },
+    Purged(PurgeTurnDone),
 }
 
 /// What checking one Replica found.
@@ -256,6 +276,7 @@ impl UpkeepTurn {
                     drained,
                 }
             }
+            Work::Purge(turn) => Done::Purged(turn.run()),
         })
     }
 }

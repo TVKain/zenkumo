@@ -32,6 +32,15 @@ pub fn how_far(upkeep: &zenkumo_instance::Upkeep) -> (String, f32) {
     let (thing, did) = match job {
         UpkeepJob::Scrub | UpkeepJob::Repair => ("Chunk", "checked"),
         UpkeepJob::Drain { .. } => ("Replica", "moved"),
+        // A Purge does not know how much is left until it has listed it
+        // all, so it says only what it has deleted.
+        UpkeepJob::Purge { account } => {
+            let plural = if done == 1 { "" } else { "s" };
+            return (
+                format!("Purging {account}: {} blob{plural} deleted", grouped(done)),
+                0.,
+            );
+        }
     };
     #[allow(clippy::cast_precision_loss)]
     let percent = if of == 0 {

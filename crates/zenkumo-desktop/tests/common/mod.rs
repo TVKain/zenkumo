@@ -372,6 +372,7 @@ impl Instance {
                 cap,
                 reserve: 0,
                 take_over: false,
+                purge: false,
             })
             .unwrap();
     }

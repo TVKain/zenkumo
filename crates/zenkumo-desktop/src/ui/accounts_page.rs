@@ -25,7 +25,8 @@ use zenkumo_instance::{Client, Upkeep, UpkeepJob};
 use super::notice::{Kind, notice, titled};
 use super::{InstanceView, Main, field, muted, unreachable, watch};
 use crate::accounts::{
-    self, AccountForm, Field, OwnedElsewhere, Provider, force_remove, mark_lost, names_match,
+    self, AccountForm, Field, OwnedElsewhere, Provider, TakeOver, force_remove, mark_lost,
+    names_match,
 };
 use crate::form::{Checks, first_wrong};
 use crate::upkeep::how_far;
@@ -508,6 +509,9 @@ struct AccountDialog {
     owned_elsewhere: Option<OwnedElsewhere>,
     /// Asking to confirm taking it over.
     confirming_take_over: bool,
+    /// The account's name typed, to Purge one holding another drive's
+    /// files.
+    purge_typed: Entity<InputState>,
 }
 
 #[allow(
@@ -536,7 +540,9 @@ impl AccountDialog {
                     .default_value(value)
             })
         };
+        let purge_typed = input("", "", false);
         let dialog = AccountDialog {
+            purge_typed,
             name: input(&start.name, "e.g. backup-disk", false),
             bot_token: input("", "Bot token", true),
             channel: input("", "e.g. 1234567890123456789", false),
@@ -553,6 +559,14 @@ impl AccountDialog {
         for f in AccountForm::FIELDS {
             watch(dialog.input(f), f, account_checks, Self::save, window, cx);
         }
+        cx.subscribe_in(
+            &dialog.purge_typed,
+            window,
+            |_, _, _: &InputEvent, _, cx| {
+                cx.notify();
+            },
+        )
+        .detach();
         dialog.name.update(cx, |input, cx| input.focus(window, cx));
         dialog
     }
@@ -569,14 +583,10 @@ impl AccountDialog {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_or_save(false, window, cx);
+        self.add_or_save(TakeOver::No, window, cx);
     }
 
-    fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_or_save(true, window, cx);
-    }
-
-    fn add_or_save(&mut self, take_over: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_or_save(&mut self, take_over: TakeOver, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -780,10 +790,12 @@ impl Render for AccountDialog {
 
 impl AccountDialog {
     /// What taking the account over means, read in full, with the choice to
-    /// go ahead or keep the form as it is.
+    /// keep what the other Instance left there or Purge it, or to keep the
+    /// form as it is. A Purge of another drive's files needs the account's
+    /// name typed (#265).
     fn confirm_take_over(&self, owned: OwnedElsewhere, cx: &mut Context<Self>) -> AnyElement {
         let name = self.name.read(cx).value().trim().to_owned();
-        v_flex()
+        let mut confirm = v_flex()
             .gap_3()
             .child(titled(
                 "take-over-consequences",
@@ -792,6 +804,22 @@ impl AccountDialog {
                 owned.consequences(),
                 cx,
             ))
+            .child(muted(owned.purge_consequences(), cx));
+        let typed_ok =
+            !owned.holds_another_drive || names_match(&name, &self.purge_typed.read(cx).value());
+        if owned.holds_another_drive {
+            let ask = format!("To purge, type {name}");
+            confirm = confirm.child(field(
+                ask.clone(),
+                Input::new(&self.purge_typed)
+                    .id("purge-typed-name")
+                    .aria_label(SharedString::from(ask)),
+                None,
+                "purge-typed-name-error",
+                cx,
+            ));
+        }
+        confirm
             .child(
                 h_flex()
                     .gap_2()
@@ -803,17 +831,23 @@ impl AccountDialog {
                         }),
                     ))
                     .child(
-                        button("confirm-take-over")
+                        button("purge-take-over")
                             .danger()
-                            .label(if owned.holds_another_drive {
-                                "Take over anyway"
-                            } else {
-                                "Take over"
-                            })
+                            .label("Take over and purge")
+                            .off_when(!typed_ok)
                             .busy_when(self.busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.take_over(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_or_save(TakeOver::Purge, window, cx);
+                            })),
+                    )
+                    .child(
+                        button("confirm-take-over")
+                            .primary()
+                            .label("Take over, keep its files")
+                            .busy_when(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_or_save(TakeOver::KeepItsFiles, window, cx);
+                            })),
                     ),
             )
             .into_any_element()
