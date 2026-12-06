@@ -1784,7 +1784,9 @@ async fn a_cancelled_upload_leaves_nothing_on_the_drive(cx: &mut TestAppContext)
     let window = open(cx, remembered_at(&instance, &relay.url));
     wait_for_id(cx, window, "entry-notes.txt").await;
     let here = tempfile::tempdir().unwrap();
-    std::fs::write(here.path().join("huge.bin"), vec![1u8; 24 * 1024 * 1024]).unwrap();
+    // Well over what the Instance takes in at once, a few Chunks, so it
+    // cannot have all of it before the cancel.
+    std::fs::write(here.path().join("huge.bin"), vec![1u8; 128 * 1024 * 1024]).unwrap();
 
     drop_onto(cx, window, "files-list", vec![here.path().join("huge.bin")]);
     wait_for_id(cx, window, "cancel-transfer-0").await;
