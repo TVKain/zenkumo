@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -124,6 +124,9 @@ const DELETE_CHANNEL: &str = "DELETE /channels/:id";
 
 /// Pins listed per request; Discord's maximum.
 const PINS_PAGE: u32 = 50;
+/// The largest pinned blob whose bytes are kept between reads: an Owner
+/// Marker is a few lines.
+const PINNED_BYTES_KEPT: usize = 4096;
 
 const PERMISSIONS: &str = "it needs to view the channel, send messages, attach files, \
      read message history and pin messages";
@@ -168,6 +171,10 @@ pub(super) struct DiscordProvider {
     posted: Condvar,
     /// The signed download links seen and not yet near expiry.
     links: Mutex<Links>,
+    /// The bytes of small pinned blobs, by the message that holds them: a
+    /// message's attachment never changes, and the pins are still listed
+    /// each read, so only the download is saved (#296).
+    pinned_bytes: Mutex<HashMap<String, (String, Vec<u8>)>>,
     /// Counts uploads, to take channels in turn when equally busy.
     turn: AtomicUsize,
 }
@@ -537,6 +544,7 @@ impl DiscordProvider {
             queue: Mutex::default(),
             posted: Condvar::new(),
             links: Mutex::default(),
+            pinned_bytes: Mutex::default(),
             turn: AtomicUsize::new(0),
         }
     }
@@ -963,6 +971,32 @@ impl DiscordProvider {
         }
     }
 
+    /// Downloads blob `id` from `message`, by a kept link if one works.
+    fn download_blob(
+        &self,
+        id: &BlobId,
+        channel: &Channel,
+        message: &str,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let kept = self.links().get(message, id);
+        if let Some(link) = kept {
+            let reply = self.download(&link)?;
+            // A link refused may have gone stale early: ask for a new one.
+            if !matches!(reply.status, 403 | 404) {
+                return succeeded(reply, id, &channel.forbidden());
+            }
+            self.links().forget(message);
+        }
+        let url = format!("{}/messages/{message}", channel.url);
+        let message: Message = Self::json(&self.get(channel, GET_MESSAGE, id, &url, &[])?)?;
+        self.links().keep(&message);
+        let Some(attachment) = message.attachments.into_iter().find(|a| a.filename == id) else {
+            return Err(ProviderError::NotFound(id.to_owned()));
+        };
+        let reply = self.download(&attachment.url)?;
+        succeeded(reply, id, &channel.forbidden())
+    }
+
     /// Downloads by a signed `link`, which takes no token.
     fn download(&self, link: &str) -> Result<Reply, ProviderError> {
         Self::send(&[&self.limits], DOWNLOAD, || self.agent.get(link).call())
@@ -1304,23 +1338,26 @@ impl Provider for DiscordProvider {
         let Some((channel, message)) = self.messages_holding(id, at)?.pop() else {
             return Err(ProviderError::NotFound(id.to_owned()));
         };
-        let kept = self.links().get(&message, id);
-        if let Some(link) = kept {
-            let reply = self.download(&link)?;
-            // A link refused may have gone stale early: ask for a new one.
-            if !matches!(reply.status, 403 | 404) {
-                return succeeded(reply, id, &channel.forbidden());
+        let pinned = FOUND_BY_ID.contains(&id);
+        if pinned {
+            let cached = self
+                .pinned_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((held_by, bytes)) = cached.get(id)
+                && *held_by == message
+            {
+                return Ok(bytes.clone());
             }
-            self.links().forget(&message);
         }
-        let url = format!("{}/messages/{message}", channel.url);
-        let message: Message = Self::json(&self.get(&channel, GET_MESSAGE, id, &url, &[])?)?;
-        self.links().keep(&message);
-        let Some(attachment) = message.attachments.into_iter().find(|a| a.filename == id) else {
-            return Err(ProviderError::NotFound(id.to_owned()));
-        };
-        let reply = self.download(&attachment.url)?;
-        succeeded(reply, id, &channel.forbidden())
+        let bytes = self.download_blob(id, &channel, &message)?;
+        if pinned && bytes.len() <= PINNED_BYTES_KEPT {
+            self.pinned_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_owned(), (message, bytes.clone()));
+        }
+        Ok(bytes)
     }
 
     fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError> {

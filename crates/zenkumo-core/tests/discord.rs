@@ -962,3 +962,25 @@ fn uploads_at_once_share_owner_marker_checks() {
         f.drive.finish_put(put).unwrap();
     }
 }
+
+#[test]
+fn owner_marker_checks_download_the_marker_once() {
+    // The pins are listed each check, but an unchanged marker's bytes are
+    // kept: a download each check slowed every upload (#296).
+    let (mut f, discord) = with_discord_server(1);
+    let mut downloads = Vec::new();
+    for (path, data) in small_files(3) {
+        let mut put = f.drive.begin_put(&path).unwrap();
+        let upload = f.drive.prepare_chunk(&mut put, data.len()).unwrap();
+        let before = discord.downloads();
+        let uploaded = upload.run(&data);
+        downloads.push(discord.downloads() - before);
+        f.drive.record_chunk(&mut put, uploaded).unwrap();
+        f.drive.finish_put(put).unwrap();
+    }
+    assert_eq!(
+        downloads[1..],
+        [0, 0],
+        "downloads per upload: {downloads:?}"
+    );
+}

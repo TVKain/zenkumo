@@ -76,6 +76,8 @@ struct State {
     message_reads: u32,
     /// Requests to list a channel's pins.
     pin_listings: u32,
+    /// Downloads by a signed link.
+    downloads: u32,
 }
 
 /// Discord's per-route rate limits: each route, such as posting a message
@@ -390,6 +392,12 @@ impl FakeDiscord {
         self.state().pin_listings
     }
 
+    /// How many blobs were downloaded by a signed link.
+    #[must_use]
+    pub fn downloads(&self) -> u32 {
+        self.state().downloads
+    }
+
     /// Rate limits the next `n` API requests.
     pub fn rate_limit_next(&self, n: u32) {
         self.state().rate_limit_next = n;
@@ -580,6 +588,7 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     if let Some(link) = path.strip_prefix("/cdn/") {
+        state.downloads += 1;
         return download(state, link);
     }
     if request_header(request, "Authorization") != Some(&format!("Bot {TOKEN}")) {
