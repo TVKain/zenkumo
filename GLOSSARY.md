@@ -141,3 +141,11 @@ _Avoid_: Verify, audit, fsck
 **Drain**:
 Moving every Replica off a Storage Account onto others, done before the account is removed.
 _Avoid_: Evacuate, migrate, decommission
+
+**Purge**:
+Deleting everything another Virtual Drive left on a Storage Account (its Chunks, Catalog Snapshots and Owner Marker) when taking the account over; nothing Zenkumo did not write is touched, and the other drive's files on that account are gone for good.
+_Avoid_: Wipe, clear, clean up (removing this drive's own leftovers is garbage collection, not a Purge)
+
+**Restore**:
+Rebuilding one whole Virtual Drive on a Zenkumo Instance from its Catalog Snapshot and Passphrase, replacing the drive that Instance had; the Instance then takes over every Storage Account of the restored drive. The most recent Restore of a drive wins.
+_Avoid_: Recover, import, merge (bringing another drive's files into this one is not a Restore)
