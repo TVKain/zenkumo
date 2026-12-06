@@ -180,6 +180,13 @@ pub enum Job {
 }
 
 impl Job {
+    /// Whether its next turn only waits for work under way elsewhere, so is
+    /// worth taking a little later.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        matches!(self, Job::Remove { removal, .. } if removal.waits_for_uploads())
+    }
+
     /// What it is, and how far it has got.
     #[must_use]
     pub fn upkeep(&self) -> crate::Upkeep {

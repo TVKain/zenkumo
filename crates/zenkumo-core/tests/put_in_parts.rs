@@ -128,3 +128,90 @@ fn removing_an_account_mid_put_moves_the_chunks_already_stored() {
     assert_eq!(f.get("/big").unwrap(), data);
     assert_eq!(f.blobs("b").len(), 2);
 }
+
+#[test]
+fn a_put_lands_in_its_folder_though_the_folder_was_renamed_meanwhile() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.mkdir("/Photos").unwrap();
+
+    let mut put = f.drive.begin_put("/Photos/cat.jpg").unwrap();
+    put = f.drive.put_chunk(put, b"meow").unwrap();
+    f.drive.mv("/Photos", "/Pictures").unwrap();
+    f.drive.finish_put(put).unwrap();
+
+    assert_eq!(f.get("/Pictures/cat.jpg").unwrap(), b"meow");
+    assert!(matches!(f.drive.stat("/Photos"), Err(Error::NotFound(_))));
+}
+
+#[test]
+fn a_put_into_a_folder_deleted_meanwhile_fails_and_leaves_garbage_deleted() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.mkdir("/Photos").unwrap();
+
+    let mut put = f.drive.begin_put("/Photos/cat.jpg").unwrap();
+    put = f.drive.put_chunk(put, b"meow").unwrap();
+    f.drive.rm("/Photos").unwrap();
+    let finished = f.drive.finish_put(put);
+
+    assert!(
+        matches!(&finished, Err(Error::FolderDeleted(p)) if p == "/Photos/cat.jpg"),
+        "{finished:?}"
+    );
+    assert!(matches!(f.drive.stat("/Photos"), Err(Error::NotFound(_))));
+    assert_eq!(f.blobs("a").len(), 0);
+}
+
+#[test]
+fn a_chunk_is_uploaded_while_other_changes_are_made() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    f.drive.mkdir("/Photos").unwrap();
+
+    let put = f.drive.begin_put("/Photos/cat.jpg").unwrap();
+    let upload = f.drive.prepare_chunk(put).unwrap();
+    // Made while the Chunk is on its way, without the Drive.
+    f.drive.mv("/Photos", "/Pictures").unwrap();
+    f.drive.put("/other", &b"x"[..]).unwrap();
+    f.drive.rm("/other").unwrap();
+    let put = f.drive.record_chunk(upload.run(b"meow")).unwrap();
+    f.drive.finish_put(put).unwrap();
+
+    assert_eq!(f.get("/Pictures/cat.jpg").unwrap(), b"meow");
+    assert_eq!(f.blobs("a").len(), 1);
+}
+
+#[test]
+fn chunks_uploaded_side_by_side_keep_within_a_capacity_cap() {
+    let mut f = Fixture::new(1);
+    add_capped(&mut f, "a", FULL_BLOB + FULL_BLOB / 2);
+    let chunk = vec![7u8; CHUNK_SIZE];
+
+    let one = f.drive.begin_put("/one").unwrap();
+    let two = f.drive.begin_put("/two").unwrap();
+    let one = f.drive.prepare_chunk(one).unwrap();
+    let two = f.drive.prepare_chunk(two).unwrap();
+    let one = one.run(&chunk);
+    let two = two.run(&chunk);
+
+    assert!(f.drive.record_chunk(one).is_ok());
+    assert!(matches!(
+        f.drive.record_chunk(two),
+        Err(Error::NoRoom { .. })
+    ));
+}
+
+#[test]
+fn a_file_read_in_parts_is_fetched_without_the_drive() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    let data = content(2);
+    f.drive.put("/big", &data[..]).unwrap();
+
+    let file = f.drive.pin("/big").unwrap();
+    let second = f.drive.prepare_fetch(&file, 1).unwrap();
+    f.drive.rm("/big").unwrap();
+
+    assert_eq!(second.run().unwrap(), &data[CHUNK_SIZE..]);
+}

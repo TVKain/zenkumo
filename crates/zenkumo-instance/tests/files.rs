@@ -4,8 +4,9 @@
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use zenkumo_core::testing::FakeDiscord;
 use zenkumo_core::{
     Drive, InitOptions, KdfCost, Login, NewStorageAccount, ReplicationFactor, SignInSecret,
     Takeover,
@@ -27,6 +28,22 @@ fn keeping(
     files: &[(&str, &[u8])],
 ) -> (tempfile::TempDir, Client) {
     let dir = tempfile::tempdir().unwrap();
+    let account = dir.path().join("account");
+    std::fs::create_dir(&account).unwrap();
+    let login = Login::LocalDir { path: account };
+    let (client, _) = serving(&dir, replicas, login, folders, files);
+    (dir, client)
+}
+
+/// Serves, from `dir`, a drive with one Storage Account at `login`, and
+/// gives a Client to it and the means to make more.
+fn serving(
+    dir: &tempfile::TempDir,
+    replicas: u32,
+    login: Login,
+    folders: &[&str],
+    files: &[(&str, &[u8])],
+) -> (Client, impl Fn() -> Client + Send + 'static) {
     let home = dir.path().join("home");
     let mut drive = Drive::init(
         &home,
@@ -42,9 +59,6 @@ fn keeping(
         .unwrap()
         .expose()
         .to_owned();
-    let account = dir.path().join("account");
-    std::fs::create_dir(&account).unwrap();
-    let login = Login::LocalDir { path: account };
     drive
         .add_storage_account(NewStorageAccount::new("a", login), Takeover::Refuse)
         .unwrap();
@@ -69,8 +83,8 @@ fn keeping(
         })
     });
     started.recv().unwrap();
-    let client = Client::new(&url, SignInSecret::new(token), false).unwrap();
-    (dir, client)
+    let another = move || Client::new(&url, SignInSecret::new(token.clone()), false).unwrap();
+    (another(), another)
 }
 
 fn names(entries: &[Entry]) -> Vec<(&str, Kind)> {
@@ -355,4 +369,40 @@ fn a_write_with_too_few_storage_accounts_says_what_to_do() {
         err.to_string(),
         "not enough Storage Accounts have room: add one, or lower the Replication Factor"
     );
+}
+
+#[test]
+fn a_rename_is_answered_while_a_chunk_is_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let discord = FakeDiscord::start();
+    let (client, another) = serving(
+        &dir,
+        1,
+        discord.login(),
+        &["/Photos"],
+        &[("/notes.txt", b"hello")],
+    );
+    let held = discord.hold_upload("", 1);
+    let writer = thread::spawn(move || {
+        another().write("/Photos/new.bin", std::io::Cursor::new(vec![1u8; 10]), 10)
+    });
+    held.wait_until_reached();
+
+    let (renamed, done) = mpsc::channel();
+    thread::spawn(move || {
+        let started = Instant::now();
+        let result = client
+            .move_to("/notes.txt", "/todo.txt", false)
+            .and_then(|()| client.move_to("/Photos", "/Pictures", false));
+        let _ = renamed.send((result.map(|()| started.elapsed()), client));
+    });
+    let (took, client) = done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the renames waited for the upload");
+    drop(held);
+
+    assert!(took.unwrap() < Duration::from_secs(1));
+    writer.join().unwrap().unwrap();
+    assert_eq!(read_all(&client, "/Pictures/new.bin"), vec![1u8; 10]);
+    assert_eq!(read_all(&client, "/todo.txt"), b"hello");
 }

@@ -5,6 +5,7 @@ pub mod in_steps;
 pub mod passphrase;
 pub mod pinned;
 pub mod put;
+pub mod reach;
 pub mod snapshots;
 pub mod unlocks_itself;
 pub mod users;
@@ -17,12 +18,13 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::catalog::{Catalog, HeldReplica, ReplicaRef};
 use crate::crypto::{BLOB_OVERHEAD, KdfCost, MasterKey, random_id};
 use crate::path::{folder_prefix, normalise};
-use crate::provider::{Locator, ProviderError};
+use crate::provider::ProviderError;
 use crate::{Error, Result};
 use accounts::{LiveRoom, StorageAccount, is_full};
 
@@ -107,7 +109,7 @@ pub struct Drive {
     key: MasterKey,
     /// This Zenkumo Instance's identity, as written in Owner Markers.
     instance_id: String,
-    accounts: Vec<StorageAccount>,
+    accounts: Vec<Arc<StorageAccount>>,
     /// Why the last change's Catalog Snapshot was not stored everywhere.
     snapshot_problem: Option<Error>,
     /// Changes not yet in a Catalog Snapshot, when snapshots are deferred.
@@ -117,6 +119,10 @@ pub struct Drive {
     pins: pinned::Pins,
     /// Unfinished Puts dropped without being given up.
     dropped_puts: put::DroppedPuts,
+    /// Where unfinished Puts will put their files.
+    destinations: put::Destinations,
+    /// Uploads under way, counted against Room.
+    in_flight: reach::InFlight,
     /// Storage Accounts being Drained, which take no new Replicas.
     draining: in_steps::Draining,
     /// When tests say changes happen.
@@ -306,6 +312,8 @@ impl Drive {
             defer_snapshots: false,
             pins: pinned::Pins::default(),
             dropped_puts: put::DroppedPuts::default(),
+            destinations: put::Destinations::default(),
+            in_flight: reach::InFlight::default(),
             draining: in_steps::Draining::default(),
             #[cfg(test)]
             test_now: None,
@@ -415,7 +423,9 @@ impl Drive {
 
     /// Moves a file or folder. The destination must not exist.
     pub fn mv(&mut self, from: &str, to: &str) -> Result<()> {
-        self.catalog.rename(&normalise(from)?, &normalise(to)?)?;
+        let (from, to) = (normalise(from)?, normalise(to)?);
+        self.catalog.rename(&from, &to)?;
+        self.destinations.moved(&from, &to);
         self.snapshot_after_change();
         Ok(())
     }
@@ -427,63 +437,10 @@ impl Drive {
             return Err(Error::InvalidPath(path));
         }
         self.catalog.remove(&path)?;
+        self.destinations.removed(&path);
         self.collect_garbage();
         self.snapshot_after_change();
         Ok(())
-    }
-
-    /// Uploads one Chunk's blob until, with the targets already `placed`,
-    /// it is on `factor` distinct Storage Accounts. An account whose upload
-    /// fails is skipped for the rest of the Put and another is tried;
-    /// returns the accounts that newly hold a Replica.
-    fn place_replicas(
-        &self,
-        targets: &mut [PlacementTarget<'_>],
-        factor: ReplicationFactor,
-        id: &str,
-        blob: &[u8],
-        mut placed: Vec<usize>,
-        shortfall: Shortfall,
-    ) -> Result<Vec<i64>> {
-        let needed = factor.get() as usize;
-        let placed_before = placed.len();
-        while placed.len() < needed {
-            let more = choose_replica_targets(targets, needed, &placed, &self.instance_id);
-            let found = placed.len() + more.len();
-            if found < needed && (more.is_empty() || shortfall == Shortfall::Fail) {
-                if shortfall == Shortfall::Accept {
-                    break;
-                }
-                let no_room = Error::NoRoom {
-                    needed: factor.get(),
-                    found: u32::try_from(found).unwrap_or(u32::MAX),
-                };
-                // Running out because a Provider failed is reported as that failure.
-                return Err(targets
-                    .iter_mut()
-                    .find_map(|t| t.failure.take())
-                    .map_or(no_room, Error::from));
-            }
-            for i in more {
-                let target = &mut targets[i];
-                match self.upload(id, blob, target.account)? {
-                    Ok(locator) => {
-                        self.catalog
-                            .blob_uploaded(id, target.account.id, locator.as_ref())?;
-                        target.uploaded(blob.len() as u64);
-                        placed.push(i);
-                    }
-                    Err(e) => {
-                        target.excluded = true;
-                        target.failure = Some(e);
-                    }
-                }
-            }
-        }
-        Ok(placed[placed_before..]
-            .iter()
-            .map(|&i| targets[i].account.id)
-            .collect())
     }
 
     /// Every Storage Account with the Room it has left, reading each
@@ -506,51 +463,10 @@ impl Drive {
             .collect()
     }
 
-    /// Reads a Chunk from the first Replica that can be fetched and passes
-    /// its integrity check. Taken Over accounts are still read from: their
-    /// Replicas still count.
+    /// Reads a Chunk from the first of `holders` with a Replica that can
+    /// be fetched and passes its integrity check.
     fn read_chunk(&self, chunk_id: &str, holders: &[i64]) -> Result<FetchedChunk, ChunkFailure> {
-        let mut failure = None;
-        for account in holders.iter().filter_map(|id| self.storage_account(*id)) {
-            match self.fetch_replica(account, chunk_id) {
-                ReplicaRead::Intact(chunk) => return Ok(chunk),
-                ReplicaRead::Corrupt => failure = Some(ChunkFailure::Corrupt),
-                // A corrupt Replica says more about the Chunk than a missing one.
-                ReplicaRead::Failed(e) if !matches!(failure, Some(ChunkFailure::Corrupt)) => {
-                    failure = Some(ChunkFailure::Unavailable(e));
-                }
-                ReplicaRead::Failed(_) => {}
-            }
-        }
-        Err(failure.unwrap_or(ChunkFailure::NoReplicas))
-    }
-
-    /// Fetches the Replica of `chunk_id` on `account` and checks it.
-    fn fetch_replica(&self, account: &StorageAccount, chunk_id: &str) -> ReplicaRead {
-        let replica = ReplicaRef {
-            chunk_id,
-            account_id: account.id,
-        };
-        // Failing rather than reading without it: on Discord, that searches
-        // only the newest messages and could call the Replica missing.
-        let locator = match self.catalog.replica_locator(replica) {
-            Ok(locator) => locator,
-            Err(e) => {
-                return ReplicaRead::Failed(ProviderError::Unavailable(format!(
-                    "the Catalog could not say where the Replica is: {e}"
-                )));
-            }
-        };
-        match account
-            .provider()
-            .and_then(|p| p.get_blob(chunk_id, locator.as_ref()))
-        {
-            Ok(blob) => match self.key.open_chunk(chunk_id, &blob) {
-                Some(plain) => ReplicaRead::Intact(FetchedChunk { blob, plain }),
-                None => ReplicaRead::Corrupt,
-            },
-            Err(e) => ReplicaRead::Failed(e),
-        }
+        self.sources(chunk_id, holders).read()
     }
 
     /// How many files have a Chunk with fewer Replicas than the Replication
@@ -576,7 +492,8 @@ impl Drive {
     /// added.
     fn move_replica(
         &self,
-        targets: &mut [PlacementTarget<'_>],
+        excluded: &HashSet<i64>,
+        failed: &mut HashSet<i64>,
         factor: ReplicationFactor,
         account_id: i64,
         replica: &HeldReplica,
@@ -590,15 +507,19 @@ impl Drive {
             let FetchedChunk { blob, .. } = self
                 .read_chunk(&replica.chunk_id, &sources)
                 .map_err(|failure| failure.for_chunk(replica.path.clone(), replica.index))?;
-            let placed = held_by(targets, other_holders);
-            let new_holders = self.place_replicas(
-                targets,
+            let mut excluded: HashMap<i64, Option<ProviderError>> =
+                excluded.iter().map(|&id| (id, None)).collect();
+            excluded.insert(account_id, None);
+            let placing = self.placing(
+                replica.chunk_id.clone(),
+                other_holders,
+                excluded,
                 factor,
-                &replica.chunk_id,
-                &blob,
-                placed,
                 Shortfall::Fail,
             )?;
+            let placed = self.record_placed(placing.run(&blob))?;
+            failed.extend(placed.excluded.iter().map(|(id, _)| *id));
+            let new_holders = placed.new_holders?;
             added = self.record_replicas(&replica.chunk_id, &new_holders, &blob)?;
         }
         self.catalog.discard_replica(ReplicaRef {
@@ -695,10 +616,7 @@ impl Drive {
                 &mut group,
                 keep - kept.len(),
                 &mut used_providers,
-                |&id| {
-                    self.storage_account(id)
-                        .map_or("", StorageAccount::provider_id)
-                },
+                |&id| self.storage_account(id).map_or("", |a| a.provider_id()),
                 |_, _| true,
             );
             kept.extend(picked.into_iter().map(|i| group[i]));
@@ -710,59 +628,15 @@ impl Drive {
             .collect()
     }
 
-    fn storage_account(&self, id: i64) -> Option<&StorageAccount> {
+    fn storage_account(&self, id: i64) -> Option<&Arc<StorageAccount>> {
         self.accounts.iter().find(|a| a.id == id)
-    }
-
-    /// Uploads blob `id` to `account`, recorded as garbage first so a
-    /// partly written blob is cleaned up. A copy an earlier upload left
-    /// unclaimed, as one cut off by a crash is, is deleted first: uploading
-    /// again would claim its record and leave that copy on a Provider that
-    /// keeps both, such as Discord (#72). Fails only on a Catalog error.
-    fn upload(
-        &self,
-        id: &str,
-        blob: &[u8],
-        account: &StorageAccount,
-    ) -> Result<Result<Option<Locator>, ProviderError>> {
-        let provider = match account.provider() {
-            Ok(provider) => provider,
-            Err(e) => return Ok(Err(e)),
-        };
-        if let Some(earlier) = self.catalog.expected_blob(id, account.id)? {
-            if let Err(e) = provider.delete_blob(id, earlier.locator.as_ref()) {
-                return Ok(Err(e));
-            }
-            self.catalog.forget_garbage(&earlier)?;
-        }
-        self.catalog.expect_blob(id, account.id)?;
-        Ok(provider.put_blob(id, blob))
     }
 
     /// Deletes blobs no file refers to any more, only from Storage Accounts
     /// this Instance still owns. Failures are left for the next attempt.
     fn collect_garbage(&self) {
-        let Ok(garbage) = self.catalog.garbage() else {
-            return;
-        };
-        let mut owned_by_us = HashMap::new();
-        for g in garbage {
-            // Still being read: deleted with a later change's garbage.
-            if self.pins.holds(&g.blob_id) {
-                continue;
-            }
-            let Some(account) = self.storage_account(g.account_id) else {
-                continue;
-            };
-            let owned = *owned_by_us
-                .entry(account.id)
-                .or_insert_with(|| account.is_ours(&self.instance_id));
-            if owned
-                && let Ok(provider) = account.provider()
-                && provider.delete_blob(&g.blob_id, g.locator.as_ref()).is_ok()
-            {
-                let _ = self.catalog.forget_garbage(&g);
-            }
+        if let Some(deletion) = self.garbage_deletion() {
+            self.record_deleted(deletion.run());
         }
     }
 }
@@ -870,6 +744,58 @@ fn held_by(targets: &[PlacementTarget<'_>], accounts: &[i64]) -> Vec<usize> {
         .filter(|(_, t)| accounts.contains(&t.account.id))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Places one Chunk's blob of `blob_size` bytes until, with the targets
+/// already `placed`, it is on `factor` distinct Storage Accounts. `store`
+/// uploads it to one; an account it fails on is excluded and another is
+/// tried. Returns the accounts that newly hold a Replica.
+fn place_replicas(
+    targets: &mut [PlacementTarget<'_>],
+    factor: ReplicationFactor,
+    instance_id: &str,
+    blob_size: u64,
+    mut placed: Vec<usize>,
+    shortfall: Shortfall,
+    mut store: impl FnMut(&StorageAccount) -> Result<(), ProviderError>,
+) -> Result<Vec<i64>> {
+    let needed = factor.get() as usize;
+    let placed_before = placed.len();
+    while placed.len() < needed {
+        let more = choose_replica_targets(targets, needed, &placed, instance_id);
+        let found = placed.len() + more.len();
+        if found < needed && (more.is_empty() || shortfall == Shortfall::Fail) {
+            if shortfall == Shortfall::Accept {
+                break;
+            }
+            let no_room = Error::NoRoom {
+                needed: factor.get(),
+                found: u32::try_from(found).unwrap_or(u32::MAX),
+            };
+            // Running out because a Provider failed is reported as that failure.
+            return Err(targets
+                .iter_mut()
+                .find_map(|t| t.failure.take())
+                .map_or(no_room, Error::from));
+        }
+        for i in more {
+            let target = &mut targets[i];
+            match store(target.account) {
+                Ok(()) => {
+                    target.uploaded(blob_size);
+                    placed.push(i);
+                }
+                Err(e) => {
+                    target.excluded = true;
+                    target.failure = Some(e);
+                }
+            }
+        }
+    }
+    Ok(placed[placed_before..]
+        .iter()
+        .map(|&i| targets[i].account.id)
+        .collect())
 }
 
 /// Why no Replica of a Chunk could be read.
