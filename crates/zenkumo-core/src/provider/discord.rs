@@ -12,6 +12,7 @@
 //! permissions anyway: writing the Owner Marker reads the pins, posts and
 //! pins.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -64,6 +65,17 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 /// More than any blob Zenkumo stores.
 const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 
+// The routes Zenkumo sends requests on, each rate limited apart.
+const POST_MESSAGE: &str = "POST /channels/:id/messages";
+const GET_MESSAGE: &str = "GET /channels/:id/messages/:id";
+const LIST_MESSAGES: &str = "GET /channels/:id/messages";
+const DELETE_MESSAGE: &str = "DELETE /channels/:id/messages/:id";
+const PIN: &str = "PUT /channels/:id/messages/pins/:id";
+const LIST_PINS: &str = "GET /channels/:id/messages/pins";
+const ME: &str = "GET /users/@me";
+/// An attachment's download, from Discord's CDN rather than the API.
+const DOWNLOAD: &str = "GET cdn";
+
 /// Pins listed per request; Discord's maximum.
 const PINS_PAGE: u32 = 50;
 
@@ -80,8 +92,60 @@ pub(super) struct DiscordProvider {
     me_url: String,
     /// The bot's user ID, once asked for.
     me: OnceLock<String>,
-    /// Until when Discord asked for no more requests.
-    blocked_until: Mutex<Option<Instant>>,
+    /// Discord's rate limits, as met so far.
+    limits: Mutex<Limits>,
+}
+
+/// Discord's rate limits as one Storage Account has met them. Discord
+/// limits each route separately, so a spent bucket holds back only the
+/// requests that count against it: a read never waits for uploads to
+/// spend their bucket (#280).
+///
+/// A bucket is per channel too, and an account has one channel, so its
+/// name alone tells buckets apart.
+#[derive(Default)]
+struct Limits {
+    /// The bucket each route was last told it counts against, by its
+    /// `X-RateLimit-Bucket`. A route not yet answered counts against a
+    /// bucket of its own, named after it.
+    buckets: HashMap<&'static str, String>,
+    /// Until when each spent bucket holds back its requests. Kept once
+    /// passed, so a wait refused as too long still holds.
+    until: HashMap<String, Instant>,
+    /// Until when a global rate limit holds back every request.
+    global: Option<Instant>,
+}
+
+impl Limits {
+    fn bucket(&self, route: &'static str) -> String {
+        self.buckets
+            .get(route)
+            .cloned()
+            .unwrap_or_else(|| route.to_owned())
+    }
+
+    /// Until when a request on `route` must wait, if at all.
+    fn blocked_until(&self, route: &'static str) -> Option<Instant> {
+        let bucket = self.until.get(&self.bucket(route)).copied();
+        bucket.max(self.global)
+    }
+
+    /// Holds back `route`'s bucket, or every request, until `until`.
+    fn block(&mut self, route: &'static str, until: Instant, global: bool) {
+        if global {
+            self.global = self.global.max(Some(until));
+        } else {
+            let at = self.until.entry(self.bucket(route)).or_insert(until);
+            *at = (*at).max(until);
+        }
+    }
+
+    /// Learns which bucket `route` counts against.
+    fn learn(&mut self, route: &'static str, bucket: Option<String>) {
+        if let Some(bucket) = bucket {
+            self.buckets.insert(route, bucket);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -147,6 +211,9 @@ struct Pin {
 #[derive(Deserialize)]
 struct RateLimited {
     retry_after: f64,
+    /// It holds back every request, not one bucket.
+    #[serde(default)]
+    global: bool,
 }
 
 /// Discord's answer to one request.
@@ -169,41 +236,48 @@ impl DiscordProvider {
             me: OnceLock::new(),
             channel: channel.to_owned(),
             auth: format!("Bot {token}"),
-            blocked_until: Mutex::default(),
+            limits: Mutex::default(),
         }
     }
 
-    fn blocked_until(&self) -> MutexGuard<'_, Option<Instant>> {
-        self.blocked_until
+    fn limits(&self) -> MutexGuard<'_, Limits> {
+        self.limits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Sends a request, waiting out Discord's rate limits.
+    /// Sends a request on `route`, waiting out the rate limits it counts
+    /// against.
     fn send(
         &self,
+        route: &'static str,
         request: impl Fn() -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Reply, ProviderError> {
         let mut rate_limited = 0;
         loop {
-            // Kept once passed, so a wait refused as too long still holds.
-            let blocked_until = *self.blocked_until();
+            let blocked_until = self.limits().blocked_until(route);
             if let Some(until) = blocked_until {
                 wait(until.saturating_duration_since(Instant::now()))?;
             }
             let mut response = request().map_err(|e| unreachable_discord(&e))?;
-            let header = |name: &str| {
+            let text = |name: &str| {
                 response
                     .headers()
                     .get(name)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<f64>().ok())
+                    .map(str::to_owned)
             };
-            let retry_after = header("retry-after");
-            if header("x-ratelimit-remaining") == Some(0.0)
-                && let Some(reset_after) = header("x-ratelimit-reset-after")
+            let number = |name: &str| text(name).and_then(|v| v.parse::<f64>().ok());
+            let retry_after = number("retry-after");
+            let global = text("x-ratelimit-global").is_some_and(|g| g == "true");
+            let spent = number("x-ratelimit-remaining") == Some(0.0);
+            let reset_after = number("x-ratelimit-reset-after");
             {
-                *self.blocked_until() = Some(Instant::now() + seconds(reset_after));
+                let mut limits = self.limits();
+                limits.learn(route, text("x-ratelimit-bucket"));
+                if spent && let Some(reset_after) = reset_after {
+                    limits.block(route, Instant::now() + seconds(reset_after), false);
+                }
             }
             let status = response.status().as_u16();
             let body = response
@@ -222,12 +296,11 @@ impl DiscordProvider {
                     "Discord keeps rate limiting Zenkumo; try again later".into(),
                 ));
             }
-            let retry_after = serde_json::from_slice::<RateLimited>(&body)
-                .map(|r| r.retry_after)
-                .ok()
-                .or(retry_after)
-                .unwrap_or(1.0);
-            wait(seconds(retry_after))?;
+            let said = serde_json::from_slice::<RateLimited>(&body).ok();
+            let global = global || said.as_ref().is_some_and(|r| r.global);
+            let retry_after = said.map(|r| r.retry_after).or(retry_after).unwrap_or(1.0);
+            self.limits()
+                .block(route, Instant::now() + seconds(retry_after), global);
         }
     }
 
@@ -235,21 +308,23 @@ impl DiscordProvider {
     /// `missing` is what a 404 reports as not found.
     fn api(
         &self,
+        route: &'static str,
         missing: &str,
         request: impl Fn(&str) -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Vec<u8>, ProviderError> {
-        let reply = self.send(|| request(&self.auth))?;
+        let reply = self.send(route, || request(&self.auth))?;
         self.succeeded(reply, missing)
     }
 
     /// GETs `url` from the API with the `query` pairs encoded.
     fn get(
         &self,
+        route: &'static str,
         missing: &str,
         url: &str,
         query: &[(&str, &str)],
     ) -> Result<Vec<u8>, ProviderError> {
-        self.api(missing, |auth| {
+        self.api(route, missing, |auth| {
             self.agent
                 .get(url)
                 .header("Authorization", auth)
@@ -287,7 +362,7 @@ impl DiscordProvider {
     fn post(&self, id: &BlobId, data: &[u8]) -> Result<String, ProviderError> {
         let (content_type, body) = multipart(id, data)?;
         let url = format!("{}/messages", self.channel_url);
-        let reply = self.api(id, |auth| {
+        let reply = self.api(POST_MESSAGE, id, |auth| {
             self.agent
                 .post(&url)
                 .header("Authorization", auth)
@@ -299,7 +374,7 @@ impl DiscordProvider {
 
     fn pin(&self, message: &str) -> Result<(), ProviderError> {
         let url = format!("{}/messages/pins/{message}", self.channel_url);
-        self.api(message, |auth| {
+        self.api(PIN, message, |auth| {
             self.agent
                 .put(&url)
                 .header("Authorization", auth)
@@ -314,8 +389,12 @@ impl DiscordProvider {
     /// pinned, so the channel does not fill with them.
     fn delete_pin_notice(&self, message: &str) -> Result<(), ProviderError> {
         let url = format!("{}/messages", self.channel_url);
-        let after: Vec<Message> =
-            Self::json(&self.get(message, &url, &[("after", message), ("limit", "50")])?)?;
+        let after: Vec<Message> = Self::json(&self.get(
+            LIST_MESSAGES,
+            message,
+            &url,
+            &[("after", message), ("limit", "50")],
+        )?)?;
         for notice in after.iter().filter(|m| {
             m.kind == PIN_NOTICE
                 && m.reference.as_ref().and_then(|r| r.message_id.as_deref()) == Some(message)
@@ -328,7 +407,7 @@ impl DiscordProvider {
     /// Deleting a message that is already gone succeeds.
     fn delete_message(&self, message: &str) -> Result<(), ProviderError> {
         let url = format!("{}/messages/{message}", self.channel_url);
-        match self.api(message, |auth| {
+        match self.api(DELETE_MESSAGE, message, |auth| {
             self.agent.delete(&url).header("Authorization", auth).call()
         }) {
             Ok(_) | Err(ProviderError::NotFound(_)) => Ok(()),
@@ -355,7 +434,7 @@ impl DiscordProvider {
             if let Some(before) = &before {
                 query.push(("before", before));
             }
-            let page: PinsPage = Self::json(&self.get(id, &url, &query)?)?;
+            let page: PinsPage = Self::json(&self.get(LIST_PINS, id, &url, &query)?)?;
             for pin in &page.items {
                 if pin.message.holds(id) {
                     found.push(pin.message.id.clone());
@@ -377,7 +456,8 @@ impl DiscordProvider {
     /// blob is whose upload was never recorded.
     fn recent(&self, id: &BlobId) -> Result<Vec<String>, ProviderError> {
         let url = format!("{}/messages", self.channel_url);
-        let messages: Vec<Message> = Self::json(&self.get(id, &url, &[("limit", "100")])?)?;
+        let messages: Vec<Message> =
+            Self::json(&self.get(LIST_MESSAGES, id, &url, &[("limit", "100")])?)?;
         Ok(messages
             .into_iter()
             .filter(|m| m.holds(id))
@@ -390,7 +470,7 @@ impl DiscordProvider {
         if let Some(me) = self.me.get() {
             return Ok(me);
         }
-        let me: Author = Self::json(&self.get("the bot", &self.me_url, &[])?)?;
+        let me: Author = Self::json(&self.get(ME, "the bot", &self.me_url, &[])?)?;
         Ok(self.me.get_or_init(|| me.id))
     }
 
@@ -437,12 +517,12 @@ impl Provider for DiscordProvider {
             return Err(ProviderError::NotFound(id.to_owned()));
         };
         let url = format!("{}/messages/{message}", self.channel_url);
-        let message: Message = Self::json(&self.get(id, &url, &[])?)?;
+        let message: Message = Self::json(&self.get(GET_MESSAGE, id, &url, &[])?)?;
         let Some(attachment) = message.attachments.into_iter().find(|a| a.filename == id) else {
             return Err(ProviderError::NotFound(id.to_owned()));
         };
         // The download link is signed; it takes no token.
-        let reply = self.send(|| self.agent.get(&attachment.url).call())?;
+        let reply = self.send(DOWNLOAD, || self.agent.get(&attachment.url).call())?;
         self.succeeded(reply, id)
     }
 
@@ -468,7 +548,8 @@ impl Provider for DiscordProvider {
         if let Some(from) = from {
             query.push(("before", from));
         }
-        let messages: Vec<Message> = Self::json(&self.get("the channel", &url, &query)?)?;
+        let messages: Vec<Message> =
+            Self::json(&self.get(LIST_MESSAGES, "the channel", &url, &query)?)?;
         let next = (messages.len() == PAGE)
             .then(|| messages.last().map(|m| m.id.clone()))
             .flatten();

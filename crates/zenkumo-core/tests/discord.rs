@@ -106,6 +106,24 @@ fn requests_wait_for_an_empty_rate_limit_bucket_to_refill() {
     assert_eq!(discord.ignored_limits(), 0);
 }
 
+#[test]
+fn a_read_does_not_wait_for_the_upload_rate_limit() {
+    use std::time::{Duration, Instant};
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/small", &b"small"[..]).unwrap();
+    // One request per route, then a long wait: the next upload spends
+    // posting's bucket (#280).
+    discord.use_buckets_refilling(1, Duration::from_secs(3));
+    f.drive.put("/other", &b"other"[..]).unwrap();
+
+    let started = Instant::now();
+    assert_eq!(get(&f, "/small"), b"small");
+
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "the read waited {took:?}");
+    assert_eq!(discord.ignored_limits(), 0);
+}
+
 fn restore(f: &Fixture, login: zenkumo_core::Login) -> zenkumo_core::Result<zenkumo_core::Drive> {
     zenkumo_core::Drive::restore(
         &f.dir("restored"),
