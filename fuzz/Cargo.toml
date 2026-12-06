@@ -24,8 +24,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "snapshot_header"
-path = "fuzz_targets/snapshot_header.rs"
+name = "snapshot_index"
+path = "fuzz_targets/snapshot_index.rs"
 test = false
 doc = false
 bench = false

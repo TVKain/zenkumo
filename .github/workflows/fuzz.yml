@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [owner_marker, snapshot_header, snapshot_part, chunk_blob]
+        target: [owner_marker, snapshot_index, snapshot_part, chunk_blob]
     defaults:
       run:
         working-directory: fuzz

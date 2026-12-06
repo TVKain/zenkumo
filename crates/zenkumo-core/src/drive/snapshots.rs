@@ -323,7 +323,11 @@ impl<'a> Search<'a> {
         than: Option<&Restorable>,
     ) -> Result<Option<Restorable>> {
         let found = snapshot::find(provider)?;
-        self.pass_over(found.unreadable_slots, false);
+        self.pass_over(found.unreadable, false);
+        // A snapshot that will not download is passed over like a corrupt
+        // one, unless none could be read at all: then why is worth
+        // reporting.
+        let mut failure = None;
         for header in found.headers {
             if than.is_some_and(|t| header.seq <= t.seq) {
                 break;
@@ -341,8 +345,8 @@ impl<'a> Search<'a> {
                     }
                 },
             };
-            match snapshot::download(provider, &key, &header)? {
-                Some(catalog) => {
+            match snapshot::download(provider, &key, &header) {
+                Ok(Some(catalog)) => {
                     return Ok(Some(Restorable {
                         seq: header.seq,
                         locked: header.locked_master_key,
@@ -350,10 +354,17 @@ impl<'a> Search<'a> {
                         catalog,
                     }));
                 }
-                None => self.pass_over(1, false),
+                Ok(None) => self.pass_over(1, false),
+                Err(e) => {
+                    self.pass_over(1, false);
+                    failure.get_or_insert(e);
+                }
             }
         }
-        Ok(None)
+        match failure {
+            Some(e) => Err(e.into()),
+            None => Ok(None),
+        }
     }
 
     fn pass_over(&mut self, snapshots: u64, wrong_passphrase: bool) {
