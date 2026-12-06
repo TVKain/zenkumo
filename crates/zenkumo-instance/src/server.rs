@@ -109,6 +109,7 @@ pub fn serve(
         jobs: tokio::sync::Mutex::new(()),
         waiting: AtomicUsize::new(0),
         upkeep: Mutex::new(None),
+        chunks_in_flight: Arc::new(tokio::sync::Semaphore::new(CHUNKS_IN_FLIGHT)),
     });
     ready()?;
     // Locks are enforced, and expire (ADR 0009).
@@ -426,7 +427,15 @@ pub(crate) struct Instance {
     waiting: AtomicUsize,
     /// The command running in steps, and how far it has got.
     upkeep: Mutex<Option<Upkeep>>,
+    /// Chunks of Puts on their way to the Providers, at most
+    /// [`CHUNKS_IN_FLIGHT`] across the Instance.
+    pub(crate) chunks_in_flight: Arc<tokio::sync::Semaphore>,
 }
+
+/// Chunks of Puts on their way at once across the Instance (#262): 64 MiB
+/// of them. An upload at the limit reads no more from its client until one
+/// is placed.
+pub(crate) const CHUNKS_IN_FLIGHT: usize = 8;
 
 pub(crate) enum Phase {
     /// No drive yet: the Owner's first sign-in creates it (ADR 0014).

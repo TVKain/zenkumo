@@ -709,7 +709,7 @@ fn place_replicas(
     blob_size: u64,
     mut placed: Vec<usize>,
     shortfall: Shortfall,
-    mut store: impl FnMut(&StorageAccount) -> Result<(), ProviderError>,
+    store: impl Fn(&StorageAccount) -> Result<(), ProviderError> + Sync,
 ) -> Result<Vec<i64>> {
     let needed = factor.get() as usize;
     let placed_before = placed.len();
@@ -730,9 +730,29 @@ fn place_replicas(
                 .find_map(|t| t.failure.take())
                 .map_or(no_room, Error::from));
         }
-        for i in more {
+        // Each to its own account, so all at once (#262).
+        let results: Vec<(usize, Result<(), ProviderError>)> = std::thread::scope(|scope| {
+            let store = &store;
+            let uploads: Vec<_> = more
+                .iter()
+                .map(|&i| {
+                    let account = targets[i].account;
+                    (i, scope.spawn(move || store(account)))
+                })
+                .collect();
+            uploads
+                .into_iter()
+                .map(|(i, upload)| {
+                    let result = upload
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    (i, result)
+                })
+                .collect()
+        });
+        for (i, result) in results {
             let target = &mut targets[i];
-            match store(target.account) {
+            match result {
                 Ok(()) => {
                     target.uploaded(blob_size);
                     placed.push(i);

@@ -941,13 +941,13 @@ impl Catalog {
     }
 
     /// Adds `chunk` to the unfinished Put `file_id` as Chunk `idx`, claiming
-    /// its blobs, and makes the file `size` bytes long.
+    /// its blobs, and makes the file `len` bytes longer.
     pub fn add_put_chunk(
         &mut self,
         file_id: i64,
         idx: usize,
         chunk: &NewChunk,
-        size: u64,
+        len: u64,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -962,8 +962,8 @@ impl Catalog {
             claim_blob(&tx, replica, chunk.stored_size)?;
         }
         tx.execute(
-            "UPDATE files SET size = ?2 WHERE id = ?1",
-            params![file_id, size],
+            "UPDATE files SET size = size + ?2 WHERE id = ?1",
+            params![file_id, len],
         )?;
         tx.commit()?;
         Ok(())

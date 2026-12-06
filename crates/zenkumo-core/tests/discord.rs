@@ -463,3 +463,30 @@ fn pinning_leaves_no_notice_in_the_channel() {
     let notices = discord.messages().iter().filter(|m| m.notice).count();
     assert_eq!(notices, 0, "Discord's pin notices are deleted");
 }
+
+#[test]
+fn a_chunks_replicas_upload_at_once() {
+    let (one, two) = (FakeDiscord::start(), FakeDiscord::start());
+    let mut f = Fixture::new(2);
+    f.add(NewStorageAccount::new("one", one.login()));
+    f.add(NewStorageAccount::new("two", two.login()));
+
+    // Each Replica is held on its way: both are only if they go at once.
+    let held = [one.hold_upload("", 1), two.hold_upload("", 1)];
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| f.drive.put("/file", &b"data"[..]));
+        let (reached, waited) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            for h in &held {
+                h.wait_until_reached();
+            }
+            let _ = reached.send(held);
+        });
+        // Each wait gives up after a while, releasing both.
+        let held = waited.recv().expect("one Replica waited for the other");
+        drop(held);
+        put.join().unwrap().unwrap();
+    });
+
+    assert_eq!(get(&f, "/file"), b"data");
+}
