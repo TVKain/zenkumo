@@ -9,6 +9,10 @@
 //! leaves no file and its Chunks are deleted. A Get fetches
 //! one Chunk at a time, only those covering what the client reads, so a
 //! `Range` request touches just the Chunks it needs.
+//!
+//! Each Chunk reaches the Providers without the Drive (ADR 0016): the
+//! Drive is taken to prepare the upload or download and to record it, so a
+//! rename or a listing is answered while Chunks are on their way.
 
 use std::fmt;
 use std::io::{self, SeekFrom};
@@ -57,13 +61,65 @@ impl DriveFs {
     async fn fetch_chunk(&self, file: &Arc<PinnedFile>, start: u64) -> FsResult<Bytes> {
         let file = Arc::clone(file);
         let plain = self
-            .with_drive(move |drive| {
-                let mut plain = Vec::new();
-                drive.get_pinned(&file, start, CHUNK_SIZE as u64, &mut plain)?;
-                Ok(plain)
-            })
+            .reaching(
+                move |drive| drive.prepare_fetch(&file, chunk_index(start)),
+                zenkumo_core::ChunkFetch::run,
+                |_, plain| plain,
+            )
             .await?;
         Ok(Bytes::from(plain))
+    }
+
+    /// Stores `chunk` as the next Chunk of `put`, giving back the Put to go
+    /// on with and the emptied buffer.
+    async fn store(
+        &self,
+        put: PutInProgress,
+        chunk: Vec<u8>,
+    ) -> FsResult<(PutInProgress, Vec<u8>)> {
+        self.reaching(
+            move |drive| drive.prepare_chunk(put),
+            move |upload| {
+                let done = upload.run(&chunk);
+                let mut chunk = chunk;
+                chunk.clear();
+                (done, chunk)
+            },
+            |drive, (done, chunk)| Ok((drive.record_chunk(done)?, chunk)),
+        )
+        .await
+    }
+
+    /// Runs work that reaches the Providers, on a blocking thread: `prepare`
+    /// on the unlocked Drive, `run` without it, then `record` on it again.
+    /// Whatever happens to the request, what `run` did is recorded.
+    fn reaching<J: Send + 'static, D: Send + 'static, T: Send + 'static>(
+        &self,
+        prepare: impl FnOnce(&mut Drive) -> zenkumo_core::Result<J> + Send + 'static,
+        run: impl FnOnce(J) -> D + Send + 'static,
+        record: impl FnOnce(&mut Drive, D) -> zenkumo_core::Result<T> + Send + 'static,
+    ) -> FsFuture<'static, T> {
+        let instance = Arc::clone(&self.instance);
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let job = {
+                    let mut phase = instance.phase();
+                    let Phase::Unlocked(drive) = &mut *phase else {
+                        return Err(FsError::Forbidden);
+                    };
+                    prepare(drive).map_err(fs_error)?
+                };
+                let done = run(job);
+                let mut phase = instance.phase();
+                let Phase::Unlocked(drive) = &mut *phase else {
+                    return Err(FsError::Forbidden);
+                };
+                record(drive, done).map_err(fs_error)
+            })
+            .await
+            .unwrap_or(Err(FsError::GeneralFailure))
+        }
+        .boxed()
     }
 
     /// Runs `work` on the unlocked Drive, on a blocking thread.
@@ -97,6 +153,11 @@ fn drive_path(path: &DavPath) -> FsResult<String> {
     })
 }
 
+/// A Chunk's index in its file, from where it starts.
+fn chunk_index(start: u64) -> u64 {
+    start / CHUNK_SIZE as u64
+}
+
 fn parent_of(path: &str) -> &str {
     match path.trim_end_matches('/').rsplit_once('/') {
         Some(("", _)) | None => "/",
@@ -106,7 +167,7 @@ fn parent_of(path: &str) -> &str {
 
 fn fs_error(e: Error) -> FsError {
     match e {
-        Error::NotFound(_) | Error::NotAFolder(_) => FsError::NotFound,
+        Error::NotFound(_) | Error::NotAFolder(_) | Error::FolderDeleted(_) => FsError::NotFound,
         Error::AlreadyExists(_) => FsError::Exists,
         Error::IsAFolder(_) | Error::InvalidPath(_) | Error::MoveIntoSelf { .. } => {
             FsError::Forbidden
@@ -223,9 +284,7 @@ impl DavFileSystem for DriveFs {
             let mut put = self.with_drive(move |drive| drive.begin_put(&to)).await?;
             for start in (0..file.size()).step_by(CHUNK_SIZE) {
                 let plain = self.fetch_chunk(&file, start).await?;
-                put = self
-                    .with_drive(move |drive| drive.put_chunk(put, &plain))
-                    .await?;
+                put = self.store(put, plain.to_vec()).await?.0;
             }
             self.with_drive(move |drive| drive.finish_put(put)).await
         }
@@ -430,17 +489,10 @@ impl Upload {
     /// Stores the Chunk received so far, and starts the next.
     async fn store_chunk(&mut self) -> FsResult<()> {
         let put = self.put.take().ok_or(FsError::GeneralFailure)?;
-        let mut chunk = std::mem::take(&mut self.chunk);
+        let chunk = std::mem::take(&mut self.chunk);
         // Given up on failing, so a later flush must not report it stored.
         self.failed = true;
-        let (put, chunk) = self
-            .fs
-            .with_drive(move |drive| {
-                let put = drive.put_chunk(put, &chunk)?;
-                chunk.clear();
-                Ok((put, chunk))
-            })
-            .await?;
+        let (put, chunk) = self.fs.store(put, chunk).await?;
         self.failed = false;
         self.put = Some(put);
         // The same memory, for the next Chunk.

@@ -5,11 +5,16 @@
 //! The pinned file keeps the replaced Chunks' blobs from being deleted as
 //! garbage until it is dropped; they are deleted with the next change's
 //! garbage after that.
+//!
+//! A Chunk is read in two steps, so the Drive is held only for the Catalog
+//! (ADR 0016): [`Drive::prepare_fetch`] on the Drive finds its Replicas,
+//! then [`ChunkFetch::run`] fetches it without the Drive.
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::reach::Sources;
 use super::{CHUNK_SIZE, Drive};
 use crate::catalog::ChunkReplicas;
 use crate::path::normalise;
@@ -107,28 +112,12 @@ impl Drive {
         if offset < end {
             // Every Chunk but the last holds exactly CHUNK_SIZE bytes.
             for index in offset / C..=(end - 1) / C {
+                let plain = self.prepare_fetch(file, index)?.run()?;
+                let start = index * C;
                 let integrity = || Error::Integrity {
                     path: file.path.clone(),
                     index,
                 };
-                let chunk = usize::try_from(index)
-                    .ok()
-                    .and_then(|i| file.chunks.get(i))
-                    .ok_or_else(integrity)?;
-                let mut holders = chunk.holders.clone();
-                for holder in self.catalog.holders_of(&chunk.id)? {
-                    if !holders.contains(&holder) {
-                        holders.push(holder);
-                    }
-                }
-                let plain = self
-                    .read_chunk(&chunk.id, &holders)
-                    .map_err(|failure| failure.for_chunk(file.path.clone(), index))?
-                    .plain;
-                let start = index * C;
-                if plain.len() as u64 != C.min(file.size - start) {
-                    return Err(integrity());
-                }
                 let from =
                     usize::try_from(offset.saturating_sub(start)).map_err(|_| integrity())?;
                 let to = usize::try_from(end - start)
@@ -140,5 +129,70 @@ impl Drive {
         }
         out.flush()?;
         Ok(written)
+    }
+
+    /// Prepares reading Chunk `index` of the pinned `file`, from where it
+    /// was when pinned or from where a drain or Repair has moved it since.
+    pub fn prepare_fetch(&self, file: &PinnedFile, index: u64) -> Result<ChunkFetch> {
+        const C: u64 = CHUNK_SIZE as u64;
+        let integrity = || Error::Integrity {
+            path: file.path.clone(),
+            index,
+        };
+        let chunk = usize::try_from(index)
+            .ok()
+            .and_then(|i| file.chunks.get(i))
+            .ok_or_else(integrity)?;
+        let mut holders = chunk.holders.clone();
+        for holder in self.catalog.holders_of(&chunk.id)? {
+            if !holders.contains(&holder) {
+                holders.push(holder);
+            }
+        }
+        let start = index * C;
+        Ok(ChunkFetch {
+            path: file.path.clone(),
+            index,
+            len: C.min(file.size.saturating_sub(start)),
+            sources: self.sources(&chunk.id, &holders),
+        })
+    }
+}
+
+/// One Chunk of a pinned file to read, from [`Drive::prepare_fetch`]. Run
+/// it without the Drive.
+pub struct ChunkFetch {
+    path: String,
+    index: u64,
+    /// The Chunk's length, as the file says.
+    len: u64,
+    sources: Sources,
+}
+
+impl std::fmt::Debug for ChunkFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkFetch")
+            .field("path", &self.path)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChunkFetch {
+    /// Fetches the Chunk from the first Replica that can be fetched and
+    /// passes its integrity check, and returns its plaintext.
+    pub fn run(self) -> Result<Vec<u8>> {
+        let plain = self
+            .sources
+            .read()
+            .map_err(|failure| failure.for_chunk(self.path.clone(), self.index))?
+            .plain;
+        if plain.len() as u64 != self.len {
+            return Err(Error::Integrity {
+                path: self.path,
+                index: self.index,
+            });
+        }
+        Ok(plain)
     }
 }

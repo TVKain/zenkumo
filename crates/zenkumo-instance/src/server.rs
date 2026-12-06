@@ -310,6 +310,9 @@ async fn in_steps(instance: &Arc<Instance>, admin: Admin) -> Option<Result<Done,
             Ok(admin::Step::More(job)) => {
                 instance.set_upkeep(Some(job.upkeep()));
                 instance.give_way().await;
+                if job.waits() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 next = with_unlocked(instance, move |drive| admin::step(drive, job)).await?;
             }
             Ok(admin::Step::Done(done)) => {
@@ -940,6 +943,9 @@ async fn administer(
             admin::Step::More(job) => {
                 app.instance.set_upkeep(Some(job.upkeep()));
                 app.instance.give_way().await;
+                if job.waits() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 next = on_drive(&app, &headers, Some(Act::Administer), move |drive| {
                     Ok(admin::step(drive, job)?)
                 })

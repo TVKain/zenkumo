@@ -21,6 +21,9 @@ pub enum Error {
     NotFound(String),
     #[error("already exists: {0}")]
     AlreadyExists(String),
+    /// A Put's folder was deleted while the Put was under way.
+    #[error("{0} was not stored: its folder was deleted")]
+    FolderDeleted(String),
     #[error("{0} is a file, not a folder")]
     NotAFolder(String),
     #[error("{0} is a folder; only files can be read")]
