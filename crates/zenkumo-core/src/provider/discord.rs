@@ -2,8 +2,10 @@
 //! owns. Each blob is the single attachment on its own message, named by its
 //! [`BlobId`]; the message ID is the blob's [`Locator`].
 //!
-//! Attachment download links expire, so none is ever kept: every read asks
-//! Discord for the message afresh. The two blobs Zenkumo finds without a
+//! Attachment download links are signed and expire. Each link seen, when
+//! posting, listing or reading a message, is kept in memory until a minute
+//! before its expiry, so reading a blob again costs only the download; a
+//! read with no fresh link asks Discord for the message (#284). The two blobs Zenkumo finds without a
 //! Locator, the Owner Marker and the Catalog Snapshot index, are pinned and
 //! found by listing the pins; a channel holds no other pins of Zenkumo's.
 //! Discord does not meter storage, so it reports no free space.
@@ -15,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use ureq::Body;
@@ -94,6 +96,84 @@ pub(super) struct DiscordProvider {
     me: OnceLock<String>,
     /// Discord's rate limits, as met so far.
     limits: Mutex<Limits>,
+    /// The signed download links seen and not yet near expiry.
+    links: Mutex<Links>,
+}
+
+/// A link is not used this close to its expiry, so it cannot expire
+/// while the download starts.
+const LINK_MARGIN: Duration = Duration::from_secs(60);
+
+/// Links are dropped once expired, each time this many more are kept.
+const LINKS_PRUNED_EVERY: usize = 1024;
+
+/// The signed download links of the attachments seen, by message.
+#[derive(Default)]
+struct Links {
+    by_message: HashMap<String, Vec<Link>>,
+    /// Expired links are dropped when this many messages have links.
+    prune_at: usize,
+}
+
+struct Link {
+    filename: String,
+    url: String,
+    /// When the link stops being used.
+    until: SystemTime,
+}
+
+impl Links {
+    /// Keeps the links on `message`, replacing those it had.
+    fn keep(&mut self, message: &Message) {
+        let now = SystemTime::now();
+        let links: Vec<Link> = message
+            .attachments
+            .iter()
+            .filter_map(|a| {
+                let until = expiry(&a.url)?.checked_sub(LINK_MARGIN)?;
+                (until > now).then(|| Link {
+                    filename: a.filename.clone(),
+                    url: a.url.clone(),
+                    until,
+                })
+            })
+            .collect();
+        if links.is_empty() {
+            self.by_message.remove(&message.id);
+            return;
+        }
+        self.by_message.insert(message.id.clone(), links);
+        if self.by_message.len() >= self.prune_at {
+            for links in self.by_message.values_mut() {
+                links.retain(|l| l.until > now);
+            }
+            self.by_message.retain(|_, links| !links.is_empty());
+            self.prune_at = self.by_message.len() + LINKS_PRUNED_EVERY;
+        }
+    }
+
+    /// A fresh link to blob `id` on `message`, if one was seen.
+    fn get(&self, message: &str, id: &BlobId) -> Option<String> {
+        let now = SystemTime::now();
+        self.by_message
+            .get(message)?
+            .iter()
+            .find(|l| l.filename == id && l.until > now)
+            .map(|l| l.url.clone())
+    }
+
+    fn forget(&mut self, message: &str) {
+        self.by_message.remove(message);
+    }
+}
+
+/// When a signed download link expires: its `ex` parameter, in hex Unix
+/// seconds.
+fn expiry(url: &str) -> Option<SystemTime> {
+    let (_, query) = url.split_once('?')?;
+    let ex = query.split('&').find_map(|p| p.strip_prefix("ex="))?;
+    let seconds = u64::from_str_radix(ex, 16).ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
 /// Discord's rate limits as one Storage Account has met them. Discord
@@ -237,7 +317,14 @@ impl DiscordProvider {
             channel: channel.to_owned(),
             auth: format!("Bot {token}"),
             limits: Mutex::default(),
+            links: Mutex::default(),
         }
+    }
+
+    fn links(&self) -> MutexGuard<'_, Links> {
+        self.links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn limits(&self) -> MutexGuard<'_, Limits> {
@@ -369,7 +456,9 @@ impl DiscordProvider {
                 .content_type(&content_type)
                 .send(&body[..])
         })?;
-        Ok(Self::json::<Message>(&reply)?.id)
+        let message = Self::json::<Message>(&reply)?;
+        self.links().keep(&message);
+        Ok(message.id)
     }
 
     fn pin(&self, message: &str) -> Result<(), ProviderError> {
@@ -412,7 +501,9 @@ impl DiscordProvider {
         }) {
             Ok(_) | Err(ProviderError::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
-        }
+        }?;
+        self.links().forget(message);
+        Ok(())
     }
 
     /// The messages holding pinned blob `id`, oldest first. Listed afresh
@@ -436,6 +527,7 @@ impl DiscordProvider {
             }
             let page: PinsPage = Self::json(&self.get(LIST_PINS, id, &url, &query)?)?;
             for pin in &page.items {
+                self.links().keep(&pin.message);
                 if pin.message.holds(id) {
                     found.push(pin.message.id.clone());
                 } else if pin.message.stale_pin() {
@@ -458,11 +550,24 @@ impl DiscordProvider {
         let url = format!("{}/messages", self.channel_url);
         let messages: Vec<Message> =
             Self::json(&self.get(LIST_MESSAGES, id, &url, &[("limit", "100")])?)?;
+        self.keep_links(&messages);
         Ok(messages
             .into_iter()
             .filter(|m| m.holds(id))
             .map(|m| m.id)
             .collect())
+    }
+
+    fn keep_links(&self, messages: &[Message]) {
+        let mut links = self.links();
+        for message in messages {
+            links.keep(message);
+        }
+    }
+
+    /// Downloads blob `id` by its signed `link`, which takes no token.
+    fn download(&self, link: &str) -> Result<Reply, ProviderError> {
+        self.send(DOWNLOAD, || self.agent.get(link).call())
     }
 
     /// The bot's user ID.
@@ -516,13 +621,22 @@ impl Provider for DiscordProvider {
         let Some(message) = self.messages_holding(id, at)?.pop() else {
             return Err(ProviderError::NotFound(id.to_owned()));
         };
+        let kept = self.links().get(&message, id);
+        if let Some(link) = kept {
+            let reply = self.download(&link)?;
+            // A link refused may have gone stale early: ask for a new one.
+            if !matches!(reply.status, 403 | 404) {
+                return self.succeeded(reply, id);
+            }
+            self.links().forget(&message);
+        }
         let url = format!("{}/messages/{message}", self.channel_url);
         let message: Message = Self::json(&self.get(GET_MESSAGE, id, &url, &[])?)?;
+        self.links().keep(&message);
         let Some(attachment) = message.attachments.into_iter().find(|a| a.filename == id) else {
             return Err(ProviderError::NotFound(id.to_owned()));
         };
-        // The download link is signed; it takes no token.
-        let reply = self.send(DOWNLOAD, || self.agent.get(&attachment.url).call())?;
+        let reply = self.download(&attachment.url)?;
         self.succeeded(reply, id)
     }
 
@@ -550,6 +664,7 @@ impl Provider for DiscordProvider {
         }
         let messages: Vec<Message> =
             Self::json(&self.get(LIST_MESSAGES, "the channel", &url, &query)?)?;
+        self.keep_links(&messages);
         let next = (messages.len() == PAGE)
             .then(|| messages.last().map(|m| m.id.clone()))
             .flatten();

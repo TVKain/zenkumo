@@ -39,6 +39,44 @@ fn a_file_reads_back_after_its_download_links_expire() {
     assert_eq!(get(&f, "/file"), b"data");
 }
 
+#[test]
+fn a_chunk_is_read_without_asking_for_its_message() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &common::content(2)[..]).unwrap();
+    let before = discord.message_reads();
+
+    get(&f, "/file");
+    get(&f, "/file");
+
+    // The signed links seen when posting are kept until they expire.
+    assert_eq!(discord.message_reads(), before);
+}
+
+#[test]
+fn a_stale_link_is_renewed_once() {
+    let (mut f, discord) = with_discord(1);
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    discord.expire_links();
+    let before = discord.message_reads();
+
+    assert_eq!(get(&f, "/file"), b"data");
+    assert_eq!(get(&f, "/file"), b"data");
+
+    assert_eq!(discord.message_reads(), before + 1);
+}
+
+#[test]
+fn a_link_about_to_expire_is_not_used() {
+    let (mut f, discord) = with_discord(1);
+    discord.sign_links_for(std::time::Duration::from_secs(30));
+    f.drive.put("/file", &b"data"[..]).unwrap();
+    let before = discord.message_reads();
+
+    assert_eq!(get(&f, "/file"), b"data");
+
+    assert_eq!(discord.message_reads(), before + 1);
+}
+
 /// Whether a message holds a Chunk, not the Owner Marker or a snapshot.
 fn holds_a_chunk(m: &zenkumo_core::testing::FakeMessage) -> bool {
     !m.notice && !m.filename.starts_with("zenkumo-")
