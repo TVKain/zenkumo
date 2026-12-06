@@ -249,3 +249,37 @@ fn with_one_instance_the_tray_menu_is_as_before() {
         ]
     );
 }
+
+#[test]
+fn with_no_keychain_the_secrets_outlast_the_launch_in_a_file_only_the_user_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = || {
+        Remembered::in_file(
+            Settings::at(dir.path().join("desktop.json")),
+            dir.path().join("desktop-sign-ins.json"),
+            "no Secret Service".into(),
+        )
+    };
+    let first = launch();
+    let home = first
+        .signed_in(None, "Khanh", &at("https://zenkumo.home"), "home secret")
+        .unwrap();
+    first.app_password(home).set("app password").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.path().join("desktop-sign-ins.json");
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let next = launch();
+    assert_eq!(next.sign_in(home).get().as_deref(), Some("home secret"));
+    assert_eq!(
+        next.app_password(home).get().as_deref(),
+        Some("app password")
+    );
+    next.forget(home);
+    assert_eq!(launch().sign_in(home).get(), None);
+    assert!(!dir.path().join("desktop-sign-ins.json").exists());
+}

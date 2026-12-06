@@ -68,7 +68,7 @@ The desktop app signs in with the Instance's address, your name and your Passwor
 
 The app can stay signed in to several Instances: "Add an Instance" at the foot of the sidebar signs in to another, and the list there switches between them. Signing out of one keeps the others.
 
-Each Sign-in's secret is kept in the OS keychain: Keychain on macOS, Credential Manager on Windows, and the Secret Service keyring, such as GNOME Keyring or KWallet, on Linux.
+Each Sign-in's secret is kept in the OS keychain: Keychain on macOS, Credential Manager on Windows, and the Secret Service keyring, such as GNOME Keyring or KWallet, on Linux. Where there is no keychain, it is kept in a file only you can read: see [Signing in](docs/user/signing-in.md).
 
 The builds are **not signed** yet (#136), so each OS warns about them the first time:
 

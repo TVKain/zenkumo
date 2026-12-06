@@ -6,6 +6,6 @@ The app is a control panel, not a file browser. Finder, Explorer and the Linux f
 
 It is built on GPUI through gpui-kit, in Rust like the rest (ADR 0004), so it shares the API types and the client with the CLI rather than a second implementation in another language. gpui-kit pins an exact GPUI version, so the app moves with gpui-kit's releases rather than Zed's.
 
-The app keeps the Device Token in the OS keychain, never in a file; where there is none it asks at each launch. It follows ADR 0011 the same way the CLI does: plain HTTP only on this machine, or with an explicit "allow plain HTTP" choice for a private network.
+The app keeps the Device Token in the OS keychain, never in a file; where there is none it asks at each launch (amended by ADR 0017: a file only the user can read). It follows ADR 0011 the same way the CLI does: plain HTTP only on this machine, or with an explicit "allow plain HTTP" choice for a private network.
 
 GPUI pulls in GPU and windowing libraries, so it lives in its own crate that neither the CLI nor the Instance depend on, with its own CI job.
