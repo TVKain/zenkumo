@@ -1,6 +1,12 @@
-//! The Discord Provider: a bot posting into one channel of a server the user
-//! owns. Each blob is the single attachment on its own message, named by its
-//! [`BlobId`]; the message ID is the blob's [`Locator`].
+//! The Discord Provider: a bot posting into the channels of a server the
+//! user owns. Each blob is the single attachment on its own message, named
+//! by its [`BlobId`]; the channel and message are the blob's [`Locator`].
+//!
+//! A Storage Account's channels are the text channels of a category
+//! Zenkumo made, or found, in the server (#285): Discord limits posting per
+//! channel, so Chunks spread over them. The home channel, the category's
+//! oldest, holds the pins, and a Locator naming no channel means it. An
+//! account from before 1.7 has no category: its one channel is home.
 //!
 //! Attachment download links are signed and expire. Each link seen, when
 //! posting, listing or reading a message, is kept in memory until a minute
@@ -15,8 +21,8 @@
 //! pins.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -24,7 +30,8 @@ use ureq::Body;
 use ureq::http::Response;
 
 use super::{
-    BlobId, BlobPage, FOUND_BY_ID, ListedBlob, Locator, Provider, ProviderError, listed_name,
+    BlobId, BlobPage, DiscordCategory, FOUND_BY_ID, ListedBlob, Locator, Provider, ProviderError,
+    listed_name,
 };
 
 pub(super) const API: &str = "https://discord.com/api/v10";
@@ -78,26 +85,108 @@ const ME: &str = "GET /users/@me";
 /// An attachment's download, from Discord's CDN rather than the API.
 const DOWNLOAD: &str = "GET cdn";
 
+const GUILD_CHANNELS: &str = "GET /guilds/:id/channels";
+const CREATE_CHANNEL: &str = "POST /guilds/:id/channels";
+
 /// Pins listed per request; Discord's maximum.
 const PINS_PAGE: u32 = 50;
 
 const PERMISSIONS: &str = "it needs to view the channel, send messages, attach files, \
      read message history and pin messages";
 
+/// Discord's channel types.
+const TEXT_CHANNEL: u8 = 0;
+const CATEGORY: u8 = 4;
+
+// The permissions the bot is allowed on the channels it makes, which
+// `@everyone` may not view.
+const VIEW_CHANNEL: u64 = 1 << 10;
+const SEND_MESSAGES: u64 = 1 << 11;
+const ATTACH_FILES: u64 = 1 << 15;
+const READ_MESSAGE_HISTORY: u64 = 1 << 16;
+
+/// The category's channels are listed again after this long, so channels
+/// added on another Instance or by hand are used.
+const RELIST_AFTER: Duration = Duration::from_secs(300);
+
 pub(super) struct DiscordProvider {
     agent: ureq::Agent,
-    /// `.../channels/{id}`.
-    channel_url: String,
-    channel: String,
+    /// The API's base URL.
+    api: String,
     auth: String,
-    /// `.../users/@me`: the bot.
-    me_url: String,
     /// The bot's user ID, once asked for.
     me: OnceLock<String>,
-    /// Discord's rate limits, as met so far.
+    /// The channel holding the pins.
+    home: Arc<Channel>,
+    /// The category whose text channels the blobs spread over.
+    category: Option<DiscordCategory>,
+    /// The category's text channels, home first, as last listed.
+    listed: Mutex<Option<Listed>>,
+    /// The rate limits of requests on no channel: downloads, the bot, the
+    /// server.
     limits: Mutex<Limits>,
     /// The signed download links seen and not yet near expiry.
     links: Mutex<Links>,
+    /// Counts uploads, to take channels in turn when equally busy.
+    turn: AtomicUsize,
+}
+
+struct Listed {
+    at: Instant,
+    channels: Vec<Arc<Channel>>,
+}
+
+/// One channel blobs are posted into.
+struct Channel {
+    id: String,
+    /// `.../channels/{id}`.
+    url: String,
+    /// Discord's rate limits on it, as met so far: Discord limits each
+    /// channel apart.
+    limits: Mutex<Limits>,
+    /// Uploads to it under way.
+    uploading: AtomicUsize,
+}
+
+impl Channel {
+    fn new(api: &str, id: &str) -> Channel {
+        Channel {
+            id: id.to_owned(),
+            url: format!("{api}/channels/{id}"),
+            limits: Mutex::default(),
+            uploading: AtomicUsize::new(0),
+        }
+    }
+
+    /// What a 403 on it means.
+    fn forbidden(&self) -> String {
+        format!(
+            "the bot may not use Discord channel {}: {PERMISSIONS}",
+            self.id
+        )
+    }
+}
+
+/// Counts an upload to a channel while alive.
+struct Uploading<'a>(&'a Channel);
+
+impl<'a> Uploading<'a> {
+    fn begin(channel: &'a Channel) -> Self {
+        channel.uploading.fetch_add(1, Ordering::Relaxed);
+        Uploading(channel)
+    }
+}
+
+impl Drop for Uploading<'_> {
+    fn drop(&mut self) {
+        self.0.uploading.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A link is not used this close to its expiry, so it cannot expire
@@ -181,8 +270,7 @@ fn expiry(url: &str) -> Option<SystemTime> {
 /// requests that count against it: a read never waits for uploads to
 /// spend their bucket (#280).
 ///
-/// A bucket is per channel too, and an account has one channel, so its
-/// name alone tells buckets apart.
+/// A bucket is per channel too, so each channel keeps its own.
 #[derive(Default)]
 struct Limits {
     /// The bucket each route was last told it counts against, by its
@@ -302,47 +390,64 @@ struct Reply {
     body: Vec<u8>,
 }
 
+/// A server's channel, as listing them gives it.
+#[derive(Deserialize)]
+struct GuildChannel {
+    id: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+}
+
+/// Sorts Discord IDs oldest first: they grow with time.
+fn oldest_first(ids: &mut [String]) {
+    ids.sort_by_key(|id| (id.len(), id.clone()));
+}
+
 impl DiscordProvider {
-    pub(super) fn connect(api: &str, token: &str, channel: &str) -> Self {
+    pub(super) fn connect(
+        api: &str,
+        token: &str,
+        home: &str,
+        category: Option<DiscordCategory>,
+    ) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(300)))
             .build()
             .into();
+        let api = api.trim_end_matches('/').to_owned();
         DiscordProvider {
             agent,
-            channel_url: format!("{}/channels/{channel}", api.trim_end_matches('/')),
-            me_url: format!("{}/users/@me", api.trim_end_matches('/')),
+            home: Arc::new(Channel::new(&api, home)),
+            api,
             me: OnceLock::new(),
-            channel: channel.to_owned(),
             auth: format!("Bot {token}"),
+            category,
+            listed: Mutex::default(),
             limits: Mutex::default(),
             links: Mutex::default(),
+            turn: AtomicUsize::new(0),
         }
     }
 
     fn links(&self) -> MutexGuard<'_, Links> {
-        self.links
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.links)
     }
 
-    fn limits(&self) -> MutexGuard<'_, Limits> {
-        self.limits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Sends a request on `route`, waiting out the rate limits it counts
+    /// Sends a request on `route`, waiting out the rate `limits` it counts
     /// against.
     fn send(
-        &self,
+        limits: &Mutex<Limits>,
         route: &'static str,
         request: impl Fn() -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Reply, ProviderError> {
         let mut rate_limited = 0;
         loop {
-            let blocked_until = self.limits().blocked_until(route);
+            let blocked_until = lock(limits).blocked_until(route);
             if let Some(until) = blocked_until {
                 wait(until.saturating_duration_since(Instant::now()))?;
             }
@@ -360,7 +465,7 @@ impl DiscordProvider {
             let spent = number("x-ratelimit-remaining") == Some(0.0);
             let reset_after = number("x-ratelimit-reset-after");
             {
-                let mut limits = self.limits();
+                let mut limits = lock(limits);
                 limits.learn(route, text("x-ratelimit-bucket"));
                 if spent && let Some(reset_after) = reset_after {
                     limits.block(route, Instant::now() + seconds(reset_after), false);
@@ -386,32 +491,33 @@ impl DiscordProvider {
             let said = serde_json::from_slice::<RateLimited>(&body).ok();
             let global = global || said.as_ref().is_some_and(|r| r.global);
             let retry_after = said.map(|r| r.retry_after).or(retry_after).unwrap_or(1.0);
-            self.limits()
-                .block(route, Instant::now() + seconds(retry_after), global);
+            lock(limits).block(route, Instant::now() + seconds(retry_after), global);
         }
     }
 
-    /// Sends an authorised request to the API and checks it succeeded;
+    /// Sends an authorised request on `channel` and checks it succeeded;
     /// `missing` is what a 404 reports as not found.
     fn api(
         &self,
+        channel: &Channel,
         route: &'static str,
         missing: &str,
         request: impl Fn(&str) -> Result<Response<Body>, ureq::Error>,
     ) -> Result<Vec<u8>, ProviderError> {
-        let reply = self.send(route, || request(&self.auth))?;
-        self.succeeded(reply, missing)
+        let reply = Self::send(&channel.limits, route, || request(&self.auth))?;
+        succeeded(reply, missing, &channel.forbidden())
     }
 
-    /// GETs `url` from the API with the `query` pairs encoded.
+    /// GETs `url` on `channel` with the `query` pairs encoded.
     fn get(
         &self,
+        channel: &Channel,
         route: &'static str,
         missing: &str,
         url: &str,
         query: &[(&str, &str)],
     ) -> Result<Vec<u8>, ProviderError> {
-        self.api(route, missing, |auth| {
+        self.api(channel, route, missing, |auth| {
             self.agent
                 .get(url)
                 .header("Authorization", auth)
@@ -420,23 +526,17 @@ impl DiscordProvider {
         })
     }
 
-    fn succeeded(&self, reply: Reply, missing: &str) -> Result<Vec<u8>, ProviderError> {
-        let channel = &self.channel;
-        Err(match reply.status {
-            200..=299 => return Ok(reply.body),
-            404 => ProviderError::NotFound(missing.to_owned()),
-            401 => ProviderError::Unavailable("Discord rejected the bot token".into()),
-            403 => ProviderError::Unavailable(format!(
-                "the bot may not use Discord channel {channel}: {PERMISSIONS}"
-            )),
-            413 => {
-                ProviderError::Unavailable(format!("blob {missing} is over Discord's upload limit"))
-            }
-            status => ProviderError::Unavailable(format!(
-                "Discord answered {status}: {}",
-                String::from_utf8_lossy(&reply.body)
-            )),
-        })
+    /// Sends an authorised request on no channel; `forbidden` is what a
+    /// 403 means.
+    fn api_elsewhere(
+        &self,
+        route: &'static str,
+        missing: &str,
+        forbidden: &str,
+        request: impl Fn(&str) -> Result<Response<Body>, ureq::Error>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let reply = Self::send(&self.limits, route, || request(&self.auth))?;
+        succeeded(reply, missing, forbidden)
     }
 
     fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ProviderError> {
@@ -444,12 +544,141 @@ impl DiscordProvider {
             .map_err(|e| ProviderError::Unavailable(format!("unexpected answer from Discord: {e}")))
     }
 
-    /// Posts `data` as a message's attachment named `id`; returns the
-    /// message ID.
-    fn post(&self, id: &BlobId, data: &[u8]) -> Result<String, ProviderError> {
+    /// The channels blobs go to: home, then the category's other text
+    /// channels, oldest first.
+    fn channels(&self) -> Vec<Arc<Channel>> {
+        let Some(category) = &self.category else {
+            return vec![self.home.clone()];
+        };
+        let mut listed = lock(&self.listed);
+        if let Some(listed) = &*listed
+            && listed.at.elapsed() < RELIST_AFTER
+        {
+            return listed.channels.clone();
+        }
+        let known = listed.take().map_or_else(Vec::new, |l| l.channels);
+        // Not listed, the channels known so far will do until next time.
+        let channels: Vec<Arc<Channel>> = match self.category_channels(category) {
+            Ok(ids) => ids
+                .iter()
+                .filter(|id| **id != self.home.id)
+                .map(|id| match known.iter().find(|c| c.id == *id) {
+                    Some(channel) => channel.clone(),
+                    None => Arc::new(Channel::new(&self.api, id)),
+                })
+                .collect(),
+            Err(_) => known.into_iter().filter(|c| c.id != self.home.id).collect(),
+        };
+        let channels: Vec<_> = std::iter::once(self.home.clone()).chain(channels).collect();
+        *listed = Some(Listed {
+            at: Instant::now(),
+            channels: channels.clone(),
+        });
+        channels
+    }
+
+    /// The text channels in `category`, oldest first.
+    fn category_channels(&self, category: &DiscordCategory) -> Result<Vec<String>, ProviderError> {
+        let all = self.server_channels(&category.server)?;
+        let mut ids: Vec<String> = all
+            .into_iter()
+            .filter(|c| c.kind == TEXT_CHANNEL && c.parent_id.as_ref() == Some(&category.id))
+            .map(|c| c.id)
+            .collect();
+        oldest_first(&mut ids);
+        Ok(ids)
+    }
+
+    fn server_channels(&self, server: &str) -> Result<Vec<GuildChannel>, ProviderError> {
+        let url = format!("{}/guilds/{server}/channels", self.api);
+        Self::json(&self.api_elsewhere(
+            GUILD_CHANNELS,
+            &format!("Discord server {server}"),
+            &format!("the bot may not see the channels of Discord server {server}"),
+            |auth| self.agent.get(&url).header("Authorization", auth).call(),
+        )?)
+    }
+
+    /// Creates a channel in `server` of `kind` named `name`, in `parent`,
+    /// that only the bot may see; returns its ID.
+    fn create_channel(
+        &self,
+        server: &str,
+        kind: u8,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<String, ProviderError> {
+        let me = self.me()?.to_owned();
+        let allowed = VIEW_CHANNEL | SEND_MESSAGES | ATTACH_FILES | READ_MESSAGE_HISTORY;
+        let mut body = serde_json::json!({
+            "name": name,
+            "type": kind,
+            // `@everyone` has the server's ID.
+            "permission_overwrites": [
+                { "id": server, "type": 0, "allow": "0", "deny": VIEW_CHANNEL.to_string() },
+                { "id": me, "type": 1, "allow": allowed.to_string(), "deny": "0" },
+            ],
+        });
+        if let Some(parent) = parent {
+            body["parent_id"] = parent.into();
+        }
+        let body = body.to_string();
+        let url = format!("{}/guilds/{server}/channels", self.api);
+        let reply = self.api_elsewhere(
+            CREATE_CHANNEL,
+            &format!("Discord server {server}"),
+            &format!(
+                "the bot may not make channels in Discord server {server}: \
+                 it needs Manage Channels, and to view channels, send messages, \
+                 attach files, read message history and pin messages"
+            ),
+            |auth| {
+                self.agent
+                    .post(&url)
+                    .header("Authorization", auth)
+                    .content_type("application/json")
+                    .send(body.as_bytes())
+            },
+        )?;
+        Ok(Self::json::<GuildChannel>(&reply)?.id)
+    }
+
+    /// The channel with ID `id`.
+    fn channel(&self, id: &str) -> Arc<Channel> {
+        if id == self.home.id {
+            return self.home.clone();
+        }
+        self.channels()
+            .into_iter()
+            .find(|c| c.id == id)
+            // A channel no longer in the category still holds its blobs.
+            .unwrap_or_else(|| Arc::new(Channel::new(&self.api, id)))
+    }
+
+    /// Where message `message` on `channel` is: its message ID alone on
+    /// the home channel, as before 1.7.
+    fn locator(&self, channel: &Channel, message: String) -> Locator {
+        if channel.id == self.home.id {
+            Locator(message)
+        } else {
+            Locator(format!("{}/{message}", channel.id))
+        }
+    }
+
+    /// The channel and message `at` names.
+    fn located(&self, at: &Locator) -> (Arc<Channel>, String) {
+        match at.0.split_once('/') {
+            Some((channel, message)) => (self.channel(channel), message.to_owned()),
+            None => (self.home.clone(), at.0.clone()),
+        }
+    }
+
+    /// Posts `data` as a message's attachment named `id` on `channel`;
+    /// returns the message ID.
+    fn post(&self, channel: &Channel, id: &BlobId, data: &[u8]) -> Result<String, ProviderError> {
         let (content_type, body) = multipart(id, data)?;
-        let url = format!("{}/messages", self.channel_url);
-        let reply = self.api(POST_MESSAGE, id, |auth| {
+        let url = format!("{}/messages", channel.url);
+        let reply = self.api(channel, POST_MESSAGE, id, |auth| {
             self.agent
                 .post(&url)
                 .header("Authorization", auth)
@@ -462,8 +691,9 @@ impl DiscordProvider {
     }
 
     fn pin(&self, message: &str) -> Result<(), ProviderError> {
-        let url = format!("{}/messages/pins/{message}", self.channel_url);
-        self.api(PIN, message, |auth| {
+        let home = &self.home;
+        let url = format!("{}/messages/pins/{message}", home.url);
+        self.api(home, PIN, message, |auth| {
             self.agent
                 .put(&url)
                 .header("Authorization", auth)
@@ -474,11 +704,13 @@ impl DiscordProvider {
         Ok(())
     }
 
-    /// Deletes the notice Discord posts in the channel that `message` was
-    /// pinned, so the channel does not fill with them.
+    /// Deletes the notice Discord posts in the home channel that `message`
+    /// was pinned, so the channel does not fill with them.
     fn delete_pin_notice(&self, message: &str) -> Result<(), ProviderError> {
-        let url = format!("{}/messages", self.channel_url);
+        let home = &self.home;
+        let url = format!("{}/messages", home.url);
         let after: Vec<Message> = Self::json(&self.get(
+            home,
             LIST_MESSAGES,
             message,
             &url,
@@ -488,15 +720,15 @@ impl DiscordProvider {
             m.kind == PIN_NOTICE
                 && m.reference.as_ref().and_then(|r| r.message_id.as_deref()) == Some(message)
         }) {
-            self.delete_message(&notice.id)?;
+            self.delete_message(home, &notice.id)?;
         }
         Ok(())
     }
 
     /// Deleting a message that is already gone succeeds.
-    fn delete_message(&self, message: &str) -> Result<(), ProviderError> {
-        let url = format!("{}/messages/{message}", self.channel_url);
-        match self.api(DELETE_MESSAGE, message, |auth| {
+    fn delete_message(&self, channel: &Channel, message: &str) -> Result<(), ProviderError> {
+        let url = format!("{}/messages/{message}", channel.url);
+        match self.api(channel, DELETE_MESSAGE, message, |auth| {
             self.agent.delete(&url).header("Authorization", auth).call()
         }) {
             Ok(_) | Err(ProviderError::NotFound(_)) => Ok(()),
@@ -506,8 +738,9 @@ impl DiscordProvider {
         Ok(())
     }
 
-    /// The messages holding pinned blob `id`, oldest first. Listed afresh
-    /// every time: another Zenkumo Instance may have replaced them.
+    /// The messages on the home channel holding pinned blob `id`, oldest
+    /// first. Listed afresh every time: another Zenkumo Instance may have
+    /// replaced them.
     fn pinned(&self, id: &BlobId) -> Result<Vec<String>, ProviderError> {
         Ok(self.pins(id)?.0)
     }
@@ -515,9 +748,10 @@ impl DiscordProvider {
     /// The messages holding pinned blob `id`, oldest first, and the
     /// [stale pins](Message::stale_pin).
     fn pins(&self, id: &BlobId) -> Result<(Vec<String>, Vec<String>), ProviderError> {
+        let home = &self.home;
         let mut found = Vec::new();
         let mut stale = Vec::new();
-        let url = format!("{}/messages/pins", self.channel_url);
+        let url = format!("{}/messages/pins", home.url);
         let limit = PINS_PAGE.to_string();
         let mut before: Option<String> = None;
         loop {
@@ -525,7 +759,7 @@ impl DiscordProvider {
             if let Some(before) = &before {
                 query.push(("before", before));
             }
-            let page: PinsPage = Self::json(&self.get(LIST_PINS, id, &url, &query)?)?;
+            let page: PinsPage = Self::json(&self.get(home, LIST_PINS, id, &url, &query)?)?;
             for pin in &page.items {
                 self.links().keep(&pin.message);
                 if pin.message.holds(id) {
@@ -539,23 +773,27 @@ impl DiscordProvider {
                 break;
             }
         }
-        // Message IDs grow with time.
-        found.sort_by_key(|m| (m.len(), m.clone()));
+        oldest_first(&mut found);
         Ok((found, stale))
     }
 
-    /// The messages among the channel's newest that hold blob `id`: where a
-    /// blob is whose upload was never recorded.
-    fn recent(&self, id: &BlobId) -> Result<Vec<String>, ProviderError> {
-        let url = format!("{}/messages", self.channel_url);
-        let messages: Vec<Message> =
-            Self::json(&self.get(LIST_MESSAGES, id, &url, &[("limit", "100")])?)?;
-        self.keep_links(&messages);
-        Ok(messages
-            .into_iter()
-            .filter(|m| m.holds(id))
-            .map(|m| m.id)
-            .collect())
+    /// The messages among each channel's newest that hold blob `id`: where
+    /// a blob is whose upload was never recorded.
+    fn recent(&self, id: &BlobId) -> Result<Vec<(Arc<Channel>, String)>, ProviderError> {
+        let mut found = Vec::new();
+        for channel in self.channels() {
+            let url = format!("{}/messages", channel.url);
+            let messages: Vec<Message> =
+                Self::json(&self.get(&channel, LIST_MESSAGES, id, &url, &[("limit", "100")])?)?;
+            self.keep_links(&messages);
+            found.extend(
+                messages
+                    .into_iter()
+                    .filter(|m| m.holds(id))
+                    .map(|m| (channel.clone(), m.id)),
+            );
+        }
+        Ok(found)
     }
 
     fn keep_links(&self, messages: &[Message]) {
@@ -565,9 +803,9 @@ impl DiscordProvider {
         }
     }
 
-    /// Downloads blob `id` by its signed `link`, which takes no token.
+    /// Downloads by a signed `link`, which takes no token.
     fn download(&self, link: &str) -> Result<Reply, ProviderError> {
-        self.send(DOWNLOAD, || self.agent.get(link).call())
+        Self::send(&self.limits, DOWNLOAD, || self.agent.get(link).call())
     }
 
     /// The bot's user ID.
@@ -575,95 +813,71 @@ impl DiscordProvider {
         if let Some(me) = self.me.get() {
             return Ok(me);
         }
-        let me: Author = Self::json(&self.get(ME, "the bot", &self.me_url, &[])?)?;
+        let url = format!("{}/users/@me", self.api);
+        let me: Author = Self::json(&self.api_elsewhere(
+            ME,
+            "the bot",
+            "Discord rejected the bot token",
+            |auth| self.agent.get(&url).header("Authorization", auth).call(),
+        )?)?;
         Ok(self.me.get_or_init(|| me.id))
     }
 
-    /// The messages holding blob `id`, oldest first.
+    /// The messages holding blob `id`, oldest last.
     fn messages_holding(
         &self,
         id: &BlobId,
         at: Option<&Locator>,
-    ) -> Result<Vec<String>, ProviderError> {
+    ) -> Result<Vec<(Arc<Channel>, String)>, ProviderError> {
         if FOUND_BY_ID.contains(&id) {
-            return self.pinned(id);
+            let home = &self.home;
+            return Ok(self
+                .pinned(id)?
+                .into_iter()
+                .map(|m| (home.clone(), m))
+                .collect());
         }
-        if let Some(Locator(message)) = at {
-            return Ok(vec![message.clone()]);
+        if let Some(at) = at {
+            return Ok(vec![self.located(at)]);
         }
         let mut found = self.recent(id)?;
-        found.reverse();
+        found.sort_by_key(|(_, m)| (m.len(), m.clone()));
         Ok(found)
     }
-}
 
-impl Provider for DiscordProvider {
-    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
-        if !FOUND_BY_ID.contains(&id) {
-            return Ok(Some(Locator(self.post(id, data)?)));
+    /// The channel to post a Chunk on: the one with fewest uploads under
+    /// way, taking equals in turn.
+    fn quietest(&self) -> Arc<Channel> {
+        let mut channels = self.channels();
+        if channels.is_empty() {
+            return self.home.clone();
         }
-        // Pinned before the old copy goes, so a failure leaves one in place.
-        let (old, stale) = self.pins(id)?;
-        let message = self.post(id, data)?;
-        if let Err(e) = self.pin(&message) {
-            let _ = self.delete_message(&message);
-            return Err(e);
-        }
-        // The newest pinned copy is the one read, so a stale copy that will
-        // not delete is left to delete next time.
-        for stale in old.into_iter().chain(stale) {
-            let _ = self.delete_message(&stale);
-        }
-        Ok(Some(Locator(message)))
+        // Equally busy channels are taken in turn, so each one's rate limit
+        // is spent evenly.
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed) % channels.len();
+        channels.rotate_left(turn);
+        channels
+            .into_iter()
+            .min_by_key(|c| c.uploading.load(Ordering::Relaxed))
+            .unwrap_or_else(|| self.home.clone())
     }
 
-    fn get_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<Vec<u8>, ProviderError> {
-        let Some(message) = self.messages_holding(id, at)?.pop() else {
-            return Err(ProviderError::NotFound(id.to_owned()));
-        };
-        let kept = self.links().get(&message, id);
-        if let Some(link) = kept {
-            let reply = self.download(&link)?;
-            // A link refused may have gone stale early: ask for a new one.
-            if !matches!(reply.status, 403 | 404) {
-                return self.succeeded(reply, id);
-            }
-            self.links().forget(&message);
-        }
-        let url = format!("{}/messages/{message}", self.channel_url);
-        let message: Message = Self::json(&self.get(GET_MESSAGE, id, &url, &[])?)?;
-        self.links().keep(&message);
-        let Some(attachment) = message.attachments.into_iter().find(|a| a.filename == id) else {
-            return Err(ProviderError::NotFound(id.to_owned()));
-        };
-        let reply = self.download(&attachment.url)?;
-        self.succeeded(reply, id)
-    }
-
-    fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError> {
-        for message in self.messages_holding(id, at)? {
-            self.delete_message(&message)?;
-        }
-        Ok(())
-    }
-
-    fn free_space(&self) -> Result<Option<u64>, ProviderError> {
-        Ok(None)
-    }
-
-    /// The bot's own messages, newest first, a hundred at a time, Discord's
-    /// most; `next` is the oldest message read.
-    fn list_blobs(&self, from: Option<&str>) -> Result<BlobPage, ProviderError> {
+    /// Lists a page of the bot's messages on `channel` before `before`.
+    fn list_page(
+        &self,
+        channel: &Channel,
+        before: Option<&str>,
+    ) -> Result<(Vec<ListedBlob>, Option<String>), ProviderError> {
         const PAGE: usize = 100;
         let me = self.me()?.to_owned();
-        let url = format!("{}/messages", self.channel_url);
+        let url = format!("{}/messages", channel.url);
         let limit = PAGE.to_string();
         let mut query = vec![("limit", limit.as_str())];
-        if let Some(from) = from {
-            query.push(("before", from));
+        if let Some(before) = before {
+            query.push(("before", before));
         }
         let messages: Vec<Message> =
-            Self::json(&self.get(LIST_MESSAGES, "the channel", &url, &query)?)?;
+            Self::json(&self.get(channel, LIST_MESSAGES, "the channel", &url, &query)?)?;
         self.keep_links(&messages);
         let next = (messages.len() == PAGE)
             .then(|| messages.last().map(|m| m.id.clone()))
@@ -672,7 +886,7 @@ impl Provider for DiscordProvider {
             .into_iter()
             .filter(|m| m.author.as_ref().is_some_and(|a| a.id == me))
             .flat_map(|m| {
-                let at = Locator(m.id);
+                let at = self.locator(channel, m.id);
                 m.attachments
                     .into_iter()
                     .filter(|a| listed_name(&a.filename))
@@ -682,6 +896,164 @@ impl Provider for DiscordProvider {
                     })
             })
             .collect();
+        Ok((blobs, next))
+    }
+}
+
+/// Finds the category named `name` in Discord server `server`, or creates
+/// it with `create` channels if given; returns its home channel, its
+/// oldest text channel, and its ID.
+pub(super) fn settle_category(
+    api: &str,
+    token: &str,
+    server: &str,
+    name: &str,
+    create: Option<u32>,
+) -> Result<(String, String), ProviderError> {
+    if name.is_empty() {
+        return Err(ProviderError::Unavailable(
+            "a Discord Storage Account is found by its home channel".into(),
+        ));
+    }
+    let discord = DiscordProvider::connect(api, token, "", None);
+    let all = discord.server_channels(server)?;
+    let category = all
+        .iter()
+        .filter(|c| c.kind == CATEGORY && c.name == name)
+        .map(|c| c.id.clone())
+        .min_by_key(|id| (id.len(), id.clone()));
+    let category = match (category, create) {
+        (Some(category), _) => category,
+        (None, Some(_)) => discord.create_channel(server, CATEGORY, name, None)?,
+        (None, None) => {
+            return Err(ProviderError::NotFound(format!(
+                "no category named {name} in Discord server {server}"
+            )));
+        }
+    };
+    let category = DiscordCategory {
+        server: server.to_owned(),
+        id: category,
+    };
+    let mut channels = discord.category_channels(&category)?;
+    if channels.is_empty() {
+        let Some(n) = create else {
+            return Err(ProviderError::NotFound(format!(
+                "no channels in category {name} of Discord server {server}"
+            )));
+        };
+        for i in 1..=n.max(1) {
+            let name = format!("zenkumo-{i}");
+            channels.push(discord.create_channel(
+                server,
+                TEXT_CHANNEL,
+                &name,
+                Some(&category.id),
+            )?);
+        }
+    }
+    Ok((channels.swap_remove(0), category.id))
+}
+
+fn succeeded(reply: Reply, missing: &str, forbidden: &str) -> Result<Vec<u8>, ProviderError> {
+    Err(match reply.status {
+        200..=299 => return Ok(reply.body),
+        404 => ProviderError::NotFound(missing.to_owned()),
+        401 => ProviderError::Unavailable("Discord rejected the bot token".into()),
+        403 => ProviderError::Unavailable(forbidden.to_owned()),
+        413 => ProviderError::Unavailable(format!("blob {missing} is over Discord's upload limit")),
+        status => ProviderError::Unavailable(format!(
+            "Discord answered {status}: {}",
+            String::from_utf8_lossy(&reply.body)
+        )),
+    })
+}
+
+impl Provider for DiscordProvider {
+    fn put_blob(&self, id: &BlobId, data: &[u8]) -> Result<Option<Locator>, ProviderError> {
+        if !FOUND_BY_ID.contains(&id) {
+            let channel = self.quietest();
+            let _uploading = Uploading::begin(&channel);
+            let message = self.post(&channel, id, data)?;
+            return Ok(Some(self.locator(&channel, message)));
+        }
+        let home = &self.home;
+        // Pinned before the old copy goes, so a failure leaves one in place.
+        let (old, stale) = self.pins(id)?;
+        let message = self.post(home, id, data)?;
+        if let Err(e) = self.pin(&message) {
+            let _ = self.delete_message(home, &message);
+            return Err(e);
+        }
+        // The newest pinned copy is the one read, so a stale copy that will
+        // not delete is left to delete next time.
+        for stale in old.into_iter().chain(stale) {
+            let _ = self.delete_message(home, &stale);
+        }
+        Ok(Some(Locator(message)))
+    }
+
+    fn get_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<Vec<u8>, ProviderError> {
+        let Some((channel, message)) = self.messages_holding(id, at)?.pop() else {
+            return Err(ProviderError::NotFound(id.to_owned()));
+        };
+        let kept = self.links().get(&message, id);
+        if let Some(link) = kept {
+            let reply = self.download(&link)?;
+            // A link refused may have gone stale early: ask for a new one.
+            if !matches!(reply.status, 403 | 404) {
+                return succeeded(reply, id, &channel.forbidden());
+            }
+            self.links().forget(&message);
+        }
+        let url = format!("{}/messages/{message}", channel.url);
+        let message: Message = Self::json(&self.get(&channel, GET_MESSAGE, id, &url, &[])?)?;
+        self.links().keep(&message);
+        let Some(attachment) = message.attachments.into_iter().find(|a| a.filename == id) else {
+            return Err(ProviderError::NotFound(id.to_owned()));
+        };
+        let reply = self.download(&attachment.url)?;
+        succeeded(reply, id, &channel.forbidden())
+    }
+
+    fn delete_blob(&self, id: &BlobId, at: Option<&Locator>) -> Result<(), ProviderError> {
+        for (channel, message) in self.messages_holding(id, at)? {
+            self.delete_message(&channel, &message)?;
+        }
+        Ok(())
+    }
+
+    fn free_space(&self) -> Result<Option<u64>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Two at a time per channel: Discord limits posting per channel.
+    fn uploads_at_once(&self) -> usize {
+        2 * self.channels().len()
+    }
+
+    /// The bot's own messages, channel by channel, home first, each newest
+    /// first and a hundred at a time, Discord's most. `next` is the
+    /// channel and the oldest message read, or the next channel alone; a
+    /// message ID alone means the home channel.
+    fn list_blobs(&self, from: Option<&str>) -> Result<BlobPage, ProviderError> {
+        let (channel, before) = match from {
+            None => (self.home.clone(), None),
+            Some(from) => match from.split_once('/') {
+                Some((channel, "")) => (self.channel(channel), None),
+                Some((channel, before)) => (self.channel(channel), Some(before)),
+                None => (self.home.clone(), Some(from)),
+            },
+        };
+        let (blobs, next) = self.list_page(&channel, before)?;
+        let next = if let Some(before) = next {
+            Some(format!("{}/{before}", channel.id))
+        } else {
+            let channels = self.channels();
+            let at = channels.iter().position(|c| c.id == channel.id);
+            at.and_then(|at| channels.get(at + 1))
+                .map(|c| format!("{}/", c.id))
+        };
         Ok(BlobPage { blobs, next })
     }
 }

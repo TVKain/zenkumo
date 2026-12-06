@@ -168,7 +168,7 @@ impl Drive {
         if catalog_file.exists() {
             return Err(Error::AlreadyInitialised(home.display().to_string()));
         }
-        let login = options.login.clone().absolutise()?;
+        let login = options.login.clone().settle("", Connect::ExistingOnly)?;
         let provider = connect(&login, Connect::ExistingOnly)?;
         let mut search = Search::new(&options.passphrase);
         let Some(mut newest) = search.newest(&*provider, None)? else {
@@ -219,7 +219,7 @@ impl Drive {
             fs::rename(&partial, &catalog_file)?;
             let mut drive = Drive::over(home, Catalog::open(&catalog_file)?, newest.key)?;
             if let Some(uid) = &searched {
-                drive.found_at(uid, login, provider)?;
+                drive.found_at(uid, &login, provider)?;
             }
             drive.snapshot_after_change();
             Ok(drive)

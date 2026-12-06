@@ -46,10 +46,6 @@ impl Drop for Hold {
     }
 }
 
-/// Blobs uploaded to one Storage Account at once, by every Put, Repair
-/// and Drain on the Instance (#262): Discord limits posts per channel.
-pub const UPLOADS_PER_ACCOUNT: usize = 2;
-
 /// The uploads under way to each Storage Account, by its ID.
 #[derive(Clone, Default)]
 pub(super) struct InFlight(Arc<(Mutex<HashMap<i64, Flow>>, Condvar)>);
@@ -69,16 +65,17 @@ impl InFlight {
         self.lock().get(&account_id).copied().unwrap_or_default()
     }
 
-    /// Waits until fewer than [`UPLOADS_PER_ACCOUNT`] uploads reach
-    /// `account_id`, then counts an upload of `size` bytes: reaching the
+    /// Waits until fewer than `at_once` uploads reach `account_id`, as its
+    /// Provider allows, by every Put, Repair and Drain on the Instance
+    /// (#262): Discord limits posts per channel. Then counts an upload of `size` bytes: reaching the
     /// account until the returned [`Slot`] is dropped, and against its Room
     /// until the [`Flight`] is, once it is recorded or has failed.
-    fn begin(&self, account_id: i64, size: u64) -> (Slot, Flight) {
+    fn begin(&self, account_id: i64, size: u64, at_once: usize) -> (Slot, Flight) {
         let (_, freed) = &*self.0;
         let mut flows = self.lock();
         while flows
             .get(&account_id)
-            .is_some_and(|f| f.uploading >= UPLOADS_PER_ACCOUNT)
+            .is_some_and(|f| f.uploading >= at_once)
         {
             flows = freed.wait(flows).unwrap_or_else(PoisonError::into_inner);
         }
@@ -330,7 +327,8 @@ impl Placing {
                     provider.delete_blob(id, earlier.locator.as_ref())?;
                     lock(&stored).cleared.push(account.id);
                 }
-                let (slot, flight) = in_flight.begin(account.id, blob.len() as u64);
+                let (slot, flight) =
+                    in_flight.begin(account.id, blob.len() as u64, provider.uploads_at_once());
                 let locator = provider.put_blob(id, blob)?;
                 drop(slot);
                 let mut stored = lock(&stored);
@@ -641,21 +639,23 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{InFlight, UPLOADS_PER_ACCOUNT};
+    use super::InFlight;
+
+    const UPLOADS_PER_ACCOUNT: usize = 2;
 
     #[test]
     fn an_account_takes_only_so_many_uploads_at_once() {
         let in_flight = InFlight::default();
         let mut slots: Vec<_> = (0..UPLOADS_PER_ACCOUNT)
-            .map(|_| in_flight.begin(1, 10).0)
+            .map(|_| in_flight.begin(1, 10, UPLOADS_PER_ACCOUNT).0)
             .collect();
         // Another account is not held up.
-        drop(in_flight.begin(2, 10));
+        drop(in_flight.begin(2, 10, UPLOADS_PER_ACCOUNT));
 
         let (began, waited) = mpsc::channel();
         let more = in_flight.clone();
         let next = std::thread::spawn(move || {
-            let upload = more.begin(1, 10);
+            let upload = more.begin(1, 10, UPLOADS_PER_ACCOUNT);
             let _ = began.send(());
             upload
         });

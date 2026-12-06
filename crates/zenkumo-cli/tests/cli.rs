@@ -465,7 +465,7 @@ fn a_discord_storage_account_stores_files_and_restores_the_drive() {
 }
 
 #[test]
-fn a_discord_account_needs_a_channel() {
+fn a_discord_account_needs_a_server_or_a_channel() {
     let tmp = TempDir::new().unwrap();
     zenkumo(&tmp, "pw for the tests")
         .args(["init"])
@@ -477,7 +477,42 @@ fn a_discord_account_needs_a_channel() {
         .args(["account", "add", "d", "discord"])
         .assert()
         .failure()
-        .stderr(contains("discord needs --channel"));
+        .stderr(contains("discord needs --server or --channel"));
+}
+
+#[test]
+fn a_discord_account_can_be_a_category_the_bot_makes() {
+    use zenkumo_core::testing::{FakeDiscord, GUILD, TOKEN};
+    if common::needs_test_providers("a_discord_account_can_be_a_category_the_bot_makes") {
+        return;
+    }
+    let discord = FakeDiscord::start();
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hello").unwrap();
+    let ok = |args: &[&str]| {
+        zenkumo(&tmp, "pw for the tests")
+            .env("ZENKUMO_DISCORD_TOKEN", TOKEN)
+            .env("ZENKUMO_DISCORD_API", discord.api())
+            .args(args)
+            .assert()
+            .success()
+    };
+
+    ok(&["init", "--replication-factor", "1"]);
+    ok(&[
+        "account",
+        "add",
+        "d",
+        "discord",
+        "--server",
+        GUILD,
+        "--channels",
+        "3",
+    ]);
+    ok(&["put", "hello.txt", "/hello.txt"]);
+    ok(&["get", "/hello.txt", "-"]).stdout("hello");
+
+    assert_eq!(discord.channels_in("d").len(), 3);
 }
 
 #[test]

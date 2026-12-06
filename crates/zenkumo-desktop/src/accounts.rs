@@ -1,7 +1,7 @@
 //! The Storage Accounts screen's work: list, add, edit and remove them on
 //! the Instance.
 
-use zenkumo_core::{BotToken, Login, parse_size};
+use zenkumo_core::{BotToken, DISCORD_CHANNELS, Login, parse_size};
 use zenkumo_instance::admin::{Account, Admin, CapEdit, Done};
 use zenkumo_instance::{Client, ClientError, RefusalKind};
 
@@ -41,6 +41,7 @@ impl Provider {
 pub enum Field {
     Name,
     BotToken,
+    Server,
     Channel,
     Cap,
 }
@@ -140,6 +141,9 @@ pub struct AccountForm {
     pub provider: Provider,
     pub name: String,
     pub bot_token: String,
+    /// The server the bot makes the account's channels in.
+    pub server: String,
+    /// One channel made by hand, instead of a server.
     pub channel: String,
     /// Empty for no Capacity Cap.
     pub cap: String,
@@ -159,7 +163,13 @@ impl AccountForm {
     }
 
     /// The Add or Edit form's fields, in order.
-    pub const FIELDS: [Field; 4] = [Field::Name, Field::BotToken, Field::Channel, Field::Cap];
+    pub const FIELDS: [Field; 5] = [
+        Field::Name,
+        Field::BotToken,
+        Field::Server,
+        Field::Channel,
+        Field::Cap,
+    ];
 
     /// What is wrong with `field` as typed, before asking the Instance
     /// (#247).
@@ -168,7 +178,7 @@ impl AccountForm {
         let wrong = match field {
             Field::Name => self.name().err(),
             Field::Cap => self.cap().err(),
-            Field::BotToken | Field::Channel => self.login().err(),
+            Field::BotToken | Field::Server | Field::Channel => self.login().err(),
         };
         wrong.filter(|e| e.field == Some(field)).map(|e| e.message)
     }
@@ -193,30 +203,47 @@ impl AccountForm {
     fn login(&self) -> Result<Option<Login>, FormError> {
         match self.provider {
             Provider::LocalDir => Ok(None),
-            Provider::Discord => {
-                let (token, channel) = (self.bot_token.trim(), self.channel.trim());
-                match (token.is_empty(), channel.is_empty()) {
-                    (true, true) => Ok(None),
-                    (true, false) => Err(FormError::on(
-                        Field::BotToken,
-                        "Give the bot's token, from the Discord Developer Portal",
-                    )),
-                    (false, true) => Err(FormError::on(
-                        Field::Channel,
-                        "Give the ID of the channel the bot posts in",
-                    )),
-                    (false, false) if !channel.bytes().all(|b| b.is_ascii_digit()) => {
-                        Err(FormError::on(
-                            Field::Channel,
-                            "A channel ID is a number; copy it with Developer Mode on",
-                        ))
-                    }
-                    (false, false) => Ok(Some(Login::discord(
-                        BotToken(token.to_owned()),
-                        channel.to_owned(),
-                    ))),
-                }
+            Provider::Discord => self.discord_login(),
+        }
+    }
+
+    fn discord_login(&self) -> Result<Option<Login>, FormError> {
+        let token = self.bot_token.trim();
+        let (server, channel) = (self.server.trim(), self.channel.trim());
+        let is_id = |id: &str| id.bytes().all(|b| b.is_ascii_digit());
+        if token.is_empty() {
+            if server.is_empty() && channel.is_empty() {
+                return Ok(None);
             }
+            return Err(FormError::on(
+                Field::BotToken,
+                "Give the bot's token, from the Discord Developer Portal",
+            ));
+        }
+        let token = BotToken(token.to_owned());
+        match (server.is_empty(), channel.is_empty()) {
+            (true, true) => Err(FormError::on(
+                Field::Server,
+                "Give the ID of the server the bot makes its channels in",
+            )),
+            (false, false) => Err(FormError::on(
+                Field::Channel,
+                "Give a server or a channel, not both",
+            )),
+            (false, true) if !is_id(server) => Err(FormError::on(
+                Field::Server,
+                "A server ID is a number; copy it with Developer Mode on",
+            )),
+            (true, false) if !is_id(channel) => Err(FormError::on(
+                Field::Channel,
+                "A channel ID is a number; copy it with Developer Mode on",
+            )),
+            (false, true) => Ok(Some(Login::discord_server(
+                token,
+                server.to_owned(),
+                DISCORD_CHANNELS,
+            ))),
+            (true, false) => Ok(Some(Login::discord(token, channel.to_owned()))),
         }
     }
 }
