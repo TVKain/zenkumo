@@ -216,3 +216,20 @@ fn between(a: &str, b: &str, order: &[String]) -> Vec<String> {
         _ => vec![b.to_owned()],
     }
 }
+
+/// How far a Delete of `of` items has got, once it is worth saying: with
+/// one item, the greyed row says enough.
+#[must_use]
+pub fn deleting(done: usize, of: usize) -> Option<String> {
+    (of > 1).then(|| format!("Deleting {} of {of}", (done + 1).min(of)))
+}
+
+/// What a Delete deleted, by name when it was one item.
+#[must_use]
+pub fn deleted(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!("Deleted {one}")),
+        many => Some(format!("Deleted {} items", many.len())),
+    }
+}

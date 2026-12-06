@@ -57,6 +57,10 @@ pub struct Status {
     /// Whether the Instance unlocks itself at every start (ADR 0014).
     #[serde(default)]
     pub unlocks_itself: bool,
+    /// Blobs of Garbage still to be deleted. Absent from an Instance
+    /// before 1.6.
+    #[serde(default)]
+    pub garbage_left: u64,
 }
 
 /// A Scrub, Repair or Drain under way, and how far it has got.

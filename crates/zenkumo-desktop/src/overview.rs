@@ -35,6 +35,8 @@ pub struct Overview {
     /// The Instance keeps the Passphrase and unlocks itself at every start
     /// (ADR 0014).
     pub unlocks_itself: bool,
+    /// Blobs of Garbage the Instance has still to delete (#267).
+    pub garbage_left: u64,
 }
 
 /// What the Instance gave when asked for the Overview.
@@ -77,6 +79,7 @@ pub fn load(client: &Client) -> Result<Loaded, ClientError> {
         accounts,
         upkeep: status.upkeep,
         unlocks_itself: status.unlocks_itself,
+        garbage_left: status.garbage_left,
     }))
 }
 

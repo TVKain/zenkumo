@@ -162,6 +162,7 @@ pub fn serve(
         .block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener)?;
             tokio::spawn(snapshot_when_due(Arc::clone(&instance)));
+            tokio::spawn(delete_garbage(Arc::clone(&instance)));
             tokio::spawn(look_after(
                 Arc::clone(&instance),
                 options.scrub_every,
@@ -217,10 +218,54 @@ fn starting_phase(home: &Path) -> zenkumo_core::Result<Phase> {
 }
 
 /// A drive the Instance serves: its changes are batched into Catalog
-/// Snapshots instead of each storing one.
+/// Snapshots instead of each storing one, and leave their Garbage to
+/// [`delete_garbage`] instead of deleting it before they answer (#267).
 fn unlocked(mut drive: Drive) -> Box<Drive> {
     drive.defer_snapshots();
+    drive.defer_garbage();
     Box::new(drive)
+}
+
+/// Deletes Garbage, a batch at a time, without holding the drive while the
+/// blobs are deleted (ADR 0016); on its own, so it never waits behind Scrub
+/// or Repair. After a batch that deleted nothing, as when the Providers
+/// refuse, it waits a while before trying again.
+async fn delete_garbage(instance: Arc<Instance>) {
+    const RETRY: Duration = Duration::from_secs(60);
+    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        loop {
+            let instance = Arc::clone(&instance);
+            let batch = tokio::task::spawn_blocking(move || {
+                let deletion = with_drive_now(&instance, |drive| drive.garbage_deletion())??;
+                let deleted = deletion.run();
+                let any = !deleted.is_empty();
+                with_drive_now(&instance, |drive| drive.record_deleted(deleted));
+                Some(any)
+            })
+            .await
+            .ok()
+            .flatten();
+            match batch {
+                Some(true) => {}
+                Some(false) => {
+                    tokio::time::sleep(RETRY).await;
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Runs `work` on the drive, if unlocked, from a blocking thread.
+fn with_drive_now<T>(instance: &Instance, work: impl FnOnce(&mut Drive) -> T) -> Option<T> {
+    match &mut *instance.phase() {
+        Phase::Unlocked(drive) => Some(work(drive)),
+        _ => None,
+    }
 }
 
 /// Stores a Catalog Snapshot whenever the batched changes call for one.
@@ -888,6 +933,7 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
             under_replicated_files: drive.under_replicated_files()?,
             last_scrub: drive.last_scrub()?,
             upkeep,
+            garbage_left: drive.garbage_left()?,
             unlocks_itself: drive.unlocks_itself(),
         }))
     })

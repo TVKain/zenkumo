@@ -115,6 +115,9 @@ pub struct Drive {
     /// Changes not yet in a Catalog Snapshot, when snapshots are deferred.
     unsnapshotted: Option<snapshots::Unsnapshotted>,
     defer_snapshots: bool,
+    /// Whether Garbage is left to a worker of its own instead of deleted
+    /// after each change.
+    defer_garbage: bool,
     /// The blobs of files being read as they were, kept from garbage.
     pins: pinned::Pins,
     /// Unfinished Puts dropped without being given up.
@@ -310,6 +313,7 @@ impl Drive {
             snapshot_problem: None,
             unsnapshotted: None,
             defer_snapshots: false,
+            defer_garbage: false,
             pins: pinned::Pins::default(),
             dropped_puts: put::DroppedPuts::default(),
             destinations: put::Destinations::default(),
@@ -585,10 +589,25 @@ impl Drive {
     }
 
     /// Deletes blobs no file refers to any more, only from Storage Accounts
-    /// this Instance still owns. Failures are left for the next attempt.
+    /// this Instance still owns. Nothing, when Garbage is deferred to its
+    /// own worker.
     fn collect_garbage(&self) {
-        if let Some(deletion) = self.garbage_deletion() {
-            self.record_deleted(deletion.run());
+        if !self.defer_garbage {
+            self.delete_garbage_on(None);
+        }
+    }
+
+    /// Deletes Garbage now, on one Storage Account or every one, a batch at
+    /// a time until a batch deletes nothing; failures are left for the next
+    /// attempt. Deferred or not.
+    fn delete_garbage_on(&self, account_id: Option<i64>) {
+        while let Some(deletion) = self.garbage_deletion_on(account_id) {
+            let deleted = deletion.run();
+            let any = !deleted.is_empty();
+            self.record_deleted(deleted);
+            if !any {
+                break;
+            }
         }
     }
 }
