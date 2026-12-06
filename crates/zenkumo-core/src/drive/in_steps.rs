@@ -86,6 +86,15 @@ pub struct RemovalInProgress {
     draining: Draining,
 }
 
+impl RemovalInProgress {
+    /// Whether every Replica is moved and it waits only for uploads still
+    /// under way to the account.
+    #[must_use]
+    pub fn waits_for_uploads(&self) -> bool {
+        self.replicas.is_empty()
+    }
+}
+
 impl ScrubInProgress {
     #[must_use]
     pub fn progress(&self) -> Progress {
@@ -401,13 +410,25 @@ impl Drive {
             // Any a Put placed before the Drain began, and finished since.
             removal.replicas = self.catalog.replicas_on(account_id)?.into();
         }
-        Ok(!removal.replicas.is_empty())
+        // A Put begun before the Drain may still be uploading to the
+        // account: its Replica is waited for, to be Drained in turn.
+        Ok(!removal.replicas.is_empty() || self.uploading_to(account_id)?)
+    }
+
+    /// Whether a blob is being written to the account, without the Drive.
+    fn uploading_to(&self, account_id: i64) -> Result<bool> {
+        Ok(self
+            .catalog
+            .garbage()?
+            .iter()
+            .any(|g| g.account_id == account_id && self.pins.holds(&g.blob_id)))
     }
 
     /// Ends a removal, Draining whatever Replicas are left, and removes the
     /// account.
     pub fn finish_removal(&mut self, mut removal: RemovalInProgress) -> Result<RemovalReport> {
-        while self.drain_step(&mut removal)? {}
+        // Holding the Drive throughout, it cannot wait for uploads.
+        while self.drain_step(&mut removal)? && !removal.replicas.is_empty() {}
         let id = removal.account_id;
         let name = removal.name.clone();
         let index = self
