@@ -321,21 +321,51 @@ impl ChunkUpload {
     /// If `data` is not as long as the Chunk was prepared to be.
     #[must_use]
     pub fn run(self, data: &[u8]) -> UploadedChunk {
-        let ChunkUpload {
-            file_id,
-            index,
-            len,
-            placing,
-            key,
-        } = self;
-        assert_eq!(data.len(), len, "a Chunk not of the length prepared");
-        let blob = key.seal_chunk(placing.id(), data);
-        let placed = placing.run(&blob);
+        self.seal(data).run()
+    }
+
+    /// Encrypts `data`, so it can be let go of before the Chunk is uploaded
+    /// with [`SealedChunk::run`].
+    ///
+    /// # Panics
+    ///
+    /// If `data` is not as long as the Chunk was prepared to be.
+    #[must_use]
+    pub fn seal(self, data: &[u8]) -> SealedChunk {
+        assert_eq!(data.len(), self.len, "a Chunk not of the length prepared");
+        SealedChunk {
+            blob: self.key.seal_chunk(self.placing.id(), data),
+            upload: self,
+        }
+    }
+}
+
+/// A Chunk of a Put encrypted, from [`ChunkUpload::seal`].
+pub struct SealedChunk {
+    upload: ChunkUpload,
+    blob: Vec<u8>,
+}
+
+impl fmt::Debug for SealedChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedChunk")
+            .field("upload", &self.upload)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SealedChunk {
+    /// Uploads the Chunk to the Storage Accounts until it has enough
+    /// Replicas.
+    #[must_use]
+    pub fn run(self) -> UploadedChunk {
+        let SealedChunk { upload, blob } = self;
+        let placed = upload.placing.run(&blob);
         UploadedChunk {
-            file_id,
-            index,
+            file_id: upload.file_id,
+            index: upload.index,
             placed,
-            len,
+            len: upload.len,
             stored_size: blob.len() as u64,
         }
     }

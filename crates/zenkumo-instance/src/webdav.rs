@@ -526,8 +526,10 @@ impl Pipeline {
         // Spawned, so what reached the Providers is recorded whatever
         // becomes of the request.
         self.storing.push(tokio::task::spawn_blocking(move || {
-            let done = upload.run(&chunk);
+            // Only the sealed Chunk is kept while it is on its way.
+            let sealed = upload.seal(&chunk);
             drop(chunk);
+            let done = sealed.run();
             let mut phase = instance.phase();
             let Phase::Unlocked(drive) = &mut *phase else {
                 return Err(FsError::Forbidden);

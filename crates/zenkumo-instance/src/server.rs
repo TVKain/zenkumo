@@ -432,10 +432,10 @@ pub(crate) struct Instance {
     pub(crate) chunks_in_flight: Arc<tokio::sync::Semaphore>,
 }
 
-/// Chunks of Puts on their way at once across the Instance (#262): 64 MiB
-/// of them. An upload at the limit reads no more from its client until one
-/// is placed.
-pub(crate) const CHUNKS_IN_FLIGHT: usize = 8;
+/// Chunks of Puts on their way at once across the Instance (#262): 32 MiB
+/// of them, sealed. An upload at the limit reads no more from its client
+/// until one is placed.
+pub(crate) const CHUNKS_IN_FLIGHT: usize = 4;
 
 pub(crate) enum Phase {
     /// No drive yet: the Owner's first sign-in creates it (ADR 0014).
