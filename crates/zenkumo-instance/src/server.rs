@@ -173,6 +173,14 @@ pub fn serve(
             tokio::task::spawn_blocking(move || on_unlocked(&instance, Drive::snapshot_pending))
                 .await
                 .map_err(io::Error::other)?;
+            let limits = zenkumo_core::provider::discord_rate_limits();
+            if limits.rate_limited > 0 || !limits.waited.is_zero() {
+                eprintln!(
+                    "zenkumo: Discord rate limited {} request(s); waited {:.1}s in all",
+                    limits.rate_limited,
+                    limits.waited.as_secs_f64()
+                );
+            }
             io::Result::Ok(())
         })?;
     Ok(())

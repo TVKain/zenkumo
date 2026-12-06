@@ -31,12 +31,12 @@ fn restore(f: &Fixture, home: &str, from: &str, passphrase: &str) -> zenkumo_cor
     restore_with_report(f, home, from, passphrase).map(|(drive, _)| drive)
 }
 
-/// The Catalog Snapshot files on an account and their contents.
+/// The Catalog Snapshots' parts on an account and their contents.
 fn snapshot_files(dir: &Path) -> HashMap<PathBuf, Vec<u8>> {
     fs::read_dir(dir.join("ze"))
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| common::file_name_starts_with(p, "zenkumo-snapshot"))
+        .filter(|p| common::file_name_starts_with(p, "zenkumo-snapshot-"))
         .map(|p| {
             let bytes = fs::read(&p).unwrap();
             (p, bytes)
@@ -600,17 +600,17 @@ fn a_snapshot_whose_locked_master_key_is_corrupt_is_skipped() {
     let mut f = Fixture::new(1);
     f.add_local("a");
     f.drive.put("/one", &b"1"[..]).unwrap();
-    let before = snapshot_files(&f.dir("a"));
     f.drive.put("/two", &b"2"[..]).unwrap();
-    for (path, bytes) in snapshot_files(&f.dir("a")) {
-        let header = String::from_utf8_lossy(&bytes).into_owned();
-        if before.get(&path) != Some(&bytes) && header.contains("\"memory_kib\":") {
-            let start = header.find("\"memory_kib\":").unwrap() + "\"memory_kib\":".len();
-            let end = start + header[start..].find(',').unwrap();
-            let corrupt = format!("{}{}{}", &header[..start], u32::MAX, &header[end..]);
-            fs::write(path, corrupt).unwrap();
-        }
-    }
+    // The index lists the newest snapshot first.
+    let index = f.dir("a").join("ze").join("zenkumo-snapshots");
+    let text = fs::read_to_string(&index).unwrap();
+    let start = text.find("\"memory_kib\":").unwrap() + "\"memory_kib\":".len();
+    let end = start + text[start..].find(',').unwrap();
+    fs::write(
+        &index,
+        format!("{}{}{}", &text[..start], u32::MAX, &text[end..]),
+    )
+    .unwrap();
 
     let (drive, report) = restore_with_report(&f, "restored", "a", PASSPHRASE).unwrap();
 
@@ -643,14 +643,7 @@ fn a_snapshot_that_will_not_download_is_skipped() {
     let before = snapshot_files(&f.dir("a"));
     f.drive.put("/two", &b"2"[..]).unwrap();
     for (path, bytes) in snapshot_files(&f.dir("a")) {
-        let is_header = path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .matches('-')
-            .count()
-            == 2;
-        if is_header && before.get(&path) != Some(&bytes) {
+        if before.get(&path) != Some(&bytes) {
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
         }

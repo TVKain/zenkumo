@@ -33,3 +33,7 @@ fuzzing = []
 zenkumo-core = { path = ".", features = ["test-providers"] }
 tempfile = "3.27.0"
 proptest = "1.12.0"
+
+[[example]]
+name = "fake-discord"
+required-features = ["test-providers"]

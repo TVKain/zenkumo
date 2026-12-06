@@ -15,6 +15,10 @@ use crate::provider::{BotToken, Login};
 
 pub const TOKEN: &str = "fake-bot-token";
 pub const CHANNEL: &str = "4242";
+/// The bot's user ID, as `/users/@me` gives it.
+const BOT: &str = "77";
+/// Whoever else posts in the channel.
+const SOMEONE_ELSE: &str = "88";
 
 /// Discord's attachment limit without Nitro.
 const UPLOAD_LIMIT: usize = 10 * 1024 * 1024;
@@ -51,6 +55,8 @@ struct State {
     retry_after: Option<Instant>,
     deny_pins: bool,
     undeletable: Option<u64>,
+    /// How long each request takes to answer.
+    latency: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +73,8 @@ struct Stored {
     pinned: Option<u64>,
     /// The message this one announces was pinned: a system notice.
     notice_for: Option<u64>,
+    /// Posted by someone other than the bot.
+    others: bool,
 }
 
 /// The upload to hold unanswered, if any, and whether it has arrived.
@@ -302,9 +310,35 @@ impl FakeDiscord {
                     data: b"meow".to_vec(),
                     pinned: None,
                     notice_for: None,
+                    others: true,
                 },
             );
         }
+    }
+
+    /// Posts and pins blob `filename`, as an older Zenkumo pinned its
+    /// Catalog Snapshots.
+    pub fn post_pinned(&self, filename: &str) {
+        let mut state = self.state();
+        state.next_id += 1;
+        state.next_pin += 1;
+        let (id, order) = (state.next_id, state.next_pin);
+        state.messages.insert(
+            id,
+            Stored {
+                filename: filename.into(),
+                data: b"old".to_vec(),
+                pinned: Some(order),
+                notice_for: None,
+                others: false,
+            },
+        );
+    }
+
+    /// Takes `latency` to answer each request. Requests are answered one
+    /// at a time.
+    pub fn set_latency(&self, latency: Duration) {
+        self.state().latency = latency;
     }
 
     /// Lists pins `n` to a page instead of 50.
@@ -364,6 +398,8 @@ fn handle(state: &Mutex<State>, hold: &Hold, base: &str, mut request: Request) {
             hold.wait_if_held(&filename);
         }
     }
+    let latency = lock(state).latency;
+    std::thread::sleep(latency);
     let reply = answer(&mut lock(state), base, &mut request, &body);
     let _ = request.respond(reply);
 }
@@ -420,6 +456,9 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
         );
     }
     let bucket = spend_bucket(state);
+    if path == "/api/users/@me" {
+        return json(200, &serde_json::json!({ "id": BOT }));
+    }
     let Some(route) = path.strip_prefix(&format!("/api/channels/{CHANNEL}/")) else {
         return error(404, 10003);
     };
@@ -429,12 +468,18 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
         (Method::Post, ["messages"]) => post(state, base, request, body),
         (Method::Get, ["messages"]) => {
             let after = param(query, "after").and_then(|a| a.parse::<u64>().ok());
+            let before = param(query, "before").and_then(|b| b.parse::<u64>().ok());
+            let limit = param(query, "limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(50)
+                .min(100);
             let newest: Vec<_> = state
                 .messages
                 .iter()
                 .rev()
                 .filter(|(id, _)| after.is_none_or(|a| **id > a))
-                .take(100)
+                .filter(|(id, _)| before.is_none_or(|b| **id < b))
+                .take(limit)
                 .map(|(id, m)| message_json(state, base, *id, m))
                 .collect();
             json(200, &serde_json::Value::Array(newest))
@@ -459,6 +504,7 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
                             data: Vec::new(),
                             pinned: None,
                             notice_for: Some(id),
+                            others: false,
                         },
                     );
                 }
@@ -516,6 +562,7 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
             "id": id.to_string(),
             "type": 6,
             "channel_id": CHANNEL,
+            "author": { "id": BOT },
             "pinned": false,
             "attachments": [],
             "message_reference": {
@@ -530,6 +577,7 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
         "id": id.to_string(),
         "type": 0,
         "channel_id": CHANNEL,
+        "author": { "id": if m.others { SOMEONE_ELSE } else { BOT } },
         "pinned": m.pinned.is_some(),
         "attachments": [{
             "id": id.to_string(),
@@ -575,6 +623,7 @@ fn post(state: &mut State, base: &str, request: &Request, body: &[u8]) -> Reply 
         data,
         pinned: None,
         notice_for: None,
+        others: false,
     };
     let reply = if std::mem::take(&mut state.lose_next_upload_reply) {
         error(500, 0)

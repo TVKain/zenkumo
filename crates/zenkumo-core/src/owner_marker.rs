@@ -3,9 +3,8 @@
 //! Instance, with a different Master Key, must be able to read it to refuse
 //! adding the account. It holds only random identifiers.
 
-use crate::provider::{Provider, ProviderError};
+use crate::provider::{OWNER_MARKER as BLOB, Provider, ProviderError};
 
-const BLOB: &str = "zenkumo-owner";
 const HEADER: &str = "zenkumo-owner/v1";
 
 /// Who a Storage Account's Owner Marker says owns it.

@@ -1,45 +1,66 @@
 //! Catalog Snapshots (ADR 0003): encrypted copies of the Catalog kept on
-//! every Storage Account under well-known names, so recovery can start from
-//! any one of them with just the Passphrase.
+//! every Storage Account, so recovery can start from any one of them with
+//! just the Passphrase.
 //!
-//! Each account keeps the last three snapshots in rotating slots. A slot
-//! holds a plaintext header (the snapshot's sequence number, its part count
-//! and the locked Master Key) and the Catalog itself, encrypted under the
-//! Master Key in parts of at most [`PART_SIZE`] bytes.
+//! Each account keeps the last three snapshots. A snapshot is the Catalog,
+//! encrypted under the Master Key in parts of at most [`PART_SIZE`] bytes,
+//! each an ordinary blob. One small plaintext index under a well-known name
+//! lists the kept snapshots: each one's sequence number, the locked Master
+//! Key and where its parts are. A snapshot's parts go up first and the index
+//! is rewritten last, so a snapshot cut off on its way up is never listed.
 
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{LockedMasterKey, MasterKey, SnapshotPart};
-use crate::provider::{Provider, ProviderError};
+use crate::provider::{Locator, Provider, ProviderError, SNAPSHOT_INDEX};
 
 /// How many Catalog Snapshots every Storage Account keeps.
-const KEPT: u64 = 3;
+const KEPT: usize = 3;
 
 /// The most Catalog bytes in one part.
 const PART_SIZE: usize = 8 * 1024 * 1024;
 
-const MAGIC: &[u8] = b"zenkumo-snapshot/v1\n";
+const MAGIC: &[u8] = b"zenkumo-snapshots/v1\n";
 
-#[derive(Serialize, Deserialize)]
+/// One kept snapshot, as the index lists it.
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Header {
     /// Grows by one with every snapshot; the highest is the newest.
     pub seq: u64,
-    parts: u32,
     pub locked_master_key: LockedMasterKey,
+    parts: Vec<PartAt>,
 }
 
-fn header_blob(slot: u64) -> String {
-    format!("zenkumo-snapshot-{slot}")
+/// Where one part of a snapshot is.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct PartAt {
+    id: String,
+    /// The Provider's [`Locator`], if it hands one out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
 }
 
-fn part_blob(slot: u64, index: u32) -> String {
-    format!("zenkumo-snapshot-{slot}-{index}")
+impl PartAt {
+    fn locator(&self) -> Option<Locator> {
+        self.at.clone().map(Locator)
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Index {
+    /// Newest first.
+    snapshots: Vec<Header>,
+}
+
+fn part_blob(seq: u64, index: u32) -> String {
+    format!("zenkumo-snapshot-{seq}-{index}")
 }
 
 /// A Catalog Snapshot encrypted and ready to upload to any number of
 /// Storage Accounts.
 pub struct Sealed {
-    header: Header,
+    seq: u64,
+    locked: LockedMasterKey,
     parts: Vec<Vec<u8>>,
 }
 
@@ -65,111 +86,132 @@ fn seal_in_parts(
         .map(|(index, piece)| key.seal_snapshot_part(SnapshotPart { seq, index, parts }, piece))
         .collect();
     Sealed {
-        header: Header {
-            seq,
-            parts,
-            locked_master_key: locked.clone(),
-        },
+        seq,
+        locked: locked.clone(),
         parts: sealed_parts,
     }
 }
 
-impl Header {
+impl Index {
     fn encode(&self) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();
-        bytes.extend(serde_json::to_vec(self).expect("a header serialises"));
+        bytes.extend(serde_json::to_vec(self).expect("an index serialises"));
         bytes
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &PartAt> {
+        self.snapshots.iter().flat_map(|s| &s.parts)
     }
 }
 
 impl Sealed {
-    /// Stores the snapshot in its slot on `provider`, replacing the oldest
-    /// one kept there. Every part is bound to its snapshot's number, so an
-    /// interrupted upload leaves a slot that fails to decrypt and is passed
-    /// over. The snapshots kept in the other slots are then relocked like
-    /// this one (see [`relock_kept`]).
+    /// Stores the snapshot on `provider`, in place of the oldest one kept
+    /// there. Every part is bound to its snapshot's number, so a part
+    /// swapped for another fails to decrypt. The snapshots still kept are
+    /// relocked like this one, so after a Passphrase change none of them
+    /// opens with the old one; their parts stay as they are, as the Master
+    /// Key is the same.
     pub fn upload(&self, provider: &dyn Provider) -> Result<(), ProviderError> {
-        let slot = self.header.seq % KEPT;
-        let old_parts = read_header(provider, slot)?.parts();
-        let mut index = 0;
-        for part in &self.parts {
-            provider.put_blob(&part_blob(slot, index), part)?;
-            index += 1;
+        let old = match read_index(provider)? {
+            Read::Index(index) => index,
+            Read::Missing | Read::Unreadable => Index::default(),
+        };
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (index, part) in (0..).zip(&self.parts) {
+            let id = part_blob(self.seq, index);
+            match provider.put_blob(&id, part) {
+                Ok(at) => parts.push(PartAt {
+                    id,
+                    at: at.map(|Locator(at)| at),
+                }),
+                Err(e) => {
+                    forget(provider, &parts, &old);
+                    return Err(e);
+                }
+            }
         }
-        for stale in index..old_parts {
-            provider.delete_blob(&part_blob(slot, stale), None)?;
+        let mut new = Index {
+            snapshots: vec![Header {
+                seq: self.seq,
+                locked_master_key: self.locked.clone(),
+                parts,
+            }],
+        };
+        new.snapshots.extend(
+            old.snapshots
+                .iter()
+                .filter(|s| s.seq < self.seq)
+                .take(KEPT - 1)
+                .map(|s| Header {
+                    locked_master_key: self.locked.clone(),
+                    ..s.clone()
+                }),
+        );
+        if let Err(e) = provider.put_blob(SNAPSHOT_INDEX, &new.encode()) {
+            forget(provider, &new.snapshots[0].parts, &old);
+            return Err(e);
         }
-        provider.put_blob(&header_blob(slot), &self.header.encode())?;
-        relock_kept(provider, slot, &self.header.locked_master_key)
+        // The snapshot is stored; a part left behind is only clutter.
+        let dropped: Vec<PartAt> = old
+            .parts()
+            .filter(|p| !new.parts().any(|n| n == *p))
+            .cloned()
+            .collect();
+        forget(provider, &dropped, &new);
+        Ok(())
     }
 }
 
-/// Rewrites the header of every snapshot kept outside `slot` to carry
-/// `locked`, so after a Passphrase change none of them opens with the old
-/// one. Their parts stay as they are: the Master Key is the same.
-fn relock_kept(
-    provider: &dyn Provider,
-    slot: u64,
-    locked: &LockedMasterKey,
-) -> Result<(), ProviderError> {
-    for other in (0..KEPT).filter(|&s| s != slot) {
-        if let Slot::Snapshot(mut kept) = read_header(provider, other)?
-            && kept.locked_master_key != *locked
+/// Deletes `parts`, but none `index` still lists, as a part of the same name
+/// overwritten in place is. Failing to is no failure: they are not listed.
+fn forget(provider: &dyn Provider, parts: &[PartAt], index: &Index) {
+    for part in parts {
+        if !index
+            .parts()
+            .any(|kept| kept.id == part.id && kept.at == part.at)
         {
-            kept.locked_master_key = locked.clone();
-            provider.put_blob(&header_blob(other), &kept.encode())?;
+            let _ = provider.delete_blob(&part.id, part.locator().as_ref());
         }
     }
-    Ok(())
 }
 
 /// Deletes every Catalog Snapshot on `provider`.
 pub fn remove_all(provider: &dyn Provider) -> Result<(), ProviderError> {
-    for slot in 0..KEPT {
-        let parts = read_header(provider, slot)?.parts();
-        provider.delete_blob(&header_blob(slot), None)?;
-        for index in 0..parts {
-            provider.delete_blob(&part_blob(slot, index), None)?;
+    if let Read::Index(index) = read_index(provider)? {
+        for part in index.parts() {
+            provider.delete_blob(&part.id, part.locator().as_ref())?;
         }
     }
-    Ok(())
+    provider.delete_blob(SNAPSHOT_INDEX, None)
 }
 
 /// The Catalog Snapshots on a Storage Account.
 pub struct Found {
-    /// Readable headers, newest first.
+    /// The kept snapshots, newest first.
     pub headers: Vec<Header>,
-    /// Slots whose header is there but cannot be read.
-    pub unreadable_slots: u64,
+    /// Snapshots there may be but that cannot be read: one if the index
+    /// cannot.
+    pub unreadable: u64,
 }
 
 pub fn find(provider: &dyn Provider) -> Result<Found, ProviderError> {
-    let mut found = Found {
-        headers: Vec::new(),
-        unreadable_slots: 0,
-    };
-    let mut failure = None;
-    for slot in 0..KEPT {
-        match read_header(provider, slot) {
-            Ok(Slot::Empty) => {}
-            Ok(Slot::Unreadable) => found.unreadable_slots += 1,
-            Ok(Slot::Snapshot(header)) => found.headers.push(header),
-            // A slot that will not download is passed over like a corrupt
-            // one, unless no snapshot could be read at all: then why is
-            // worth reporting.
-            Err(e) => {
-                found.unreadable_slots += 1;
-                failure.get_or_insert(e);
+    Ok(match read_index(provider)? {
+        Read::Missing => Found {
+            headers: Vec::new(),
+            unreadable: 0,
+        },
+        Read::Unreadable => Found {
+            headers: Vec::new(),
+            unreadable: 1,
+        },
+        Read::Index(mut index) => {
+            index.snapshots.sort_by_key(|h| std::cmp::Reverse(h.seq));
+            Found {
+                headers: index.snapshots,
+                unreadable: 0,
             }
         }
-    }
-    if let Some(e) = failure
-        && found.headers.is_empty()
-    {
-        return Err(e);
-    }
-    found.headers.sort_by_key(|h| std::cmp::Reverse(h.seq));
-    Ok(found)
+    })
 }
 
 /// Downloads and decrypts the snapshot `header` describes; `None` if any
@@ -179,10 +221,12 @@ pub fn download(
     key: &MasterKey,
     header: &Header,
 ) -> Result<Option<Vec<u8>>, ProviderError> {
-    let slot = header.seq % KEPT;
+    let Ok(parts) = u32::try_from(header.parts.len()) else {
+        return Ok(None);
+    };
     let mut catalog = Vec::new();
-    for index in 0..header.parts {
-        let sealed = match provider.get_blob(&part_blob(slot, index), None) {
+    for (index, part) in (0..).zip(&header.parts) {
+        let sealed = match provider.get_blob(&part.id, part.locator().as_ref()) {
             Ok(sealed) => sealed,
             Err(ProviderError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -191,7 +235,7 @@ pub fn download(
             SnapshotPart {
                 seq: header.seq,
                 index,
-                parts: header.parts,
+                parts,
             },
             &sealed,
         ) else {
@@ -202,36 +246,30 @@ pub fn download(
     Ok(Some(catalog))
 }
 
-enum Slot {
-    Empty,
+enum Read {
+    Missing,
     Unreadable,
-    Snapshot(Header),
+    Index(Index),
 }
 
-impl Slot {
-    /// How many parts the slot's snapshot has, for deleting them.
-    fn parts(&self) -> u32 {
-        match self {
-            Slot::Snapshot(h) => h.parts,
-            Slot::Empty | Slot::Unreadable => 0,
-        }
-    }
-}
-
-fn read_header(provider: &dyn Provider, slot: u64) -> Result<Slot, ProviderError> {
-    let bytes = match provider.get_blob(&header_blob(slot), None) {
+fn read_index(provider: &dyn Provider) -> Result<Read, ProviderError> {
+    let bytes = match provider.get_blob(SNAPSHOT_INDEX, None) {
         Ok(bytes) => bytes,
-        Err(ProviderError::NotFound(_)) => return Ok(Slot::Empty),
+        Err(ProviderError::NotFound(_)) => return Ok(Read::Missing),
         Err(e) => return Err(e),
     };
-    Ok(parse_header(&bytes).map_or(Slot::Unreadable, Slot::Snapshot))
+    Ok(parse_index(&bytes).map_or(Read::Unreadable, |snapshots| {
+        Read::Index(Index { snapshots })
+    }))
 }
 
-/// Reads a Catalog Snapshot's header blob; `None` if it is not one.
-pub fn parse_header(bytes: &[u8]) -> Option<Header> {
+/// Reads a Catalog Snapshot index blob: the snapshots it lists; `None` if
+/// it is not one.
+pub fn parse_index(bytes: &[u8]) -> Option<Vec<Header>> {
     bytes
         .strip_prefix(MAGIC)
-        .and_then(|json| serde_json::from_slice::<Header>(json).ok())
+        .and_then(|json| serde_json::from_slice::<Index>(json).ok())
+        .map(|index| index.snapshots)
 }
 
 #[cfg(test)]
@@ -241,22 +279,47 @@ mod tests {
     use crate::provider::LocalDirProvider;
 
     #[test]
-    fn a_smaller_snapshot_leaves_no_stale_parts_in_its_slot() {
+    fn only_the_last_three_snapshots_and_their_parts_are_kept() {
         let tmp = tempfile::TempDir::new().unwrap();
         let provider = LocalDirProvider::create(tmp.path()).unwrap();
         let (key, locked) = MasterKey::generate("pw", KdfCost::Testing).unwrap();
         let blobs = || std::fs::read_dir(tmp.path().join("ze")).unwrap().count();
 
-        seal_in_parts(&key, &locked, 3, &[7; 40], 10)
+        seal_in_parts(&key, &locked, 1, &[7; 40], 10)
             .upload(&provider)
             .unwrap();
-        assert_eq!(blobs(), 5, "a header and four parts");
-        let smaller = seal_in_parts(&key, &locked, 6, &[8; 15], 10);
-        smaller.upload(&provider).unwrap();
+        assert_eq!(blobs(), 5, "an index and four parts");
+        for seq in 2..=4 {
+            seal_in_parts(&key, &locked, seq, &[8; 15], 10)
+                .upload(&provider)
+                .unwrap();
+        }
 
-        assert_eq!(blobs(), 3, "a header and two parts");
+        assert_eq!(blobs(), 7, "an index and two parts each of three");
         let found = find(&provider).unwrap();
-        let catalog = download(&provider, &key, &found.headers[0]).unwrap();
+        let seqs: Vec<u64> = found.headers.iter().map(|h| h.seq).collect();
+        assert_eq!(seqs, [4, 3, 2]);
+        let catalog = download(&provider, &key, &found.headers[2]).unwrap();
         assert_eq!(catalog, Some(vec![8; 15]));
+    }
+
+    #[test]
+    fn a_snapshot_whose_index_will_not_store_leaves_no_parts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let provider = LocalDirProvider::create(tmp.path()).unwrap();
+        let (key, locked) = MasterKey::generate("pw", KdfCost::Testing).unwrap();
+        seal(&key, &locked, 1, b"first").upload(&provider).unwrap();
+        let before = std::fs::read_dir(tmp.path().join("ze")).unwrap().count();
+        // A folder where the index goes makes storing it fail.
+        let index = tmp.path().join("ze").join(SNAPSHOT_INDEX);
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+
+        seal(&key, &locked, 2, b"second")
+            .upload(&provider)
+            .unwrap_err();
+
+        let after = std::fs::read_dir(tmp.path().join("ze")).unwrap().count();
+        assert_eq!(after, before, "the first part and the index's folder");
     }
 }

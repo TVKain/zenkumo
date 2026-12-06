@@ -189,6 +189,19 @@ jobs:
         run: |
           sudo apt-get install -y -q time
           .github/scripts/bench.sh target/debug/zenkumo
+      # Against two fake Discords with latency and rate limits, so the
+      # Discord bench keeps working without secrets; its numbers mean
+      # nothing.
+      - name: Bench on Discord, small, against a fake
+        env:
+          FAKE_DISCORD: target/debug/examples/fake-discord
+          BIG_FILE: 48M
+          FILES: "30"
+          RESULTS: /dev/null
+        run: |
+          cargo build --locked -p zenkumo-cli --bin zenkumo --features zenkumo-core/test-providers
+          cargo build --locked -p zenkumo-core --features test-providers --example fake-discord
+          .github/scripts/bench-discord.sh target/debug/zenkumo
 
   # The desktop app is its own workspace, so GPUI stays out of the jobs
   # above (ADR 0012).
