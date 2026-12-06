@@ -57,6 +57,10 @@ struct State {
     undeletable: Option<u64>,
     /// How long each request takes to answer.
     latency: Duration,
+    /// How long a download link is signed for; a day if not set.
+    link_lifetime: Option<Duration>,
+    /// Requests to read one message.
+    message_reads: u32,
 }
 
 /// Discord's per-route rate limits: each route, such as posting a message
@@ -256,6 +260,19 @@ impl FakeDiscord {
     /// does on Discord.
     pub fn expire_links(&self) {
         self.state().links_issued += 1;
+    }
+
+    /// Signs download links handed out from now on for `lifetime`, rather
+    /// than Discord's day.
+    pub fn sign_links_for(&self, lifetime: Duration) {
+        self.state().link_lifetime = Some(lifetime);
+    }
+
+    /// How many requests asked for one message, as a read without a kept
+    /// download link does.
+    #[must_use]
+    pub fn message_reads(&self) -> u32 {
+        self.state().message_reads
     }
 
     /// Rate limits the next `n` API requests.
@@ -527,7 +544,10 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
             None => error(404, 10008),
         },
         (Method::Get, ["messages", id]) => match find(state, id) {
-            Some(id) => json(200, &message_json(state, base, id, &state.messages[&id])),
+            Some(id) => {
+                state.message_reads += 1;
+                json(200, &message_json(state, base, id, &state.messages[&id]))
+            }
             None => error(404, 10008),
         },
         (Method::Delete, ["messages", id]) => match find(state, id) {
@@ -619,6 +639,11 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
         });
     }
     let links = state.links_issued;
+    let lifetime = state.link_lifetime.unwrap_or(Duration::from_hours(24));
+    let expires = (std::time::SystemTime::now() + lifetime)
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
     serde_json::json!({
         "id": id.to_string(),
         "type": 0,
@@ -629,7 +654,7 @@ fn message_json(state: &State, base: &str, id: u64, m: &Stored) -> serde_json::V
             "id": id.to_string(),
             "filename": m.filename,
             "size": m.data.len(),
-            "url": format!("{base}/cdn/{links}/{id}/{}?ex=signed", m.filename),
+            "url": format!("{base}/cdn/{links}/{id}/{}?ex={expires:x}&is=0&hm=signed", m.filename),
         }],
     })
 }
