@@ -17,7 +17,7 @@ name: zenkumo
 
 services:
   zenkumo:
-    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.5.0}
+    image: ${ZENKUMO_IMAGE:-ghcr.io/tvkain/zenkumo:1.6.0}
     restart: unless-stopped
     read_only: true
     ports:

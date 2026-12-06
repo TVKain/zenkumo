@@ -10220,7 +10220,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "argon2",
  "blake2",
@@ -10239,7 +10239,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-desktop"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "apple-native-keyring-store",
  "dirs 7.0.0",
@@ -10261,7 +10261,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-instance"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
