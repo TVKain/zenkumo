@@ -30,6 +30,9 @@ on:
       discord_files:
         description: Small files in the Discord drive
         default: "200"
+      discord_channels:
+        description: Channels of the Discord account, in a category the bot makes (1 for the first channel alone)
+        default: "4"
   schedule:
     - cron: "0 7 * * 1"
 
@@ -111,6 +114,7 @@ jobs:
           ZENKUMO_DISCORD_BENCH_CHANNEL_2: ${{ vars.ZENKUMO_DISCORD_BENCH_CHANNEL_2 }}
           BIG_FILE: ${{ inputs.discord_big_file || '256M' }}
           FILES: ${{ inputs.discord_files || '200' }}
+          CHANNELS: ${{ inputs.discord_channels || '4' }}
           RESULTS: bench-discord.json
           GITHUB_STEP_SUMMARY: ""
         run: .github/scripts/bench-discord.sh target/release/zenkumo

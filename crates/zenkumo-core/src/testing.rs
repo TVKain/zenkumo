@@ -604,18 +604,18 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
     if path == format!("/api/guilds/{GUILD}/channels") {
         return with_bucket(on_guild(state, request, body), bucket);
     }
+    if let Some(id) = major
+        .parse::<u64>()
+        .ok()
+        .filter(|id| state.channels.contains_key(id))
+        && path == format!("/api/channels/{id}")
+    {
+        return with_bucket(on_channel(state, request, id), bucket);
+    }
     let text_channel = |id: &u64| state.channels.get(id).is_some_and(|c| !c.category);
     let Some(channel) = major.parse::<u64>().ok().filter(text_channel) else {
         return error(404, 10003);
     };
-    if path == format!("/api/channels/{channel}") && *request.method() == Method::Delete {
-        state.channels.remove(&channel);
-        state.messages.retain(|_, m| m.channel != channel);
-        return with_bucket(
-            json(200, &serde_json::json!({ "id": channel.to_string() })),
-            bucket,
-        );
-    }
     let prefix = format!("/api/channels/{channel}/");
     let Some(route) = path.strip_prefix(&prefix) else {
         return error(404, 0);
@@ -646,6 +646,20 @@ fn answer(state: &mut State, base: &str, request: &mut Request, body: &[u8]) -> 
         _ => error(404, 0),
     };
     with_bucket(reply, bucket)
+}
+
+/// Reads channel or category `id`, or deletes it with what is in it.
+fn on_channel(state: &mut State, request: &Request, id: u64) -> Reply {
+    let found = serde_json::json!({ "id": id.to_string(), "guild_id": GUILD });
+    match request.method() {
+        Method::Get => json(200, &found),
+        Method::Delete => {
+            state.channels.remove(&id);
+            state.messages.retain(|_, m| m.channel != id);
+            json(200, &found)
+        }
+        _ => error(405, 0),
+    }
 }
 
 /// The channel's newest messages, as the query says.

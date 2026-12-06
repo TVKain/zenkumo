@@ -42,13 +42,16 @@ Putting a file takes about 0.9 ms however big the drive is. Before #96, finding 
 
 `.github/scripts/bench-discord.sh` does the same on Discord Storage Accounts, against the real bot, over WebDAV:
 
-- **A large file** (256 MiB by default) on one channel is put and got back, with its throughput and time to first byte. Its SHA-256 must match. While it uploads, a file is renamed, a folder listed and a small file downloaded, each timed. The file is then deleted, timed until the Instance answers and until its Chunks are gone from the channel.
+- **A large file** (256 MiB by default) on the account is put and got back, with its throughput and time to first byte. Its SHA-256 must match. While it uploads, a file is renamed, a folder listed and a small file downloaded, each timed. The file is then deleted, timed until the Instance answers and until its Chunks are gone from the account.
 - **The same file at a Replication Factor of 2**, over two channels, is put and got back.
 - **A drive of small files** (200 by default) is put one after another, listed, given a Catalog Snapshot, and restored from the channel alone. Every file must still be there.
+- **The same small files put eight at a time**, as a folder copied in is, on a fresh drive: how long, and how many messages they took.
+
+The account of the large file and the small files is a category of `CHANNELS` channels the bot makes in the first channel's server, 4 in the Bench workflow, deleted again at the end; so the bot needs Manage Channels there. `CHANNELS=1` uses the first channel alone, as 1.6 did.
 
 It also counts the pins left in the channel, how many requests Discord answered 429, and how long the Instance waited for rate limits in all. The Instance logs the last two when it stops: `Discord rate limited N request(s); waited Xs in all`.
 
-The **Bench** workflow runs it in its `discord` job, weekly and by hand, in the `discord-live` environment: the bot is `ZENKUMO_DISCORD_TOKEN`, and the channels are the `ZENKUMO_DISCORD_BENCH_CHANNEL` and `ZENKUMO_DISCORD_BENCH_CHANNEL_2` variables. It shares the `discord-live` concurrency group with the live Discord tests, so they never run at once. It empties both channels of the bot's messages at the start and at the end. The numbers are in a `bench-discord.json` artifact.
+The **Bench** workflow runs it in its `discord` job, weekly and by hand, in the `discord-live` environment: the bot is `ZENKUMO_DISCORD_TOKEN`, and the channels are the `ZENKUMO_DISCORD_BENCH_CHANNEL` and `ZENKUMO_DISCORD_BENCH_CHANNEL_2` variables. It shares the `discord-live` concurrency group with the live Discord tests, so they never run at once. It empties both channels of the bot's messages, and deletes its category, at the start and at the end. The numbers are in a `bench-discord.json` artifact.
 
 ### Before and after 1.6
 
@@ -83,13 +86,55 @@ What it shows:
 
 Each is one run, so differences of a few percent are noise.
 
+### Before and after 1.7
+
+The same, on the real bot. The **Before** column is [`v1.6.0`](https://github.com/TVKain/zenkumo/commit/bb59b72), on one channel. The **After** column is [`15be8e9`](https://github.com/TVKain/zenkumo/commit/15be8e9), on a category of 4 channels: 1.7's rate-limit buckets (#280), kept download links (#284), a category of 4 channels (#285, #286) and Chunks sharing messages (#287).
+
+| | Before | After |
+|---|---:|---:|
+| Put, large file | 5.99 MiB/s | 9.26 MiB/s |
+| Get, large file | 7.17 MiB/s | 14.81 MiB/s |
+| Get, time to first byte | 928 ms | 594 ms |
+| Rename during the upload | 2 ms | 2 ms |
+| Folder listing during the upload | 1 ms | 1 ms |
+| Small download during the upload | 2881 ms | 200 ms |
+| Delete large file, until the Instance answers | 0.00 s | 0.00 s |
+| Delete large file, until its Chunks are gone | 36.13 s | 15.74 s |
+| Put, large file, Replication Factor 2 | 4.85 MiB/s | 9.51 MiB/s |
+| Get, large file, Replication Factor 2 | 6.60 MiB/s | 14.20 MiB/s |
+| Put, 200 small files one after another | 213.75 s | 177.13 s |
+| Put, 200 small files eight at a time | | 172.11 s |
+| Messages for 200 small files eight at a time | | 200 |
+| Catalog Snapshot, 200 files | 3.41 s | 2.84 s |
+| Restore, 200 files | 8.20 s | 7.47 s |
+| Pins left in the channel | 2 | 2 |
+| Requests rate limited (429) | 5 | 75 |
+| Waited for rate limits | 100.4 s | 1194.0 s |
+
+Against the targets of #288:
+
+| Measure | Target | After | |
+|---|---|---:|---|
+| Small download during the upload | ≤ 2.5 s | 0.2 s | met |
+| Get, large file | ≥ 10 MiB/s | 14.81 MiB/s | met |
+| Put, large file, 4 channels | ≥ 12 MiB/s | 9.26 MiB/s | missed: #295 |
+| Put, 200 small files | ≤ 60 s | 177.13 s | missed: #296 |
+| Waited for rate limits | ≤ 45 s | 1194.0 s | missed: #297 |
+
+What it shows:
+
+- **A read no longer waits behind uploads.** A small download during a large upload takes 0.2 s, not 2.9 s, and a large get is twice as fast.
+- **Four channels post only about 1.3 times as fast as one.** On four, the large file's 32 Chunks took 27.6 s and the 200 small files 177 s, about 1.15 messages a second either way; on one channel it was 0.75 and 0.94. Something wider than a channel limits the bot's posts.
+- **Eight small files at a time shared no message.** Eight uploads over four channels are two a channel, and a channel posts two at once, so none waited to share.
+- **Waiting for rate limits is summed over every upload waiting at once**, so it can exceed the run's length. It went up with more uploads in flight.
+
 CI runs it small against two fake Discords (the `fake-discord` example of `zenkumo-core`), with latency and rate limits, so it keeps working without secrets. Those numbers mean nothing.
 
 To run it yourself, with a bot and two channels of your own:
 
 ```sh
 cargo build --release --bin zenkumo
-ZENKUMO_DISCORD_TOKEN=… ZENKUMO_DISCORD_BENCH_CHANNEL=… ZENKUMO_DISCORD_BENCH_CHANNEL_2=… \
+ZENKUMO_DISCORD_TOKEN=… ZENKUMO_DISCORD_BENCH_CHANNEL=… ZENKUMO_DISCORD_BENCH_CHANNEL_2=… CHANNELS=4 \
   .github/scripts/bench-discord.sh target/release/zenkumo
 ```
 
@@ -98,6 +143,6 @@ or against the fakes:
 ```sh
 cargo build -p zenkumo-cli --bin zenkumo --features zenkumo-core/test-providers
 cargo build -p zenkumo-core --features test-providers --example fake-discord
-FAKE_DISCORD=target/debug/examples/fake-discord BIG_FILE=48M FILES=30 \
+FAKE_DISCORD=target/debug/examples/fake-discord BIG_FILE=48M FILES=30 CHANNELS=4 \
   .github/scripts/bench-discord.sh target/debug/zenkumo
 ```

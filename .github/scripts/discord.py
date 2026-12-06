@@ -9,6 +9,11 @@ bot itself posted.
                                       Chunk (an attachment not named
                                       zenkumo-...)
     discord.py pins CHANNEL           how many messages are pinned
+    discord.py server CHANNEL         the ID of the server CHANNEL is in
+    discord.py category SERVER NAME   the IDs of the text channels in the
+                                      category NAME, oldest first
+    discord.py drop SERVER NAME       delete the category NAME and its
+                                      channels, if it is there
 
 The bot token comes from ZENKUMO_DISCORD_TOKEN. ZENKUMO_DISCORD_API, when
 set, points it at a fake Discord instead.
@@ -112,8 +117,38 @@ def wait_day_old(channel):
         time.sleep(gap)
 
 
+def server(channel):
+    print(call("GET", f"/channels/{channel}")["guild_id"])
+
+
+def in_category(server, name):
+    """The category NAME's ID, or None, and its text channels' IDs."""
+    channels = call("GET", f"/guilds/{server}/channels")
+    category = next((c["id"] for c in channels if c["type"] == 4 and c["name"] == name), None)
+    texts = [c["id"] for c in channels if category and c["type"] == 0 and c.get("parent_id") == category]
+    return category, sorted(texts, key=int)
+
+
+def category(server, name):
+    for channel in in_category(server, name)[1]:
+        print(channel)
+
+
+def drop(server, name):
+    category, texts = in_category(server, name)
+    for channel in texts:
+        call("DELETE", f"/channels/{channel}")
+    if category:
+        call("DELETE", f"/channels/{category}")
+    print(f"deleted {len(texts)} channels")
+
+
 if __name__ == "__main__":
-    commands = {"clear": clear, "wait-day-old": wait_day_old, "count": count, "pins": pins}
-    if len(sys.argv) != 3 or sys.argv[1] not in commands:
+    commands = {"clear": clear, "wait-day-old": wait_day_old, "count": count, "pins": pins, "server": server}
+    commands_of_two = {"category": category, "drop": drop}
+    if len(sys.argv) == 3 and sys.argv[1] in commands:
+        commands[sys.argv[1]](sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] in commands_of_two:
+        commands_of_two[sys.argv[1]](sys.argv[2], sys.argv[3])
+    else:
         raise SystemExit(__doc__)
-    commands[sys.argv[1]](sys.argv[2])
