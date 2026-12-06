@@ -88,45 +88,46 @@ Each is one run, so differences of a few percent are noise.
 
 ### Before and after 1.7
 
-The same, on the real bot. The **Before** column is [`v1.6.0`](https://github.com/TVKain/zenkumo/commit/bb59b72), on one channel. The **After** column is [`15be8e9`](https://github.com/TVKain/zenkumo/commit/15be8e9), on a category of 4 channels: 1.7's rate-limit buckets (#280), kept download links (#284), a category of 4 channels (#285, #286) and Chunks sharing messages (#287).
+The same, on the real bot. **Before** is [`v1.6.0`](https://github.com/TVKain/zenkumo/commit/bb59b72), on one channel. **First cut** is [`15be8e9`](https://github.com/TVKain/zenkumo/commit/15be8e9), on a category of 4 channels: rate-limit buckets (#280), kept download links (#284), a category of channels (#285, #286) and Chunks sharing messages (#287). **After** adds the fixes for #295–#297, also on 4 channels: one posting queue per Storage Account, writes sharing an Owner Marker check, and the marker kept while its pin is unchanged.
 
-| | Before | After |
-|---|---:|---:|
-| Put, large file | 5.99 MiB/s | 9.26 MiB/s |
-| Get, large file | 7.17 MiB/s | 14.81 MiB/s |
-| Get, time to first byte | 928 ms | 594 ms |
-| Rename during the upload | 2 ms | 2 ms |
-| Folder listing during the upload | 1 ms | 1 ms |
-| Small download during the upload | 2881 ms | 200 ms |
-| Delete large file, until the Instance answers | 0.00 s | 0.00 s |
-| Delete large file, until its Chunks are gone | 36.13 s | 15.74 s |
-| Put, large file, Replication Factor 2 | 4.85 MiB/s | 9.51 MiB/s |
-| Get, large file, Replication Factor 2 | 6.60 MiB/s | 14.20 MiB/s |
-| Put, 200 small files one after another | 213.75 s | 177.13 s |
-| Put, 200 small files eight at a time | | 172.11 s |
-| Messages for 200 small files eight at a time | | 200 |
-| Catalog Snapshot, 200 files | 3.41 s | 2.84 s |
-| Restore, 200 files | 8.20 s | 7.47 s |
-| Pins left in the channel | 2 | 2 |
-| Requests rate limited (429) | 5 | 75 |
-| Waited for rate limits | 100.4 s | 1194.0 s |
+| | Before | First cut | After |
+|---|---:|---:|---:|
+| Put, large file | 5.99 MiB/s | 9.26 MiB/s | 19.39 MiB/s |
+| Get, large file | 7.17 MiB/s | 14.81 MiB/s | 19.77 MiB/s |
+| Get, time to first byte | 928 ms | 594 ms | 336 ms |
+| Rename during the upload | 2 ms | 2 ms | 2 ms |
+| Folder listing during the upload | 1 ms | 1 ms | 1 ms |
+| Small download during the upload | 2881 ms | 200 ms | 64 ms |
+| Messages for the large file's Chunks | | | 16 |
+| Delete large file, until the Instance answers | 0.00 s | 0.00 s | 0.00 s |
+| Delete large file, until its Chunks are gone | 36.13 s | 15.74 s | 6.60 s |
+| Put, large file, Replication Factor 2 | 4.85 MiB/s | 9.51 MiB/s | 13.77 MiB/s |
+| Get, large file, Replication Factor 2 | 6.60 MiB/s | 14.20 MiB/s | 12.76 MiB/s |
+| Put, 200 small files one after another | 213.75 s | 177.13 s | 176.54 s |
+| Put, 200 small files eight at a time | | 172.11 s | 75.38 s |
+| Messages for 200 small files eight at a time | | 200 | 98 |
+| Catalog Snapshot, 200 files | 3.41 s | 2.84 s | 2.82 s |
+| Restore, 200 files | 8.20 s | 7.47 s | 11.61 s |
+| Pins left in the channel | 2 | 2 | 2 |
+| Requests rate limited (429) | 5 | 75 | 1 |
+| Waited for rate limits | 100.4 s | 1194.0 s | 103.2 s |
 
 Against the targets of #288:
 
 | Measure | Target | After | |
 |---|---|---:|---|
-| Small download during the upload | ≤ 2.5 s | 0.2 s | met |
-| Get, large file | ≥ 10 MiB/s | 14.81 MiB/s | met |
-| Put, large file, 4 channels | ≥ 12 MiB/s | 9.26 MiB/s | missed: #295 |
-| Put, 200 small files | ≤ 60 s | 177.13 s | missed: #296 |
-| Waited for rate limits | ≤ 45 s | 1194.0 s | missed: #297 |
+| Small download during the upload | ≤ 2.5 s | 0.06 s | met |
+| Get, large file | ≥ 10 MiB/s | 19.77 MiB/s | met |
+| Put, large file, 4 channels | ≥ 12 MiB/s | 19.39 MiB/s | met |
+| Put, 200 small files eight at a time | ≤ 60 s | 75.38 s | missed |
+| Waited for rate limits | ≤ 45 s | 103.2 s | missed |
 
 What it shows:
 
-- **A read no longer waits behind uploads.** A small download during a large upload takes 0.2 s, not 2.9 s, and a large get is twice as fast.
-- **Four channels post only about 1.3 times as fast as one.** On four, the large file's 32 Chunks took 27.6 s and the 200 small files 177 s, about 1.15 messages a second either way; on one channel it was 0.75 and 0.94. Something wider than a channel limits the bot's posts.
-- **Eight small files at a time shared no message.** Eight uploads over four channels are two a channel, and a channel posts two at once, so none waited to share.
-- **Waiting for rate limits is summed over every upload waiting at once**, so it can exceed the run's length. It went up with more uploads in flight.
+- **The limit was the Owner Marker check, not posting.** Every Chunk listed the home channel's pins and downloaded the marker before it went up, and Discord answers a channel's pins about once a second: the first cut put about a Chunk a second however its posts were packed, with 91 requests rate limited. Writes waiting together now share one check, and the marker is downloaded only when its pin changes. Rate limiting fell to one request.
+- **Posting more at once does not help.** Four posts at once per Storage Account instead of two put the 200 small files in 74 s in 145 messages, against 75 s in 98, and halved the Replication Factor 2 put. Small files are held by something per file other than posting.
+- **A small file one after another still takes about 0.9 s**: a pins listing, a post, and its round trips.
+- **Waiting for rate limits is summed over every request waiting at once**, so it can exceed the run's length. Faster puts meet the buckets Discord reports more often.
 
 CI runs it small against two fake Discords (the `fake-discord` example of `zenkumo-core`), with latency and rate limits, so it keeps working without secrets. Those numbers mean nothing.
 
