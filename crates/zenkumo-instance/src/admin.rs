@@ -10,10 +10,10 @@
 use crate::api::RefusalKind;
 use serde::{Deserialize, Serialize};
 use zenkumo_core::{
-    Drive, Error, Login, NewStorageAccount, Prepared, PurgeInProgress, PurgeReport, Removal,
-    RemovalInProgress, RemovalReport, RepairInProgress, RepairReport, ReplicationFactor,
-    ScrubInProgress, ScrubReport, StorageAccountEdit, StorageAccountState, Takeover, UpkeepTurn,
-    UpkeepTurnDone,
+    Drive, Error, Login, MoveInProgress, MoveReport, NewStorageAccount, Prepared, PurgeInProgress,
+    PurgeReport, Removal, RemovalInProgress, RemovalReport, RepairInProgress, RepairReport,
+    ReplicationFactor, ScrubInProgress, ScrubReport, StorageAccountEdit, StorageAccountState,
+    Takeover, UpkeepTurn, UpkeepTurnDone,
 };
 
 /// An administration command.
@@ -68,6 +68,16 @@ pub enum Admin {
     Repair,
     /// Carries on the Purges asked for when accounts were taken over.
     Purge,
+    /// Has a Discord Storage Account use `channels` channels. Fewer leaves
+    /// the rest to be retired by a [`Admin::Move`], which upkeep also
+    /// carries on (#286).
+    SetChannels {
+        name: String,
+        channels: u32,
+    },
+    /// Moves the Chunks off channels being retired, a Chunk at a time,
+    /// then deletes them.
+    Move,
 }
 
 /// What an edit does to a Storage Account's Capacity Cap.
@@ -115,6 +125,10 @@ pub enum Done {
     Purged {
         report: Option<PurgeReport>,
     },
+    /// `None`: no channels were being retired.
+    Moved {
+        report: Option<MoveReport>,
+    },
 }
 
 /// A Storage Account as `zenkumo account ls` shows it.
@@ -134,6 +148,9 @@ pub struct Account {
     /// Where a folder account keeps its Replicas, on the Instance's machine.
     #[serde(default)]
     pub folder: Option<std::path::PathBuf>,
+    /// A Discord account's channels in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>,
 }
 
 /// Why an administration command failed. Whoever asked says what the user
@@ -210,6 +227,7 @@ pub enum Job {
         removal: RemovalInProgress,
     },
     Purge(PurgeInProgress),
+    Move(MoveInProgress),
 }
 
 impl Job {
@@ -217,7 +235,11 @@ impl Job {
     /// worth taking a little later.
     #[must_use]
     pub fn waits(&self) -> bool {
-        matches!(self, Job::Remove { removal, .. } if removal.waits_for_uploads())
+        match self {
+            Job::Remove { removal, .. } => removal.waits_for_uploads(),
+            Job::Move(moving) => moving.waits_for_uploads(),
+            _ => false,
+        }
     }
 
     /// What it is, and how far it has got.
@@ -238,6 +260,13 @@ impl Job {
                 },
                 purge.progress(),
             ),
+            Job::Move(moving) => (
+                crate::UpkeepJob::Move {
+                    account: moving.account().to_owned(),
+                    channels: moving.channels(),
+                },
+                moving.progress(),
+            ),
         };
         crate::Upkeep { job, progress }
     }
@@ -250,7 +279,11 @@ impl Admin {
     pub fn runs_in_steps(&self) -> bool {
         matches!(
             self,
-            Admin::Scrub | Admin::Repair | Admin::Purge | Admin::RemoveAccount { force: false, .. }
+            Admin::Scrub
+                | Admin::Repair
+                | Admin::Purge
+                | Admin::Move
+                | Admin::RemoveAccount { force: false, .. }
         )
     }
 }
@@ -270,6 +303,7 @@ pub fn prepare(drive: &mut Drive, mut job: Job) -> Result<Next, Failed> {
         Job::Repair(repair) => drive.prepare_repair_step(repair)?,
         Job::Remove { removal, .. } => drive.prepare_drain_step(removal)?,
         Job::Purge(purge) => drive.prepare_purge_step(purge)?,
+        Job::Move(moving) => drive.prepare_move_step(moving)?,
     };
     Ok(match prepared {
         Prepared::Done(more) => Next::Step(next_or_finish(drive, job, more)?),
@@ -285,6 +319,7 @@ pub fn record(drive: &mut Drive, mut job: Job, done: UpkeepTurnDone) -> Result<S
         Job::Repair(repair) => drive.record_repair_step(repair, done)?,
         Job::Remove { removal, .. } => drive.record_drain_step(removal, done)?,
         Job::Purge(purge) => drive.record_purge_step(purge, done)?,
+        Job::Move(moving) => drive.record_move_step(moving, done)?,
     };
     next_or_finish(drive, job, more)
 }
@@ -306,6 +341,9 @@ fn next_or_finish(drive: &mut Drive, job: Job, more: bool) -> Result<Step, Faile
         },
         Job::Purge(purge) => Done::Purged {
             report: Some(drive.finish_purge(purge)),
+        },
+        Job::Move(moving) => Done::Moved {
+            report: Some(drive.finish_move(moving)),
         },
     }))
 }
@@ -334,6 +372,26 @@ fn add_account(
     };
     drive.add_storage_account(account, rule)?;
     Ok(Done::Changed)
+}
+
+/// The Storage Accounts as `zenkumo account ls` shows them.
+fn accounts(drive: &Drive) -> Result<Vec<Account>, Failed> {
+    Ok(drive
+        .storage_accounts()?
+        .into_iter()
+        .map(|a| Account {
+            name: a.name,
+            provider: a.provider.to_owned(),
+            state: a.state,
+            used_bytes: a.used_bytes,
+            replicas: a.replicas,
+            capacity_cap: a.capacity_cap,
+            reserve: a.reserve,
+            room: a.room,
+            folder: a.folder,
+            channels: a.channels,
+        })
+        .collect())
 }
 
 /// Begins `admin` on `drive`: a quick command is done in this one turn.
@@ -371,21 +429,7 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
             purge,
         } => add_account(drive, name, login, cap, reserve, take_over, purge)?,
         Admin::Accounts => Done::Accounts {
-            accounts: drive
-                .storage_accounts()?
-                .into_iter()
-                .map(|a| Account {
-                    name: a.name,
-                    provider: a.provider.to_owned(),
-                    state: a.state,
-                    used_bytes: a.used_bytes,
-                    replicas: a.replicas,
-                    capacity_cap: a.capacity_cap,
-                    reserve: a.reserve,
-                    room: a.room,
-                    folder: a.folder,
-                })
-                .collect(),
+            accounts: accounts(drive)?,
         },
         Admin::EditAccount {
             name,
@@ -434,5 +478,18 @@ pub fn start(drive: &mut Drive, admin: Admin) -> Result<Step, Failed> {
             Some(purge) => return Ok(Step::More(Job::Purge(purge))),
             None => Done::Purged { report: None },
         },
+        Admin::SetChannels { name, channels } => {
+            drive.set_channels(&name, channels)?;
+            Done::Changed
+        }
+        Admin::Move => return begin_move(drive),
     }))
+}
+
+/// The Move of Chunks off channels being retired, if any is due.
+fn begin_move(drive: &mut Drive) -> Result<Step, Failed> {
+    Ok(match drive.begin_move()? {
+        Some(moving) => Step::More(Job::Move(moving)),
+        None => Step::Done(Done::Moved { report: None }),
+    })
 }

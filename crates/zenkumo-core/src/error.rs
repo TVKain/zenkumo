@@ -106,6 +106,17 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
+    #[error("a Discord Storage Account has 1 to {max} channels, not {channels}")]
+    InvalidChannelCount { channels: u32, max: u32 },
+    #[error(
+        "moving Chunks off the channels being retired from Storage Account {name} stopped after {moved}; it carries on as upkeep"
+    )]
+    MoveInterrupted {
+        name: String,
+        moved: u64,
+        #[source]
+        source: Box<Error>,
+    },
     #[error(
         "removing Storage Account {name} without Draining it would destroy the last Replica of {files} file(s); Drain it, delete those files first, or mark it Lost if it is gone for good"
     )]

@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use super::accounts::Ownership;
+use super::accounts::{Ownership, StorageAccount};
 use super::purge::{PurgeTurn, PurgeTurnDone};
 use super::reach::{Hold, Placed, Placing, Sources};
 use super::{
@@ -20,7 +20,7 @@ use super::{
     RepairReport, ReplicaRead, ScrubReport, Shortfall,
 };
 use crate::catalog::{HeldReplica, ReplicaRef};
-use crate::provider::ProviderError;
+use crate::provider::{Locator, Login, ProviderError};
 use crate::{Error, Result, owner_marker, snapshot};
 
 /// The Storage Accounts being Drained, which take no new Replicas.
@@ -184,12 +184,53 @@ enum Work {
     },
     /// Delete what a Purge picked, and list the next blobs.
     Purge(PurgeTurn),
+    /// Read a Chunk and upload it again to the same account, off a
+    /// channel being retired.
+    Move {
+        chunk_id: String,
+        account: Arc<StorageAccount>,
+        sources: Sources,
+        hold: Hold,
+    },
+    /// Delete the channels being retired.
+    Retire { account: Arc<StorageAccount> },
 }
 
 impl UpkeepTurn {
     pub(super) fn purge(turn: PurgeTurn) -> UpkeepTurn {
         UpkeepTurn(Box::new(Work::Purge(turn)))
     }
+
+    pub(super) fn moving(
+        chunk_id: String,
+        account: Arc<StorageAccount>,
+        sources: Sources,
+        hold: Hold,
+    ) -> UpkeepTurn {
+        UpkeepTurn(Box::new(Work::Move {
+            chunk_id,
+            account,
+            sources,
+            hold,
+        }))
+    }
+
+    pub(super) fn retiring(account: Arc<StorageAccount>) -> UpkeepTurn {
+        UpkeepTurn(Box::new(Work::Retire { account }))
+    }
+}
+
+/// What a move's turn did: where the Chunk went, or why it did not.
+pub(super) enum MoveTurnDone {
+    Moved {
+        chunk_id: String,
+        moved: std::result::Result<Locator, ChunkFailure>,
+        /// Kept until recorded, so a blob of the Chunk's turned garbage
+        /// meanwhile is not deleted before it is pointed at the new one.
+        hold: Hold,
+    },
+    /// The login without the channels, once they are deleted.
+    Retired(std::result::Result<Login, ProviderError>),
 }
 
 impl UpkeepTurnDone {
@@ -197,6 +238,14 @@ impl UpkeepTurnDone {
     pub(super) fn purged(self) -> Option<PurgeTurnDone> {
         match self.0 {
             Done::Purged(done) => Some(done),
+            _ => None,
+        }
+    }
+
+    /// What a move's turn did; `None` for another's turn.
+    pub(super) fn moved(self) -> Option<MoveTurnDone> {
+        match self.0 {
+            Done::Moved(done) => Some(done),
             _ => None,
         }
     }
@@ -218,6 +267,7 @@ enum Done {
         drained: Option<HeldReplica>,
     },
     Purged(PurgeTurnDone),
+    Moved(MoveTurnDone),
 }
 
 /// What checking one Replica found.
@@ -277,6 +327,34 @@ impl UpkeepTurn {
                 }
             }
             Work::Purge(turn) => Done::Purged(turn.run()),
+            Work::Move {
+                chunk_id,
+                account,
+                sources,
+                hold,
+            } => {
+                let moved = sources.read().and_then(|FetchedChunk { blob, .. }| {
+                    let unavailable = ChunkFailure::Unavailable;
+                    match account
+                        .provider()
+                        .and_then(|p| p.put_blob(&chunk_id, &blob))
+                    {
+                        Ok(Some(at)) => Ok(at),
+                        Ok(None) => Err(unavailable(ProviderError::Unavailable(
+                            "the Provider did not say where it put the Chunk".into(),
+                        ))),
+                        Err(e) => Err(unavailable(e)),
+                    }
+                });
+                Done::Moved(MoveTurnDone::Moved {
+                    chunk_id,
+                    moved,
+                    hold,
+                })
+            }
+            Work::Retire { account } => Done::Moved(MoveTurnDone::Retired(
+                account.login().clone().retire_channels(),
+            )),
         })
     }
 }
@@ -696,7 +774,7 @@ impl Drive {
     }
 
     /// Whether a blob is being written to the account, without the Drive.
-    fn uploading_to(&self, account_id: i64) -> Result<bool> {
+    pub(super) fn uploading_to(&self, account_id: i64) -> Result<bool> {
         Ok(self
             .catalog
             .garbage()?

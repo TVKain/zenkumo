@@ -108,7 +108,16 @@ pub struct DiscordCategory {
     pub server: String,
     /// The category's ID.
     pub id: String,
+    /// The channels being retired, as the count was lowered: they take no
+    /// new blobs, and are deleted once the drive's Chunks are moved off
+    /// them (#286).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaving: Vec<String>,
 }
+
+/// The most channels a Discord server holds, so the most an account may
+/// have.
+pub const DISCORD_MAX_CHANNELS: u32 = 500;
 
 /// Channels a new Discord Storage Account is given unless told otherwise.
 pub const DISCORD_CHANNELS: u32 = 4;
@@ -211,6 +220,92 @@ impl Login {
         }
     }
 
+    /// Where a Discord account's API is.
+    fn discord_api(&self) -> &str {
+        #[cfg(feature = "test-providers")]
+        if let Login::Discord { api: Some(api), .. } | Login::DiscordServer { api: Some(api), .. } =
+            self
+        {
+            return api;
+        }
+        discord::API
+    }
+
+    /// The category of a Discord account that has one.
+    #[must_use]
+    pub fn discord_category(&self) -> Option<&DiscordCategory> {
+        match self {
+            Login::Discord { category, .. } => category.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether a blob at `at` is on a channel being retired.
+    pub(crate) fn retiring(&self, at: Option<&Locator>) -> bool {
+        let (Some(category), Some(at)) = (self.discord_category(), at) else {
+            return false;
+        };
+        at.0.split_once('/')
+            .is_some_and(|(channel, _)| category.leaving.iter().any(|l| l == channel))
+    }
+
+    /// This Discord account's login with `channels` channels in use: more
+    /// are made, private as the first, or the newest but home are marked
+    /// leaving, to be retired as upkeep. Only an account with a category
+    /// has a count to change.
+    pub(crate) fn with_channels(self, channels: u32) -> Result<Login, ProviderError> {
+        let api = self.discord_api().to_owned();
+        let Login::Discord {
+            token,
+            channel,
+            category: Some(category),
+            #[cfg(feature = "test-providers")]
+                api: at,
+        } = self
+        else {
+            return Err(ProviderError::Unavailable(
+                "only a Discord account on a category of channels has a channel count".into(),
+            ));
+        };
+        let leaving = discord::resize(&api, &token.0, &channel, &category, channels)?;
+        Ok(Login::Discord {
+            token,
+            channel,
+            category: Some(DiscordCategory {
+                leaving,
+                ..category
+            }),
+            #[cfg(feature = "test-providers")]
+            api: at,
+        })
+    }
+
+    /// Deletes the channels being retired, with whatever is left on them;
+    /// returns the login without them.
+    pub(crate) fn retire_channels(self) -> Result<Login, ProviderError> {
+        let api = self.discord_api().to_owned();
+        match self {
+            Login::Discord {
+                token,
+                channel,
+                category: Some(mut category),
+                #[cfg(feature = "test-providers")]
+                    api: at,
+            } => {
+                discord::delete_channels(&api, &token.0, &category.leaving)?;
+                category.leaving.clear();
+                Ok(Login::Discord {
+                    token,
+                    channel,
+                    category: Some(category),
+                    #[cfg(feature = "test-providers")]
+                    api: at,
+                })
+            }
+            login => Ok(login),
+        }
+    }
+
     /// The login to store for an account named `name`: relative paths made
     /// absolute, so it keeps working from any working directory, and a
     /// Discord category found, or made if `mode` allows.
@@ -240,6 +335,7 @@ impl Login {
                     category: Some(DiscordCategory {
                         server,
                         id: category,
+                        leaving: Vec::new(),
                     }),
                     #[cfg(feature = "test-providers")]
                     api,
@@ -343,6 +439,11 @@ pub trait Provider: Send + Sync {
     /// How many blobs may be uploaded to the account at once.
     fn uploads_at_once(&self) -> usize {
         2
+    }
+    /// How many channels new blobs spread over, for a Discord account with
+    /// a category; `None` for any other.
+    fn channel_count(&self) -> Option<u32> {
+        None
     }
     /// The blobs on the account named as Zenkumo names them, but for the
     /// Owner Marker and the Catalog Snapshot index, a page at a time (#265):

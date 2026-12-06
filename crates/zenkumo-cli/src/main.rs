@@ -354,6 +354,15 @@ enum AccountCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Set how many channels a Discord Storage Account spreads its
+    /// Chunks over, 1 to 500, a server's most. More are made at once;
+    /// with fewer, the Chunks on the newest channels are moved onto the
+    /// rest, then those channels are deleted. The home channel stays.
+    Channels {
+        name: String,
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=i64::from(zenkumo_core::DISCORD_MAX_CHANNELS)))]
+        channels: u32,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1130,6 +1139,10 @@ fn admin_request(command: &Command) -> Result<Option<Admin>> {
             }
             Admin::MarkLost { name: name.clone() }
         }
+        Command::Account(AccountCommand::Channels { name, channels }) => Admin::SetChannels {
+            name: name.clone(),
+            channels: *channels,
+        },
         Command::Scrub => Admin::Scrub,
         Command::Repair => Admin::Repair,
         _ => return Ok(None),
@@ -1165,6 +1178,12 @@ fn administer(
             }
         )
     };
+    // Fewer channels: the Chunks on the rest are moved now, as the user
+    // waits, rather than as upkeep later.
+    if let Admin::SetChannels { .. } = request {
+        run(request).map_err(refused)?;
+        return run(&Admin::Move).map_err(refused);
+    }
     let Admin::AddAccount {
         take_over: true,
         purge,
@@ -1240,11 +1259,15 @@ fn print_done(done: Done) -> Result<()> {
                     StorageAccountState::Lost => "lost",
                 };
                 let room = a.room.map_or_else(|| "unlimited".into(), human_size);
+                let provider = match a.channels {
+                    Some(1) => format!("{} (1 channel)", a.provider),
+                    Some(n) => format!("{} ({n} channels)", a.provider),
+                    None => a.provider.clone(),
+                };
                 writeln!(
                     out,
-                    "{}\t{}\t{state}\t{}\t{room}\t{}\t{}",
+                    "{}\t{provider}\t{state}\t{}\t{room}\t{}\t{}",
                     a.name,
-                    a.provider,
                     human_size(a.used_bytes),
                     human_size(a.reserve),
                     a.replicas
@@ -1290,6 +1313,13 @@ fn print_done(done: Done) -> Result<()> {
             ),
             None => println!("No Purge is waiting."),
         },
+        Done::Moved { report } => match report {
+            Some(report) if report.channels > 0 => println!(
+                "Moved {} Chunk(s) of {} and deleted {} channel(s).",
+                report.moved, report.account, report.channels
+            ),
+            Some(_) | None => println!("Channels set."),
+        },
         Done::Repaired { report } => {
             println!(
                 "Added {} Replica(s), removed {}.",
@@ -1331,6 +1361,10 @@ fn print_status(status: &Status) {
             UpkeepJob::Scrub => ("Scrub".to_owned(), "Chunks checked"),
             UpkeepJob::Repair => ("Repair".to_owned(), "Chunks repaired"),
             UpkeepJob::Drain { account } => (format!("Drain of {account}"), "Replicas moved"),
+            UpkeepJob::Move { account, channels } => (
+                format!("Moving Chunks off {channels} channel(s) of {account}"),
+                "Chunks moved",
+            ),
             UpkeepJob::Purge { account } => {
                 println!(
                     "Running: Purge of {account}, {} blobs deleted",

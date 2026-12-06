@@ -142,6 +142,9 @@ pub struct StorageAccountInfo {
     pub room: Option<u64>,
     /// Where a local-dir account keeps its Replicas.
     pub folder: Option<std::path::PathBuf>,
+    /// A Discord account's channels in use, not counting those being
+    /// retired; `None` for other providers.
+    pub channels: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -185,6 +188,10 @@ impl StorageAccount {
     /// Which Provider this account is on, such as `local-dir`.
     pub(super) fn provider_id(&self) -> &'static str {
         self.settings.login.provider()
+    }
+
+    pub(super) fn login(&self) -> &Login {
+        &self.settings.login
     }
 
     pub(super) fn provider(&self) -> Result<&dyn Provider, ProviderError> {
@@ -450,6 +457,7 @@ impl Drive {
                     reserve: a.reserve().unwrap_or(a.settings.reserve),
                     room,
                     folder: a.folder(),
+                    channels: a.provider.as_ref().ok().and_then(|p| p.channel_count()),
                 })
             })
             .collect()
@@ -497,6 +505,23 @@ impl Drive {
         if let Some(provider) = provider {
             account.provider = Ok(Arc::from(provider));
         }
+        self.snapshot_after_change();
+        Ok(())
+    }
+
+    /// Stores `login` as the login of the account at `index`, and reaches
+    /// it with that from now on.
+    pub(super) fn relogin(&mut self, index: usize, login: Login) -> Result<()> {
+        let provider = connect(&login, Connect::ExistingOnly)?;
+        let account = Arc::make_mut(&mut self.accounts[index]);
+        account.settings.login = login;
+        self.catalog.update_storage_account(&record(
+            account.id,
+            &account.uid,
+            &account.settings,
+            &self.key,
+        ))?;
+        account.provider = Ok(Arc::from(provider));
         self.snapshot_after_change();
         Ok(())
     }

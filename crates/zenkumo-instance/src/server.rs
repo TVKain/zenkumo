@@ -341,6 +341,16 @@ async fn look_after(instance: Arc<Instance>, scrub_every: Duration, check_every:
                 _ => {}
             }
         }
+        if let Some(true) = with_unlocked(&instance, |drive| drive.move_pending()).await {
+            match in_steps(&instance, Admin::Move).await {
+                Some(Ok(Done::Moved { report: Some(r) })) if r.channels > 0 => eprintln!(
+                    "zenkumo: moved {} Chunk(s) of {} and deleted {} channel(s)",
+                    r.moved, r.account, r.channels
+                ),
+                Some(Err(e)) => eprintln!("zenkumo: warning: Move failed: {e}"),
+                _ => {}
+            }
+        }
     }
 }
 

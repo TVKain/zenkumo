@@ -689,3 +689,122 @@ fn force_removing_a_category_account_deletes_its_messages_but_not_its_channels()
     assert_eq!(chunk_messages(&discord), 0);
     assert_eq!(discord.channels_in("d").len(), 4);
 }
+
+/// The channels in `d` holding a Chunk.
+fn channels_used(discord: &FakeDiscord) -> Vec<String> {
+    let mut used: Vec<_> = discord
+        .messages()
+        .into_iter()
+        .filter(holds_a_chunk)
+        .map(|m| m.channel)
+        .collect();
+    used.sort();
+    used.dedup();
+    used
+}
+
+/// Moves every Chunk off the channels being retired, as upkeep does.
+fn move_all(f: &mut Fixture) -> Option<zenkumo_core::MoveReport> {
+    let mut moving = f.drive.begin_move().unwrap()?;
+    while f.drive.move_step(&mut moving).unwrap() {}
+    Some(f.drive.finish_move(moving))
+}
+
+#[test]
+fn raising_the_channels_makes_more_and_chunks_spread_over_them() {
+    let (mut f, discord) = with_discord_server(1);
+
+    f.drive.set_channels("d", 3).unwrap();
+    f.drive.put("/big", &common::content(8)[..]).unwrap();
+
+    let names: Vec<_> = discord
+        .channels_in("d")
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["zenkumo-1", "zenkumo-2", "zenkumo-3"]);
+    assert_eq!(channels_used(&discord).len(), 3);
+    assert!(!f.drive.move_pending());
+}
+
+#[test]
+fn lowering_the_channels_moves_every_chunk_home_then_deletes_the_rest() {
+    let (mut f, discord) = with_discord_server(3);
+    let (big, small) = (common::content(8), b"small".to_vec());
+    f.drive.put("/big", &big[..]).unwrap();
+    f.drive.put("/small", &small[..]).unwrap();
+    f.drive.snapshot().unwrap();
+    assert_eq!(channels_used(&discord).len(), 3);
+    let home = discord.channels_in("d")[0].id.clone();
+
+    f.drive.set_channels("d", 1).unwrap();
+    // Channels being retired take no new Chunks.
+    let before = discord.messages().len();
+    f.drive.put("/later", &common::content(4)[..]).unwrap();
+    assert!(
+        discord.messages()[before..]
+            .iter()
+            .filter(|m| holds_a_chunk(m))
+            .all(|m| m.channel == home)
+    );
+    assert!(f.drive.move_pending());
+    let report = move_all(&mut f).unwrap();
+
+    assert_eq!(report.channels, 2);
+    assert_eq!(report.moved, 6, "{report:?}");
+    let left = discord.channels_in("d");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, home);
+    assert_eq!(channels_used(&discord), [home]);
+    assert_eq!(get(&f, "/big"), big);
+    assert_eq!(get(&f, "/small"), small);
+    assert_eq!(get(&f, "/later"), common::content(4));
+    assert!(!f.drive.move_pending());
+    assert!(move_all(&mut f).is_none());
+}
+
+#[test]
+fn a_move_cut_short_carries_on_where_it_was() {
+    let (mut f, discord) = with_discord_server(3);
+    let big = common::content(8);
+    f.drive.put("/big", &big[..]).unwrap();
+    let home = discord.channels_in("d")[0].id.clone();
+    let off_home = discord
+        .messages()
+        .iter()
+        .filter(|m| holds_a_chunk(m) && m.channel != home)
+        .count() as u64;
+    f.drive.set_channels("d", 1).unwrap();
+    let mut moving = f.drive.begin_move().unwrap().unwrap();
+    f.drive.move_step(&mut moving).unwrap();
+    f.drive.move_step(&mut moving).unwrap();
+    drop(moving);
+
+    let report = move_all(&mut f).unwrap();
+
+    assert_eq!(report.moved, off_home - 2, "{report:?}");
+    assert_eq!(discord.channels_in("d").len(), 1);
+    assert_eq!(get(&f, "/big"), big);
+}
+
+#[test]
+fn raising_the_channels_again_takes_back_those_being_retired() {
+    let (mut f, discord) = with_discord_server(3);
+    let before = discord.channels_in("d");
+    f.drive.set_channels("d", 1).unwrap();
+
+    f.drive.set_channels("d", 3).unwrap();
+
+    assert!(!f.drive.move_pending());
+    assert_eq!(discord.channels_in("d"), before);
+}
+
+#[test]
+fn a_discord_account_has_1_to_500_channels() {
+    let (mut f, _discord) = with_discord_server(1);
+
+    for wrong in [0, 501] {
+        let message = f.drive.set_channels("d", wrong).unwrap_err().to_string();
+        assert!(message.contains("1 to 500"), "{message}");
+    }
+}

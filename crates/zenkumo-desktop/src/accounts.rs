@@ -1,7 +1,7 @@
 //! The Storage Accounts screen's work: list, add, edit and remove them on
 //! the Instance.
 
-use zenkumo_core::{BotToken, DISCORD_CHANNELS, Login, parse_size};
+use zenkumo_core::{BotToken, DISCORD_CHANNELS, DISCORD_MAX_CHANNELS, Login, parse_size};
 use zenkumo_instance::admin::{Account, Admin, CapEdit, Done};
 use zenkumo_instance::{Client, ClientError, RefusalKind};
 
@@ -43,6 +43,8 @@ pub enum Field {
     BotToken,
     Server,
     Channel,
+    /// How many channels a Discord account spreads its Chunks over.
+    Channels,
     Cap,
 }
 
@@ -145,6 +147,9 @@ pub struct AccountForm {
     pub server: String,
     /// One channel made by hand, instead of a server.
     pub channel: String,
+    /// How many channels the bot makes, or the account has: empty for the
+    /// usual number when adding, or to keep them when editing.
+    pub channels: String,
     /// Empty for no Capacity Cap.
     pub cap: String,
 }
@@ -158,16 +163,18 @@ impl AccountForm {
             provider: Provider::of(account).unwrap_or_default(),
             name: account.name.clone(),
             cap: account.capacity_cap.map_or_default(exact_size),
+            channels: account.channels.map_or_default(|n| n.to_string()),
             ..AccountForm::default()
         }
     }
 
     /// The Add or Edit form's fields, in order.
-    pub const FIELDS: [Field; 5] = [
+    pub const FIELDS: [Field; 6] = [
         Field::Name,
         Field::BotToken,
         Field::Server,
         Field::Channel,
+        Field::Channels,
         Field::Cap,
     ];
 
@@ -178,6 +185,7 @@ impl AccountForm {
         let wrong = match field {
             Field::Name => self.name().err(),
             Field::Cap => self.cap().err(),
+            Field::Channels => self.channels().err(),
             Field::BotToken | Field::Server | Field::Channel => self.login().err(),
         };
         wrong.filter(|e| e.field == Some(field)).map(|e| e.message)
@@ -196,6 +204,23 @@ impl AccountForm {
 
     fn cap(&self) -> Result<Option<u64>, FormError> {
         size_or_empty(&self.cap, Field::Cap)
+    }
+
+    /// The channels asked for; `None` if left empty, or not Discord.
+    fn channels(&self) -> Result<Option<u32>, FormError> {
+        let text = self.channels.trim();
+        if self.provider != Provider::Discord || text.is_empty() {
+            return Ok(None);
+        }
+        match text.parse::<u32>() {
+            Ok(n) if (1..=DISCORD_MAX_CHANNELS).contains(&n) => Ok(Some(n)),
+            _ => Err(FormError::on(
+                Field::Channels,
+                format!(
+                    "1 to {DISCORD_MAX_CHANNELS}: a Discord server holds at most {DISCORD_MAX_CHANNELS} channels"
+                ),
+            )),
+        }
     }
 
     /// The login the form gives; `None` if every login field is empty,
@@ -241,7 +266,7 @@ impl AccountForm {
             (false, true) => Ok(Some(Login::discord_server(
                 token,
                 server.to_owned(),
-                DISCORD_CHANNELS,
+                self.channels()?.unwrap_or(DISCORD_CHANNELS),
             ))),
             (true, false) => Ok(Some(Login::discord(token, channel.to_owned()))),
         }
@@ -318,22 +343,44 @@ pub fn add(client: &Client, form: &AccountForm, take_over: TakeOver) -> Result<(
 
 /// Changes Storage Account `current` to what the form says. An empty login
 /// keeps the one it has; an empty Capacity Cap removes it. The Reserve is
-/// kept.
+/// kept. Returns whether its channels were set: with fewer, Chunks are to
+/// be moved off the rest, with [`move_chunks`].
 ///
 /// # Errors
 ///
 /// What is wrong, next to its field, or what the Instance refused.
-pub fn edit(client: &Client, current: &str, form: &AccountForm) -> Result<(), FormError> {
+pub fn edit(client: &Client, current: &str, form: &AccountForm) -> Result<bool, FormError> {
     let name = form.name()?;
+    let channels = form.channels()?;
     let admin = Admin::EditAccount {
-        new_name: (name != current).then_some(name),
+        new_name: (name != current).then(|| name.clone()),
         login: form.login()?,
         cap: form.cap()?.map_or(CapEdit::Remove, CapEdit::Set),
         reserve: None,
         name: current.to_owned(),
     };
     client.admin(&admin)?;
-    Ok(())
+    let Some(channels) = channels else {
+        return Ok(false);
+    };
+    client
+        .admin(&Admin::SetChannels { name, channels })
+        .map_err(|e| FormError {
+            field: Some(Field::Channels),
+            ..FormError::from(e)
+        })?;
+    Ok(true)
+}
+
+/// Moves the Chunks off the channels Discord accounts stop using, then
+/// deletes those channels. The Instance answers once it is done; it goes
+/// on there if the app is closed meanwhile.
+///
+/// # Errors
+///
+/// When the Instance cannot be reached, or the Move failed.
+pub fn move_chunks(client: &Client) -> Result<(), ClientError> {
+    client.admin(&Admin::Move).map(|_| ())
 }
 
 /// Drains Storage Account `name`, then removes it.
