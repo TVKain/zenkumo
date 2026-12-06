@@ -11,7 +11,7 @@
 //! so Puts run side by side keep within a Capacity Cap.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::accounts::{LiveRoom, StorageAccount};
 use super::pinned::Pins;
@@ -46,9 +46,13 @@ impl Drop for Hold {
     }
 }
 
+/// Blobs uploaded to one Storage Account at once, by every Put, Repair
+/// and Drain on the Instance (#262): Discord limits posts per channel.
+pub const UPLOADS_PER_ACCOUNT: usize = 2;
+
 /// The uploads under way to each Storage Account, by its ID.
 #[derive(Clone, Default)]
-pub(super) struct InFlight(Arc<Mutex<HashMap<i64, Flow>>>);
+pub(super) struct InFlight(Arc<(Mutex<HashMap<i64, Flow>>, Condvar)>);
 
 #[derive(Clone, Copy, Default)]
 struct Flow {
@@ -56,6 +60,8 @@ struct Flow {
     begun: u64,
     /// Bytes of those not yet recorded in the Catalog.
     unrecorded: u64,
+    /// Uploads reaching the account right now.
+    uploading: usize,
 }
 
 impl InFlight {
@@ -63,26 +69,56 @@ impl InFlight {
         self.lock().get(&account_id).copied().unwrap_or_default()
     }
 
-    /// Counts an upload of `size` bytes until the returned [`Flight`] is
-    /// dropped, once it is recorded or has failed.
-    fn begin(&self, account_id: i64, size: u64) -> Flight {
+    /// Waits until fewer than [`UPLOADS_PER_ACCOUNT`] uploads reach
+    /// `account_id`, then counts an upload of `size` bytes: reaching the
+    /// account until the returned [`Slot`] is dropped, and against its Room
+    /// until the [`Flight`] is, once it is recorded or has failed.
+    fn begin(&self, account_id: i64, size: u64) -> (Slot, Flight) {
+        let (_, freed) = &*self.0;
         let mut flows = self.lock();
+        while flows
+            .get(&account_id)
+            .is_some_and(|f| f.uploading >= UPLOADS_PER_ACCOUNT)
+        {
+            flows = freed.wait(flows).unwrap_or_else(PoisonError::into_inner);
+        }
         let flow = flows.entry(account_id).or_default();
         flow.begun += size;
         flow.unrecorded += size;
-        Flight {
+        flow.uploading += 1;
+        let slot = Slot {
+            flows: self.clone(),
+            account_id,
+        };
+        let flight = Flight {
             flows: self.clone(),
             account_id,
             size,
-        }
+        };
+        (slot, flight)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Flow>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// One upload counted by [`InFlight`].
+/// One upload reaching a Storage Account, counted by [`InFlight`].
+struct Slot {
+    flows: InFlight,
+    account_id: i64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(flow) = self.flows.lock().get_mut(&self.account_id) {
+            flow.uploading -= 1;
+        }
+        self.flows.0.1.notify_all();
+    }
+}
+
+/// One upload counted against a Storage Account's Room by [`InFlight`].
 struct Flight {
     flows: InFlight,
     account_id: i64,
@@ -275,10 +311,8 @@ impl Placing {
             .iter()
             .filter_map(|c| c.earlier.as_ref().map(|g| (c.account.id, g)))
             .collect();
-        let mut attempted = HashSet::new();
-        let mut locators = Vec::new();
-        let mut cleared = Vec::new();
-        let mut flights = Vec::new();
+        let attempted = Mutex::new(HashSet::new());
+        let stored = Mutex::new(Stored::default());
         let (id, in_flight) = (&self.id, &self.in_flight);
         let new_holders = place_replicas(
             &mut targets,
@@ -288,20 +322,30 @@ impl Placing {
             placed,
             self.shortfall,
             |account| {
-                attempted.insert(account.id);
+                lock(&attempted).insert(account.id);
                 let provider = account.provider()?;
                 if let Some(earlier) = earlier.get(&account.id) {
                     provider.delete_blob(id, earlier.locator.as_ref())?;
-                    cleared.push(account.id);
+                    lock(&stored).cleared.push(account.id);
                 }
-                let flight = in_flight.begin(account.id, blob.len() as u64);
+                let (slot, flight) = in_flight.begin(account.id, blob.len() as u64);
                 let locator = provider.put_blob(id, blob)?;
-                flights.push(flight);
-                cleared.retain(|&a| a != account.id);
-                locators.push((account.id, locator));
+                drop(slot);
+                let mut stored = lock(&stored);
+                stored.flights.push(flight);
+                stored.cleared.retain(|&a| a != account.id);
+                stored.locators.push((account.id, locator));
                 Ok(())
             },
         );
+        let attempted = attempted
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Stored {
+            locators,
+            cleared,
+            flights,
+        } = stored.into_inner().unwrap_or_else(PoisonError::into_inner);
         let excluded = targets
             .iter_mut()
             .filter(|t| t.excluded)
@@ -348,6 +392,18 @@ impl Placing {
             _hold: self.hold,
         }
     }
+}
+
+/// What a [`Placing::run`] uploaded so far.
+#[derive(Default)]
+struct Stored {
+    locators: Vec<(i64, Option<Locator>)>,
+    cleared: Vec<i64>,
+    flights: Vec<Flight>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Where a Replica's blob is, or why the Catalog could not say.
@@ -533,5 +589,36 @@ impl GarbageDeletion {
             deleted,
             _holds: self.holds,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::{InFlight, UPLOADS_PER_ACCOUNT};
+
+    #[test]
+    fn an_account_takes_only_so_many_uploads_at_once() {
+        let in_flight = InFlight::default();
+        let mut slots: Vec<_> = (0..UPLOADS_PER_ACCOUNT)
+            .map(|_| in_flight.begin(1, 10).0)
+            .collect();
+        // Another account is not held up.
+        drop(in_flight.begin(2, 10));
+
+        let (began, waited) = mpsc::channel();
+        let more = in_flight.clone();
+        let next = std::thread::spawn(move || {
+            let upload = more.begin(1, 10);
+            let _ = began.send(());
+            upload
+        });
+        assert!(waited.recv_timeout(Duration::from_millis(200)).is_err());
+        slots.pop();
+        waited.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(next.join().unwrap());
+        assert_eq!(in_flight.flow(1).uploading, UPLOADS_PER_ACCOUNT - 1);
     }
 }

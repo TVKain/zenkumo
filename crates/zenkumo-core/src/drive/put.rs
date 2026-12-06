@@ -12,7 +12,8 @@
 //! Catalog (ADR 0016): [`Drive::prepare_chunk`] on the Drive,
 //! [`ChunkUpload::run`] without it, reaching the Providers, then
 //! [`Drive::record_chunk`] on the Drive again. [`Drive::put_chunk`] does
-//! all three.
+//! all three. Several Chunks of one Put may be on their way at once, and
+//! recorded in whatever order they arrive (#262).
 //!
 //! An upload follows its folder: moving a folder moves where the Puts into
 //! it will put their files, and deleting it makes them fail.
@@ -82,8 +83,10 @@ pub struct PutInProgress {
     path: String,
     destinations: Destinations,
     factor: ReplicationFactor,
+    /// Chunks prepared so far: the next one's index.
     chunks: usize,
-    size: u64,
+    /// Chunks recorded so far.
+    recorded: usize,
     /// A Chunk shorter than `CHUNK_SIZE` came, so it was the last.
     ended: bool,
     /// Storage Accounts this Put places nothing more on, each with the
@@ -96,7 +99,7 @@ impl fmt::Debug for PutInProgress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PutInProgress")
             .field("path", &self.path)
-            .field("size", &self.size)
+            .field("chunks", &self.chunks)
             .finish_non_exhaustive()
     }
 }
@@ -129,7 +132,7 @@ impl Drive {
             path,
             factor: self.catalog.replication_factor()?,
             chunks: 0,
-            size: 0,
+            recorded: 0,
             ended: false,
             excluded: HashMap::new(),
             dropped: self.dropped_puts.clone(),
@@ -145,22 +148,13 @@ impl Drive {
     ///
     /// If `data` is longer than `CHUNK_SIZE`, or comes after the last
     /// Chunk.
-    pub fn put_chunk(&mut self, put: PutInProgress, data: &[u8]) -> Result<PutInProgress> {
-        let upload = self.prepare_chunk(put)?;
-        self.record_chunk(upload.run(data))
-    }
-
-    /// Prepares storing the next Chunk of `put`'s file, to be uploaded with
-    /// [`ChunkUpload::run`] without the Drive and recorded with
-    /// [`Drive::record_chunk`]. On failure the Put is given up.
-    pub fn prepare_chunk(&mut self, mut put: PutInProgress) -> Result<ChunkUpload> {
-        let excluded = std::mem::take(&mut put.excluded);
-        match self.placing(random_id(), &[], excluded, put.factor, Shortfall::Fail) {
-            Ok(placing) => Ok(ChunkUpload {
-                put,
-                placing,
-                key: self.key.clone(),
-            }),
+    pub fn put_chunk(&mut self, mut put: PutInProgress, data: &[u8]) -> Result<PutInProgress> {
+        let stored = self
+            .prepare_chunk(&mut put, data.len())
+            .map(|upload| upload.run(data))
+            .and_then(|done| self.record_chunk(&mut put, done));
+        match stored {
+            Ok(()) => Ok(put),
             Err(e) => {
                 self.abandon_put(put);
                 Err(e)
@@ -168,49 +162,83 @@ impl Drive {
         }
     }
 
-    /// Records the Chunk a [`ChunkUpload`] stored, returning the Put to go
-    /// on with. On failure the Put is given up, and the Chunks it stored
-    /// are deleted.
-    pub fn record_chunk(&mut self, done: UploadedChunk) -> Result<PutInProgress> {
+    /// Prepares storing the next Chunk of `put`'s file, `len` bytes long,
+    /// to be uploaded with [`ChunkUpload::run`] without the Drive and
+    /// recorded with [`Drive::record_chunk`]. More Chunks may be prepared
+    /// before this one is recorded. On failure, give the Put up with
+    /// [`Drive::abandon_put`].
+    ///
+    /// # Panics
+    ///
+    /// If `len` is more than `CHUNK_SIZE`, or the Chunk comes after the
+    /// last one.
+    pub fn prepare_chunk(&mut self, put: &mut PutInProgress, len: usize) -> Result<ChunkUpload> {
+        assert!(!put.ended, "a Chunk after the last one of {}", put.path);
+        assert!(len <= CHUNK_SIZE, "a Chunk of {len} bytes");
+        // The Chunk carries the errors to report if it falls short; they
+        // come back when it is recorded.
+        let excluded = put
+            .excluded
+            .iter_mut()
+            .map(|(&id, failure)| (id, failure.take()))
+            .collect();
+        let placing = self.placing(random_id(), &[], excluded, put.factor, Shortfall::Fail)?;
+        let upload = ChunkUpload {
+            file_id: put.file_id,
+            index: put.chunks,
+            len,
+            placing,
+            key: self.key.clone(),
+        };
+        put.chunks += 1;
+        put.ended = len < CHUNK_SIZE;
+        Ok(upload)
+    }
+
+    /// Records a Chunk of `put` that a [`ChunkUpload`] stored. On failure,
+    /// give the Put up with [`Drive::abandon_put`].
+    ///
+    /// # Panics
+    ///
+    /// If the Chunk is another Put's.
+    pub fn record_chunk(&mut self, put: &mut PutInProgress, done: UploadedChunk) -> Result<()> {
         let UploadedChunk {
-            mut put,
+            file_id,
+            index,
             placed,
             len,
             stored_size,
         } = done;
-        let added = self.record_placed(placed).and_then(|recorded| {
-            for (account_id, failure) in recorded.excluded {
-                let entry = put.excluded.entry(account_id).or_default();
-                if failure.is_some() {
-                    *entry = failure;
-                }
-            }
-            let chunk = NewChunk {
-                storage_account_ids: recorded.new_holders?,
-                id: recorded.id,
-                stored_size,
-            };
-            let size = put.size + len as u64;
-            self.catalog
-                .add_put_chunk(put.file_id, put.chunks, &chunk, size)?;
-            Ok(size)
-        });
-        match added {
-            Ok(size) => {
-                put.size = size;
-                put.chunks += 1;
-                put.ended = len < CHUNK_SIZE;
-                Ok(put)
-            }
-            Err(e) => {
-                self.abandon_put(put);
-                Err(e)
+        assert_eq!(file_id, put.file_id, "a Chunk of another Put");
+        let recorded = self.record_placed(placed)?;
+        for (account_id, failure) in recorded.excluded {
+            let entry = put.excluded.entry(account_id).or_default();
+            if failure.is_some() {
+                *entry = failure;
             }
         }
+        let chunk = NewChunk {
+            storage_account_ids: recorded.new_holders?,
+            id: recorded.id,
+            stored_size,
+        };
+        self.catalog
+            .add_put_chunk(put.file_id, index, &chunk, len as u64)?;
+        put.recorded += 1;
+        Ok(())
     }
 
     /// Makes `put`'s file appear, replacing any file already at its path.
+    ///
+    /// # Panics
+    ///
+    /// If a Chunk prepared for it is not recorded.
     pub fn finish_put(&mut self, mut put: PutInProgress) -> Result<()> {
+        assert_eq!(
+            put.recorded, put.chunks,
+            "{} finished with Chunks unrecorded",
+            put.path
+        );
         put.settled = true;
         let destination = self.destinations.lock().remove(&put.file_id);
         let result = match destination {
@@ -251,7 +279,9 @@ impl Drive {
 /// One Chunk of a Put to store, from [`Drive::prepare_chunk`]. Run it
 /// without the Drive.
 pub struct ChunkUpload {
-    put: PutInProgress,
+    file_id: i64,
+    index: usize,
+    len: usize,
     placing: Placing,
     key: MasterKey,
 }
@@ -259,14 +289,16 @@ pub struct ChunkUpload {
 impl fmt::Debug for ChunkUpload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChunkUpload")
-            .field("put", &self.put)
+            .field("index", &self.index)
+            .field("len", &self.len)
             .finish_non_exhaustive()
     }
 }
 
 /// A Chunk a [`ChunkUpload`] stored, for [`Drive::record_chunk`].
 pub struct UploadedChunk {
-    put: PutInProgress,
+    file_id: i64,
+    index: usize,
     placed: Placed,
     len: usize,
     stored_size: u64,
@@ -275,7 +307,7 @@ pub struct UploadedChunk {
 impl fmt::Debug for UploadedChunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UploadedChunk")
-            .field("put", &self.put)
+            .field("index", &self.index)
             .finish_non_exhaustive()
     }
 }
@@ -286,19 +318,54 @@ impl ChunkUpload {
     ///
     /// # Panics
     ///
-    /// If `data` is longer than `CHUNK_SIZE`, or comes after the last
-    /// Chunk.
+    /// If `data` is not as long as the Chunk was prepared to be.
     #[must_use]
     pub fn run(self, data: &[u8]) -> UploadedChunk {
-        let ChunkUpload { put, placing, key } = self;
-        assert!(!put.ended, "a Chunk after the last one of {}", put.path);
-        assert!(data.len() <= CHUNK_SIZE, "a Chunk of {} bytes", data.len());
-        let blob = key.seal_chunk(placing.id(), data);
-        let placed = placing.run(&blob);
+        self.seal(data).run()
+    }
+
+    /// Encrypts `data`, so it can be let go of before the Chunk is uploaded
+    /// with [`SealedChunk::run`].
+    ///
+    /// # Panics
+    ///
+    /// If `data` is not as long as the Chunk was prepared to be.
+    #[must_use]
+    pub fn seal(self, data: &[u8]) -> SealedChunk {
+        assert_eq!(data.len(), self.len, "a Chunk not of the length prepared");
+        SealedChunk {
+            blob: self.key.seal_chunk(self.placing.id(), data),
+            upload: self,
+        }
+    }
+}
+
+/// A Chunk of a Put encrypted, from [`ChunkUpload::seal`].
+pub struct SealedChunk {
+    upload: ChunkUpload,
+    blob: Vec<u8>,
+}
+
+impl fmt::Debug for SealedChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedChunk")
+            .field("upload", &self.upload)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SealedChunk {
+    /// Uploads the Chunk to the Storage Accounts until it has enough
+    /// Replicas.
+    #[must_use]
+    pub fn run(self) -> UploadedChunk {
+        let SealedChunk { upload, blob } = self;
+        let placed = upload.placing.run(&blob);
         UploadedChunk {
-            put,
+            file_id: upload.file_id,
+            index: upload.index,
             placed,
-            len: data.len(),
+            len: upload.len,
             stored_size: blob.len() as u64,
         }
     }

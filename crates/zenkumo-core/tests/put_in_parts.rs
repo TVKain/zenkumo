@@ -169,13 +169,13 @@ fn a_chunk_is_uploaded_while_other_changes_are_made() {
     f.add_local("a");
     f.drive.mkdir("/Photos").unwrap();
 
-    let put = f.drive.begin_put("/Photos/cat.jpg").unwrap();
-    let upload = f.drive.prepare_chunk(put).unwrap();
+    let mut put = f.drive.begin_put("/Photos/cat.jpg").unwrap();
+    let upload = f.drive.prepare_chunk(&mut put, 4).unwrap();
     // Made while the Chunk is on its way, without the Drive.
     f.drive.mv("/Photos", "/Pictures").unwrap();
     f.drive.put("/other", &b"x"[..]).unwrap();
     f.drive.rm("/other").unwrap();
-    let put = f.drive.record_chunk(upload.run(b"meow")).unwrap();
+    f.drive.record_chunk(&mut put, upload.run(b"meow")).unwrap();
     f.drive.finish_put(put).unwrap();
 
     assert_eq!(f.get("/Pictures/cat.jpg").unwrap(), b"meow");
@@ -188,16 +188,16 @@ fn chunks_uploaded_side_by_side_keep_within_a_capacity_cap() {
     add_capped(&mut f, "a", FULL_BLOB + FULL_BLOB / 2);
     let chunk = vec![7u8; CHUNK_SIZE];
 
-    let one = f.drive.begin_put("/one").unwrap();
-    let two = f.drive.begin_put("/two").unwrap();
-    let one = f.drive.prepare_chunk(one).unwrap();
-    let two = f.drive.prepare_chunk(two).unwrap();
+    let mut put_one = f.drive.begin_put("/one").unwrap();
+    let mut put_two = f.drive.begin_put("/two").unwrap();
+    let one = f.drive.prepare_chunk(&mut put_one, CHUNK_SIZE).unwrap();
+    let two = f.drive.prepare_chunk(&mut put_two, CHUNK_SIZE).unwrap();
     let one = one.run(&chunk);
     let two = two.run(&chunk);
 
-    assert!(f.drive.record_chunk(one).is_ok());
+    assert!(f.drive.record_chunk(&mut put_one, one).is_ok());
     assert!(matches!(
-        f.drive.record_chunk(two),
+        f.drive.record_chunk(&mut put_two, two),
         Err(Error::NoRoom { .. })
     ));
 }
@@ -214,4 +214,29 @@ fn a_file_read_in_parts_is_fetched_without_the_drive() {
     f.drive.rm("/big").unwrap();
 
     assert_eq!(second.run().unwrap(), &data[CHUNK_SIZE..]);
+}
+
+#[test]
+fn chunks_of_one_put_recorded_out_of_order_make_the_file_in_order() {
+    let mut f = Fixture::new(1);
+    f.add_local("a");
+    let data = content(3);
+    let (first, rest) = data.split_at(CHUNK_SIZE);
+    let (second, third) = rest.split_at(CHUNK_SIZE);
+
+    let mut put = f.drive.begin_put("/big").unwrap();
+    let one = f.drive.prepare_chunk(&mut put, first.len()).unwrap();
+    let two = f.drive.prepare_chunk(&mut put, second.len()).unwrap();
+    let three = f.drive.prepare_chunk(&mut put, third.len()).unwrap();
+    let (one, two, three) = (one.run(first), two.run(second), three.run(third));
+    f.drive.record_chunk(&mut put, three).unwrap();
+    f.drive.record_chunk(&mut put, one).unwrap();
+    f.drive.record_chunk(&mut put, two).unwrap();
+    f.drive.finish_put(put).unwrap();
+
+    assert_eq!(f.get("/big").unwrap(), data);
+    assert!(matches!(
+        f.drive.stat("/big").unwrap(),
+        zenkumo_core::Stat::File { size, .. } if size == data.len() as u64
+    ));
 }

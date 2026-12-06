@@ -12,11 +12,13 @@
 //!
 //! Each Chunk reaches the Providers without the Drive (ADR 0016): the
 //! Drive is taken to prepare the upload or download and to record it, so a
-//! rename or a listing is answered while Chunks are on their way.
+//! rename or a listing is answered while Chunks are on their way. A Put
+//! reads its next Chunks while earlier ones are on their way, up to
+//! [`CHUNKS_IN_FLIGHT`](crate::server::CHUNKS_IN_FLIGHT) across the Instance (#262).
 
 use std::fmt;
 use std::io::{self, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use axum::http::StatusCode;
@@ -68,26 +70,6 @@ impl DriveFs {
             )
             .await?;
         Ok(Bytes::from(plain))
-    }
-
-    /// Stores `chunk` as the next Chunk of `put`, giving back the Put to go
-    /// on with and the emptied buffer.
-    async fn store(
-        &self,
-        put: PutInProgress,
-        chunk: Vec<u8>,
-    ) -> FsResult<(PutInProgress, Vec<u8>)> {
-        self.reaching(
-            move |drive| drive.prepare_chunk(put),
-            move |upload| {
-                let done = upload.run(&chunk);
-                let mut chunk = chunk;
-                chunk.clear();
-                (done, chunk)
-            },
-            |drive, (done, chunk)| Ok((drive.record_chunk(done)?, chunk)),
-        )
-        .await
     }
 
     /// Runs work that reaches the Providers, on a blocking thread: `prepare`
@@ -281,12 +263,12 @@ impl DavFileSystem for DriveFs {
         async move {
             let (from, to) = (drive_path(from)?, drive_path(to)?);
             let file = Arc::new(self.with_drive(move |drive| drive.pin(&from)).await?);
-            let mut put = self.with_drive(move |drive| drive.begin_put(&to)).await?;
+            let mut put = Pipeline::begin(self, to).await?;
             for start in (0..file.size()).step_by(CHUNK_SIZE) {
                 let plain = self.fetch_chunk(&file, start).await?;
-                put = self.store(put, plain.to_vec()).await?.0;
+                put.store(plain.to_vec()).await?;
             }
-            self.with_drive(move |drive| drive.finish_put(put)).await
+            put.finish().await
         }
         .boxed()
     }
@@ -350,7 +332,6 @@ impl DriveFs {
                 self.with_drive(move |drive| drive.put(&target, io::empty()))
                     .await?;
                 return Ok(Box::new(Upload {
-                    fs: self.clone(),
                     put: None,
                     chunk: Vec::new(),
                     written: 0,
@@ -360,9 +341,8 @@ impl DriveFs {
             Some(Stat::File { .. }) if !options.truncate => return Err(FsError::NotImplemented),
             _ => {}
         }
-        let put = self.with_drive(move |drive| drive.begin_put(&path)).await?;
+        let put = Pipeline::begin(self, path).await?;
         Ok(Box::new(Upload {
-            fs: self.clone(),
             put: Some(put),
             chunk: Vec::with_capacity(CHUNK_SIZE),
             written: 0,
@@ -450,10 +430,9 @@ impl DavDirEntry for Child {
 /// A Put on its way in, stored a Chunk at a time as it comes, and made to
 /// appear when it is flushed.
 struct Upload {
-    fs: DriveFs,
     /// Taken when the upload is finished. `None` for the empty file a LOCK
     /// makes, which takes no writes.
-    put: Option<PutInProgress>,
+    put: Option<Pipeline>,
     /// What has come of the Chunk being received.
     chunk: Vec<u8>,
     written: u64,
@@ -464,7 +443,7 @@ struct Upload {
 impl fmt::Debug for Upload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Upload")
-            .field("put", &self.put)
+            .field("written", &self.written)
             .finish_non_exhaustive()
     }
 }
@@ -486,17 +465,14 @@ impl Upload {
         Ok(())
     }
 
-    /// Stores the Chunk received so far, and starts the next.
+    /// Sends the Chunk received so far on its way, and starts the next.
     async fn store_chunk(&mut self) -> FsResult<()> {
-        let put = self.put.take().ok_or(FsError::GeneralFailure)?;
-        let chunk = std::mem::take(&mut self.chunk);
+        let put = self.put.as_mut().ok_or(FsError::GeneralFailure)?;
+        let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(CHUNK_SIZE));
         // Given up on failing, so a later flush must not report it stored.
         self.failed = true;
-        let (put, chunk) = self.fs.store(put, chunk).await?;
+        put.store(chunk).await?;
         self.failed = false;
-        self.put = Some(put);
-        // The same memory, for the next Chunk.
-        self.chunk = chunk;
         Ok(())
     }
 }
@@ -505,15 +481,136 @@ impl Drop for Upload {
     /// An upload never flushed, as when the client hangs up, is given up at
     /// once, deleting the Chunks it stored.
     fn drop(&mut self) {
-        let Some(put) = self.put.take() else { return };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let abandon = self.fs.with_drive(move |drive| {
-                drive.abandon_put(put);
-                Ok(())
-            });
-            runtime.spawn(abandon);
+        if let Some(put) = self.put.take() {
+            put.abandon();
         }
     }
+}
+
+/// A Put whose Chunks are stored side by side: each is prepared on the
+/// Drive in turn, then reaches the Providers and is recorded on its own
+/// while the next ones are read (#262).
+struct Pipeline {
+    fs: DriveFs,
+    put: Arc<Mutex<PutInProgress>>,
+    /// The Chunks on their way, each holding a place among
+    /// [`CHUNKS_IN_FLIGHT`](crate::server::CHUNKS_IN_FLIGHT).
+    storing: Vec<tokio::task::JoinHandle<FsResult<()>>>,
+}
+
+impl Pipeline {
+    async fn begin(fs: &DriveFs, path: String) -> FsResult<Pipeline> {
+        let put = fs.with_drive(move |drive| drive.begin_put(&path)).await?;
+        Ok(Pipeline {
+            fs: fs.clone(),
+            put: Arc::new(Mutex::new(put)),
+            storing: Vec::new(),
+        })
+    }
+
+    /// Sends `chunk` on its way as the Put's next Chunk, once there is a
+    /// place among [`CHUNKS_IN_FLIGHT`](crate::server::CHUNKS_IN_FLIGHT). Fails if an earlier Chunk did.
+    async fn store(&mut self, chunk: Vec<u8>) -> FsResult<()> {
+        self.check_stored().await?;
+        let permit = Arc::clone(&self.fs.instance.chunks_in_flight)
+            .acquire_owned()
+            .await
+            .map_err(|_| FsError::GeneralFailure)?;
+        let put = Arc::clone(&self.put);
+        let len = chunk.len();
+        let upload = self
+            .fs
+            .with_drive(move |drive| drive.prepare_chunk(&mut lock(&put), len))
+            .await?;
+        let (instance, put) = (Arc::clone(&self.fs.instance), Arc::clone(&self.put));
+        // Spawned, so what reached the Providers is recorded whatever
+        // becomes of the request.
+        self.storing.push(tokio::task::spawn_blocking(move || {
+            // Only the sealed Chunk is kept while it is on its way.
+            let sealed = upload.seal(&chunk);
+            drop(chunk);
+            let done = sealed.run();
+            let mut phase = instance.phase();
+            let Phase::Unlocked(drive) = &mut *phase else {
+                return Err(FsError::Forbidden);
+            };
+            let recorded = drive.record_chunk(&mut lock(&put), done).map_err(fs_error);
+            drop(permit);
+            recorded
+        }));
+        Ok(())
+    }
+
+    /// Fails if a Chunk already finished failed, without waiting for the
+    /// rest.
+    async fn check_stored(&mut self) -> FsResult<()> {
+        let (finished, storing) = std::mem::take(&mut self.storing)
+            .into_iter()
+            .partition(tokio::task::JoinHandle::is_finished);
+        self.storing = storing;
+        for handle in finished {
+            handle.await.unwrap_or(Err(FsError::GeneralFailure))?;
+        }
+        Ok(())
+    }
+
+    /// Waits for every Chunk on its way, returning the Put and the first
+    /// failure.
+    async fn settle(self) -> (DriveFs, Arc<Mutex<PutInProgress>>, FsResult<()>) {
+        let mut result = Ok(());
+        for handle in self.storing {
+            let stored = handle.await.unwrap_or(Err(FsError::GeneralFailure));
+            if result.is_ok() {
+                result = stored;
+            }
+        }
+        (self.fs, self.put, result)
+    }
+
+    /// Makes the file appear once every Chunk is stored; if one failed, the
+    /// Put is given up instead.
+    async fn finish(self) -> FsResult<()> {
+        let (fs, put, stored) = self.settle().await;
+        // Every task is done, so this is the last hold on the Put.
+        let put = Arc::into_inner(put)
+            .ok_or(FsError::GeneralFailure)?
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        match stored {
+            Ok(()) => fs.with_drive(move |drive| drive.finish_put(put)).await,
+            Err(e) => {
+                fs.with_drive(move |drive| {
+                    drive.abandon_put(put);
+                    Ok(())
+                })
+                .await?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Gives the Put up once the Chunks on their way are recorded, deleting
+    /// them, without waiting.
+    fn abandon(self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let (fs, put, _) = self.settle().await;
+                if let Some(put) = Arc::into_inner(put) {
+                    let put = put.into_inner().unwrap_or_else(PoisonError::into_inner);
+                    let _ = fs
+                        .with_drive(move |drive| {
+                            drive.abandon_put(put);
+                            Ok(())
+                        })
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl DavFile for Upload {
@@ -563,7 +660,11 @@ impl DavFile for Upload {
             let Some(put) = self.put.take() else {
                 return Ok(());
             };
-            self.fs.with_drive(move |drive| drive.finish_put(put)).await
+            // Given up on failing, so a later flush must not report it stored.
+            self.failed = true;
+            put.finish().await?;
+            self.failed = false;
+            Ok(())
         }
         .boxed()
     }

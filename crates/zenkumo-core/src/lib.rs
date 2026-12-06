@@ -28,7 +28,7 @@ pub use drive::in_steps::{
     UpkeepTurnDone,
 };
 pub use drive::pinned::{ChunkFetch, PinnedFile};
-pub use drive::put::{ChunkUpload, PutInProgress, UploadedChunk};
+pub use drive::put::{ChunkUpload, PutInProgress, SealedChunk, UploadedChunk};
 pub use drive::reach::{DeletedGarbage, GarbageDeletion};
 pub use drive::snapshots::{RestoreOptions, RestoreReport, SnapshotSchedule};
 pub use drive::users::{
