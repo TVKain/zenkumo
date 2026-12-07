@@ -193,8 +193,9 @@ record "WebDAV get, large file, time to first byte" "$(awk -v s="$ttfb" 'BEGIN {
 record "Instance peak memory, 64 MiB upload" "$small_peak" MiB
 record "Instance peak memory, large upload and download" "$(instance_peak_mib)" MiB
 # The Instance buffers an upload on disk, not in memory, except the
-# Chunks on their way: 64 MiB of them, which cost about twice that (#295).
-[ "$put_peak" -le $((small_peak + 128)) ] || fail "the Instance took more memory for the large upload than a small one"
+# Chunks on their way: 64 MiB of them, each held as up to three copies
+# (plain, sealed, and the request posting it) (#295).
+[ "$put_peak" -le $((small_peak + 192)) ] || fail "the Instance took more memory for the large upload than a small one"
 
 # range_reads OUT: RANGES random 1 MiB reads of the large file, one after
 # another on one connection; their seconds go to OUT.
