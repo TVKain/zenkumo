@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-cli"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "argon2",
  "blake2",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "zenkumo-instance"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
