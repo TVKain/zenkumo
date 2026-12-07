@@ -126,7 +126,7 @@ What it shows:
 
 - **The limit was the Owner Marker check, not posting.** Every Chunk listed the home channel's pins and downloaded the marker before it went up, and Discord answers a channel's pins about once a second: the first cut put about a Chunk a second however its posts were packed, with 75 requests rate limited. Writes waiting together now share one check, and the marker is downloaded only when its pin changes. No request was rate limited.
 - **Posting more at once does not help.** Four posts at once per Storage Account instead of two put the 200 small files in 74 s in 145 messages, against 75 s in 98, and halved the Replication Factor 2 put. Small files are held by something per file other than posting.
-- **The large put is held by memory.** With 64 MiB of Chunks in flight instead of 32 it went at 19.4 MiB/s, for about 100 MiB more at the Instance's peak. The Instance now keeps 64 MiB in flight, and its memory check allows a large upload 128 MiB above a small one (#295).
+- **The large put is held by memory.** With 64 MiB of Chunks in flight instead of 32 it went at 19.4 MiB/s, for about 100 MiB more at the Instance's peak. Discord's speed varies from run to run, so both were run again, alternately: 32 MiB put at 9.77, 11.35 and 10.40 MiB/s, 64 MiB at 21.12, 18.18, 19.39 and once 10.62. The Instance now keeps 64 MiB in flight, and its memory check allows a large upload 128 MiB above a small one (#295).
 - **A small file one after another still takes about 0.9 s**: a pins listing, a post, and its round trips.
 - **Waiting for rate limits is summed over every request waiting at once**, so it can exceed the run's length. Faster puts meet the buckets Discord reports more often.
 
