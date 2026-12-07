@@ -5,13 +5,14 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::Duration;
 
 use common::{signed_in, zenkumo};
 use predicates::prelude::*;
 use predicates::str::contains;
+use socket2::{Domain, Socket, Type};
 use tempfile::TempDir;
 
 /// The CLI on a machine with no Sign-in secret at hand: a run that gets as
@@ -29,12 +30,13 @@ fn without_a_token(tmp: &TempDir, url: &str) -> assert_cmd::Command {
 #[test]
 fn an_instance_that_is_not_running_is_reported_at_once() {
     let tmp = TempDir::new().unwrap();
-    // A port that was free a moment ago, and now has nothing on it.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port held but not listened on, so nothing answers there. Freed
+    // instead, Windows may hand it to the CLI's own connection as its local
+    // port, which then connects to itself and reads back its own request.
+    let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    held.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = held.local_addr().unwrap().as_socket().unwrap().port();
     signed_in(
         &tmp,
         &format!("http://127.0.0.1:{port}"),

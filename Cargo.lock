@@ -3242,6 +3242,7 @@ dependencies = [
  "keyring-core",
  "predicates",
  "rpassword",
+ "socket2",
  "tempfile",
  "ureq",
  "windows-native-keyring-store",

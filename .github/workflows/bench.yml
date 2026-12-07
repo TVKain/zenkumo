@@ -53,8 +53,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --bin zenkumo
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      # The binary the release ships, on musl: glibc's allocator gives each
+      # of the Instance's threads its own arenas, so its peak memory grows
+      # with how long an upload runs, and is not what users see.
+      - run: cargo zigbuild --release --locked --bin zenkumo --target x86_64-unknown-linux-musl
       - run: |
           sudo apt-get update -q
           sudo apt-get install -y -q rclone time jq
@@ -78,7 +87,7 @@ jobs:
           TMPDIR: /mnt/bench
           # The summary gets the table with the last run's numbers instead.
           GITHUB_STEP_SUMMARY: ""
-        run: .github/scripts/bench.sh target/release/zenkumo
+        run: .github/scripts/bench.sh target/x86_64-unknown-linux-musl/release/zenkumo
       - name: Beside the last run
         if: always() && hashFiles('bench.json') != ''
         env:
@@ -105,8 +114,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --bin zenkumo
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      # The binary the release ships, on musl: glibc's allocator gives each
+      # of the Instance's threads its own arenas, so its peak memory grows
+      # with how long an upload runs, and is not what users see.
+      - run: cargo zigbuild --release --locked --bin zenkumo --target x86_64-unknown-linux-musl
       - name: Bench on Discord
         env:
           ZENKUMO_DISCORD_TOKEN: ${{ secrets.ZENKUMO_DISCORD_TOKEN }}
@@ -117,7 +135,7 @@ jobs:
           CHANNELS: ${{ inputs.discord_channels || '4' }}
           RESULTS: bench-discord.json
           GITHUB_STEP_SUMMARY: ""
-        run: .github/scripts/bench-discord.sh target/release/zenkumo
+        run: .github/scripts/bench-discord.sh target/x86_64-unknown-linux-musl/release/zenkumo
       - name: Beside the last run
         if: always() && hashFiles('bench-discord.json') != ''
         env:

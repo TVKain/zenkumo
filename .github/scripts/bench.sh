@@ -191,6 +191,7 @@ record "WebDAV put, large file" "$(mibps "$big_bytes" "$put_secs")" MiB/s
 record "WebDAV get, large file" "$(mibps "$big_bytes" "$get_secs")" MiB/s
 record "WebDAV get, large file, time to first byte" "$(awk -v s="$ttfb" 'BEGIN { printf "%.1f", s * 1000 }')" ms
 record "Instance peak memory, 64 MiB upload" "$small_peak" MiB
+record "Instance peak memory, large upload" "$put_peak" MiB
 record "Instance peak memory, large upload and download" "$(instance_peak_mib)" MiB
 # The Instance buffers an upload on disk, not in memory, except the
 # Chunks on their way: 64 MiB of them, each held as up to three copies

@@ -33,6 +33,7 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rus
 assert_cmd = "2.2.2"
 base64 = "0.23.1"
 predicates = "3.1.4"
+socket2 = "0.6.5"
 tempfile = "3.27.0"
 ureq = "3.5.2"
 zenkumo-core = { path = "../zenkumo-core", features = ["test-providers"] }
